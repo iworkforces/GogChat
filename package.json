@@ -69,6 +69,7 @@
     "@typescript/native": "npm:typescript@7.0.2",
     "@vitest/coverage-v8": "^5.1.2",
     "@vitest/ui": "^5.1.2",
+    "electron": "^45.6.2",
     "electron-builder": "^26.18.0",
     "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.2.0",
@@ -83,7 +84,6 @@
   },
   "dependencies": {
     "auto-launch": "^5.0.6",
-    "electron": "^45.6.2",
     "electron-context-menu": "^5.1.0",
     "electron-log": "^5.4.4",
     "electron-store": "^12.0.0",
