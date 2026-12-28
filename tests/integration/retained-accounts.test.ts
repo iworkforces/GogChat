@@ -1,4 +1,6 @@
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -6,6 +8,7 @@ import {
   closeElectronApp,
   expect,
   launchElectronAppWithWindow,
+  peekElectronChildProcess,
   test,
   wrapEvaluateWithGcRetry,
 } from '../helpers/electron-test.js';
@@ -26,6 +29,9 @@ const backends = ['browser-window', 'web-contents-view'] as const;
 type Manager = {
   createAccountWindow: (url: string, index: number) => Electron.BrowserWindow;
   getAccountWebContents: (index: number) => Electron.WebContents | null;
+  getAccountWindow: (index: number) => Electron.BrowserWindow | null;
+  getAccountWindowState: (index: number) => { bounds: { width: number } } | null;
+  unregisterAccount: (index: number) => void;
   listAccountIndices: () => number[];
   hasAccount: (index: number) => boolean;
   clearBootstrap: (index: number) => void;
@@ -40,7 +46,8 @@ type Manager = {
 
 async function withProfile(
   backend: (typeof backends)[number],
-  run: (app: LaunchedElectronApp, profile: string) => Promise<LaunchedElectronApp>
+  run: (app: LaunchedElectronApp, profile: string) => Promise<LaunchedElectronApp>,
+  settings: Record<string, unknown> = {}
 ): Promise<void> {
   const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'gogchat-retained-')));
   let app: LaunchedElectronApp | undefined;
@@ -51,6 +58,7 @@ async function withProfile(
       autoLaunchAtLogin: false,
       unreadDeltaNotifications: false,
       notificationPermissionRequested: true,
+      ...settings,
     });
     app = (
       await launchElectronAppWithWindow({
@@ -145,6 +153,74 @@ function snapshot(
   );
 }
 
+/**
+ * Answer Yes to the confirmation, collect the error messages, and write down a relaunch instead of
+ * starting a second app. The window also reports a change in the last moment before the exit, with
+ * an event that is saved at once and not after the delay of `resize`.
+ */
+function stubReset(app: LaunchedElectronApp, relaunchFile: string): Promise<void> {
+  return app.evaluate(({ app: electronApp, dialog }, file: string) => {
+    const errors: string[] = [];
+    Reflect.set(globalThis, '__resetErrors', errors);
+    dialog.showMessageBox = (async (_window: unknown, options: Electron.MessageBoxOptions) => {
+      if (options.type === 'error') errors.push(options.message);
+      return { response: 0, checkboxChecked: false };
+    }) as typeof dialog.showMessageBox;
+    electronApp.relaunch = (options) => {
+      const manager = (
+        Reflect.get(globalThis, '__gogchatGetAccountWindowManager') as () => Manager
+      )();
+      manager.getAccountWindow(0)?.emit('unmaximize');
+      process.getBuiltinModule('node:fs').writeFileSync(file, JSON.stringify(options?.args));
+    };
+    process.argv.push('--hidden');
+  }, relaunchFile);
+}
+
+function chooseReset(app: LaunchedElectronApp): Promise<void> {
+  return app.evaluate(({ Menu }) => {
+    const item = Menu.getApplicationMenu()
+      ?.items.find((entry) => entry.label === 'Help')
+      ?.submenu?.items.find((entry) => entry.label === 'Troubleshooting')
+      ?.submenu?.items.find((entry) => entry.label === 'Reset and Relaunch App');
+    if (!item) throw new Error('Reset and Relaunch App menu item unavailable');
+    item.click();
+  });
+}
+
+function cookieCounts(app: LaunchedElectronApp, indices: number[]): Promise<number[]> {
+  return app.evaluate(
+    ({ session }, input: number[]) =>
+      Promise.all(
+        input.map(async (index) => {
+          const partition = session.fromPartition(`persist:account-${index}`);
+          return (await partition.cookies.get({})).length;
+        })
+      ),
+    indices
+  );
+}
+
+function readSettings(app: LaunchedElectronApp): Promise<unknown> {
+  return app.evaluate(({ Menu }) => {
+    const manager = (
+      Reflect.get(globalThis, '__gogchatGetAccountWindowManager') as () => Manager
+    )();
+    const preferences = Menu.getApplicationMenu()?.items.find(
+      (entry) => entry.label === 'Preferences'
+    )?.submenu?.items;
+    return {
+      accounts: manager.listAccountIndices(),
+      backends: [...new Set(manager.enumerateAccountWebContents().map((entry) => entry.backend))],
+      firstLabel: preferences?.find((entry) => entry.label === 'Account Labels')?.submenu?.items[0]
+        ?.label,
+      spellCheckerOff: preferences?.find((entry) => entry.label === 'Disable Spell Checker')
+        ?.checked,
+      size: manager.getAccountWindow(0)?.getSize(),
+      savedWidth: manager.getAccountWindowState(0)?.bounds.width,
+    };
+  });
+}
 const sentinel = (index: number) => ({ index, local: `local-${index}`, cookie: `cookie-${index}` });
 
 for (const backend of backends) {
@@ -357,6 +433,95 @@ for (const backend of backends) {
       });
     });
 
+    test('resets live, parked and remembered accounts together with the settings', async () => {
+      test.setTimeout(180_000);
+      const accounts = [0, 2, 5, 7];
+      const reset = async (initial: LaunchedElectronApp, profile: string) => {
+        let app = initial;
+        try {
+          await snapshot(app, 'create', accounts);
+          await app.evaluate((_electron, usesViews: boolean) => {
+            const manager = (
+              Reflect.get(globalThis, '__gogchatGetAccountWindowManager') as () => Manager
+            )();
+            for (const index of [2, 5, 7]) manager.clearBootstrap(index);
+            manager.dehydrateAccount(5);
+            // Account 7 is only remembered: its window is closed, but nobody forgot it.
+            if (usesViews) manager.unregisterAccount(7);
+            else manager.getAccountWindow(7)?.destroy();
+            manager.getAccountWindow(0)?.setSize(640, 580);
+          }, backend === 'web-contents-view');
+          const changed = {
+            accounts: [0, 2, 5],
+            backends: [backend],
+            firstLabel: 'Account 1: Work…',
+            spellCheckerOff: true,
+            size: [640, 580],
+            savedWidth: 640,
+          };
+          await expect.poll(() => readSettings(app)).toEqual(changed);
+          expect(await cookieCounts(app, accounts)).toEqual([1, 1, 1, 1]);
+
+          const relaunchFile = path.join(profile, 'relaunch.json');
+          await stubReset(app, relaunchFile);
+          await app.evaluate(({ session }) => {
+            const parked = session.fromPartition('persist:account-5');
+            const original = parked.clearStorageData;
+            parked.clearStorageData = async () => {
+              parked.clearStorageData = original;
+              throw new Error('injected clear failure');
+            };
+          });
+          await chooseReset(app);
+          await expect
+            .poll(() =>
+              app.evaluate(() => (Reflect.get(globalThis, '__resetErrors') as string[]).length)
+            )
+            .toBe(1);
+          expect(await cookieCounts(app, accounts)).toEqual([0, 0, 1, 0]);
+          expect(await readSettings(app)).toEqual(changed);
+          expect(existsSync(relaunchFile)).toBe(false);
+
+          const child = peekElectronChildProcess(app);
+          if (!child) throw new Error('Electron child process is unavailable');
+          const exited = once(child, 'exit', { signal: AbortSignal.timeout(30_000) });
+          await chooseReset(app);
+          expect(await exited).toEqual([0, null]);
+          expect(JSON.parse(await readFile(relaunchFile, 'utf8'))).not.toContain('--hidden');
+          await closeElectronApp(app);
+
+          app = await relaunchProfile({ appPath: root, cwd: root, profileDir: profile });
+          await expect
+            .poll(() => readSettings(app))
+            .toMatchObject({
+              accounts: [0],
+              // The WebContentsView backend is a setting too.
+              backends: ['browser-window'],
+              firstLabel: 'Account 1…',
+              spellCheckerOff: false,
+              size: [800, 600],
+            });
+          expect(await cookieCounts(app, accounts)).toEqual([0, 0, 0, 0]);
+          await app.evaluate((_electron, url: string) => {
+            const manager = (
+              Reflect.get(globalThis, '__gogchatGetAccountWindowManager') as () => Manager
+            )();
+            for (const index of [2, 5, 7]) manager.createAccountWindow(url, index);
+          }, harness);
+          expect(await snapshot(app, 'read', accounts)).toMatchObject({
+            values: accounts.map((index) => ({ index, local: null, cookie: null })),
+          });
+          return app;
+        } catch (error) {
+          await closeElectronApp(app);
+          throw error;
+        }
+      };
+      await withProfile(backend, reset, {
+        accountLabels: { 0: 'Work' },
+        disableSpellChecker: true,
+      });
+    });
     for (const method of ['clearStorageData', 'clearCache'] as const) {
       test(`retains membership and retries when ${method} fails once`, async () => {
         test.setTimeout(180_000);

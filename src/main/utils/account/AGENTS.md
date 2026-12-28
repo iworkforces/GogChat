@@ -37,6 +37,7 @@ This directory owns multi-account window/view backends and per-account session p
 
 - Use branded helpers: `asAccountIndex()`, `toPartition()`, and `asWebContentsId()`.
 - Account partitions are `persist:account-N`; do not switch to in-memory partitions.
+- `clearAccountSession()` (`forgetAccountData.ts`) is the only way to sign an account out: storage, then cache, by partition, so it also works for a parked account. Forget and "Reset and Relaunch App" share it.
 - Never interrupt Google auth pages with `loadURL`; check `isGoogleAuthUrl()` first.
 - Preserve account 0 and bootstrap accounts during dehydration.
 - `isFinishedSignIn` (`src/shared/urlValidators.ts`) decides when a first sign-in is over: a main-frame `did-navigate` to any Chat address with a status from 200 to 399. `bootstrapWatcher.ts` and `deepLinkHandler.ts` share it. Use the address and status from the event, because `getURL()` already shows the target of a failed load.

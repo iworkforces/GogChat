@@ -4,22 +4,40 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { BrowserWindow, MenuItemConstructorOptions } from 'electron';
 
-vi.mock('electron', () => ({
-  app: {
-    relaunch: vi.fn(),
-    exit: vi.fn(),
-    setBadgeCount: vi.fn(),
-    getVersion: vi.fn().mockReturnValue('1.0.0'),
-    getPath: vi.fn().mockReturnValue('/mock/logs'),
-  },
-  shell: {
-    showItemInFolder: vi.fn(),
-  },
-  dialog: {
-    showMessageBox: vi.fn().mockResolvedValue({ response: 1 }),
-  },
+/** What the reset did, in order. `failing` names the one step that is refused. */
+const world = vi.hoisted(() => ({
+  steps: [] as string[],
+  failing: '',
+  retained: [0, 2, 7],
 }));
 
+vi.mock('electron', () => {
+  const step = (name: string) => async (): Promise<void> => {
+    if (world.failing === name) throw new Error(`${name} secret`);
+    world.steps.push(name);
+  };
+  return {
+    app: {
+      relaunch: vi.fn(() => world.steps.push('relaunch')),
+      exit: vi.fn(() => world.steps.push('exit')),
+      setBadgeCount: vi.fn(),
+      getVersion: vi.fn().mockReturnValue('1.0.0'),
+      getPath: vi.fn().mockReturnValue('/mock/logs'),
+    },
+    shell: {
+      showItemInFolder: vi.fn(),
+    },
+    dialog: {
+      showMessageBox: vi.fn().mockResolvedValue({ response: 1 }),
+    },
+    session: {
+      fromPartition: vi.fn((partition: string) => ({
+        clearStorageData: step(`storage ${partition}`),
+        clearCache: step(`cache ${partition}`),
+      })),
+    },
+  };
+});
 vi.mock('electron-log', () => ({
   default: { log: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
@@ -45,8 +63,24 @@ vi.mock('../../config.js', () => ({
   default: {
     get: vi.fn(),
     set: vi.fn(),
-    clear: vi.fn(),
+    clear: vi.fn(() => {
+      world.steps.push('settings');
+      world.retained = [0];
+    }),
   },
+  configGet: vi.fn(() => world.retained),
+  configSet: vi.fn(),
+  isSessionOnlyStore: vi.fn(() => false),
+}));
+
+vi.mock('../account/accountWindowManager.js', () => ({
+  // Account 5 is parked: it has no window, but the manager still lists it.
+  getAccountWindowManager: () => ({ listAccountIndices: () => [0, 2, 5] }),
+}));
+
+vi.mock('../account/accountWindowPersistenceBridge.js', () => ({
+  detachAccountWindowListeners: vi.fn(() => world.steps.push('detach')),
+  deleteAccountWindowPersistence: vi.fn(async () => undefined),
 }));
 
 vi.mock('../../../environment.js', () => ({
@@ -83,7 +117,8 @@ vi.mock('../account/exitAfterAccountWindows.js', () => ({
 import { buildHelpSubMenu, relaunchApp, resetAppAndRestart } from './helpMenuBuilder';
 import { persistAccountWindowsBeforeExit } from '../account/exitAfterAccountWindows.js';
 import { app, dialog, shell } from 'electron';
-import store from '../../config';
+import log from 'electron-log';
+import store, { isSessionOnlyStore } from '../../config';
 import { openNewGitHubIssue } from './platformHelpers';
 import { getMenuAction } from '../../features/menuActionRegistry.js';
 import environment from '../../../environment.js';
@@ -112,6 +147,9 @@ function makeFakeWindow(): FakeWindow {
 describe('helpMenuBuilder', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    world.steps.length = 0;
+    world.failing = '';
+    world.retained = [0, 2, 7];
   });
 
   describe('relaunchApp', () => {
@@ -142,18 +180,112 @@ describe('helpMenuBuilder', () => {
   });
 
   describe('resetAppAndRestart', () => {
-    it('clears store, storage, cache, then relaunches', async () => {
-      const window = makeFakeWindow();
-      await resetAppAndRestart(window as unknown as BrowserWindow);
+    const everyAccount = [0, 2, 5, 7].map((index) => `persist:account-${index}`);
 
-      expect(store.clear).toHaveBeenCalled();
-      expect(window.webContents.session.clearStorageData).toHaveBeenCalled();
-      expect(window.webContents.session.clearCache).toHaveBeenCalled();
-      expect(app.relaunch).toHaveBeenCalled();
-      expect(app.exit).toHaveBeenCalled();
+    function reset(window = makeFakeWindow()): Promise<void> {
+      return resetAppAndRestart(window as unknown as BrowserWindow);
+    }
+
+    function clearedBy(step: 'storage' | 'cache'): string[] {
+      return world.steps
+        .filter((entry) => entry.startsWith(step))
+        .map((entry) => entry.slice(step.length + 1))
+        .sort();
+    }
+
+    function expectNothingReset(): void {
+      expect(store.clear).not.toHaveBeenCalled();
+      expect(app.relaunch).not.toHaveBeenCalled();
+      expect(app.exit).not.toHaveBeenCalled();
+    }
+
+    it('clears remembered, live and parked accounts, then the settings, then relaunches', async () => {
+      await reset();
+
+      expect(clearedBy('storage')).toEqual(everyAccount);
+      expect(clearedBy('cache')).toEqual(everyAccount);
+      expect(world.steps.slice(8)).toEqual(['settings', 'detach', 'relaunch', 'exit']);
+      expect(persistAccountWindowsBeforeExit).not.toHaveBeenCalled();
+      expect(dialog.showMessageBox).not.toHaveBeenCalled();
+    });
+
+    it('clears the accounts and not the session of a WebContentsView host window', async () => {
+      const host = makeFakeWindow();
+
+      await reset(host);
+
+      expect(clearedBy('storage')).toEqual(everyAccount);
+      expect(host.webContents.session.clearStorageData).not.toHaveBeenCalled();
+      expect(host.webContents.session.clearCache).not.toHaveBeenCalled();
+    });
+
+    it('comes back with a visible window', async () => {
+      const originalArgv = process.argv;
+      process.argv = ['node', 'app.js', '--hidden', '--other-flag'];
+
+      await reset();
+
+      expect(app.relaunch).toHaveBeenCalledWith({ args: ['node', 'app.js', '--other-flag'] });
+      process.argv = originalArgv;
+    });
+
+    it.each(['storage', 'cache'] as const)(
+      'keeps the settings and says so when the %s of one account cannot be cleared',
+      async (step) => {
+        world.failing = `${step} persist:account-2`;
+        const window = makeFakeWindow();
+
+        await reset(window);
+
+        expect(clearedBy(step)).toEqual(everyAccount.filter((name) => !name.endsWith('-2')));
+        expectNothingReset();
+        expect(dialog.showMessageBox).toHaveBeenCalledExactlyOnceWith(
+          window,
+          expect.objectContaining({ type: 'error' })
+        );
+        expect(JSON.stringify(vi.mocked(log.error).mock.calls)).not.toContain('secret');
+
+        world.failing = '';
+        world.steps.length = 0;
+        await reset(window);
+
+        expect(clearedBy('storage')).toEqual(everyAccount);
+        expect(world.steps.slice(8)).toEqual(['settings', 'detach', 'relaunch', 'exit']);
+      }
+    );
+
+    it('stays open when the settings cannot be written', async () => {
+      vi.mocked(store.clear).mockImplementationOnce(() => {
+        throw new Error('ENOSPC secret');
+      });
+      const window = makeFakeWindow();
+
+      await reset(window);
+
+      expect(app.relaunch).not.toHaveBeenCalled();
+      expect(app.exit).not.toHaveBeenCalled();
+      expect(world.steps).not.toContain('detach');
+      expect(dialog.showMessageBox).toHaveBeenCalledExactlyOnceWith(
+        window,
+        expect.objectContaining({ type: 'error' })
+      );
+      expect(JSON.stringify(vi.mocked(log.error).mock.calls)).not.toContain('secret');
+    });
+
+    it('changes nothing while the saved settings cannot be opened', async () => {
+      vi.mocked(isSessionOnlyStore).mockReturnValueOnce(true);
+      const window = makeFakeWindow();
+
+      await reset(window);
+
+      expect(world.steps).toEqual([]);
+      expectNothingReset();
+      expect(dialog.showMessageBox).toHaveBeenCalledExactlyOnceWith(
+        window,
+        expect.objectContaining({ type: 'error' })
+      );
     });
   });
-
   describe('buildHelpSubMenu', () => {
     it('returns Help menu with expected structure', () => {
       const window = makeFakeWindow();
@@ -310,6 +442,10 @@ describe('helpMenuBuilder', () => {
       reset?.click?.({} as never, undefined as never, {} as never);
       await Promise.resolve();
       expect(store.clear).not.toHaveBeenCalled();
+      expect(dialog.showMessageBox).toHaveBeenCalledExactlyOnceWith(
+        window,
+        expect.objectContaining({ buttons: ['Yes', 'No'], defaultId: 1, cancelId: 1 })
+      );
 
       vi.mocked(dialog.showMessageBox).mockResolvedValueOnce({
         response: 0,
@@ -319,6 +455,31 @@ describe('helpMenuBuilder', () => {
         expect(store.clear).toHaveBeenCalled();
         expect(app.relaunch).toHaveBeenCalled();
       });
+    });
+
+    it('leaves no unhandled rejection when the window is gone before the error is shown', async () => {
+      world.failing = 'storage persist:account-2';
+      const logged = Promise.withResolvers<void>();
+      vi.mocked(dialog.showMessageBox)
+        .mockResolvedValueOnce({ response: 0, checkboxChecked: false })
+        .mockRejectedValueOnce(new Error('Object has been destroyed'));
+      vi.mocked(log.error).mockImplementation((message: unknown) => {
+        if (String(message).includes('Reset and Relaunch')) logged.resolve();
+      });
+      const menu = buildHelpSubMenu(makeFakeWindow() as unknown as BrowserWindow);
+      const troubleshooting = (menu.submenu as MenuItemConstructorOptions[]).find(
+        (i) => i.label === 'Troubleshooting'
+      );
+      const reset = (troubleshooting?.submenu as MenuItemConstructorOptions[]).find(
+        (i) => i.label === 'Reset and Relaunch App'
+      );
+
+      reset?.click?.({} as never, undefined as never, {} as never);
+      await logged.promise;
+
+      expect(dialog.showMessageBox).toHaveBeenCalledTimes(2);
+      expect(app.relaunch).not.toHaveBeenCalled();
+      vi.mocked(log.error).mockReset();
     });
   });
 });
