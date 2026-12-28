@@ -630,6 +630,10 @@ export class AccountWindowManager implements IAccountWindowManager {
     if (!window || window.isDestroyed()) {
       return;
     }
+    if (!this.isolated && window.isVisible()) {
+      // Destroying a window sends no `hide`, but the account leaves the screen here.
+      getAccountActivityTracker().recordActivity(accountIndex);
+    }
     // Capture normal bounds BEFORE destroy. getBounds() is the maximized
     // screen rect while maximized, which would become the restored size.
     const captured = captureAccountWindowSnapshot(window);

@@ -392,6 +392,14 @@ export class AccountViewManager implements IAccountWindowManager {
     visible: AccountIndex | null;
     park?: AccountIndex;
   }): void {
+    if (!this.isolated && options.visible !== null) {
+      for (const entry of this.views.values()) {
+        if (entry.resourceState === 'visible' && entry.accountIndex !== options.visible) {
+          // The account leaves the screen: its idle time for session maintenance starts now.
+          getAccountActivityTracker().recordActivity(entry.accountIndex);
+        }
+      }
+    }
     if (options.park !== undefined) {
       const parked = this.views.get(options.park);
       if (parked && parked.accountIndex !== options.visible) {

@@ -671,6 +671,27 @@ describe('AccountViewManager — createAccountWindow', () => {
     expect(h.activityTracker.recordActivity).toHaveBeenCalledWith(1);
   });
 
+  it.each([
+    ['another account comes forward', (m: AccountViewManager) => m.focusAccount(asAccountIndex(0))],
+    ['it is parked', (m: AccountViewManager) => m.dehydrateAccount(asAccountIndex(1))],
+  ])('starts the idle period of the account on screen when %s', (_label, leave) => {
+    const m = new AccountViewManager();
+    m.createAccountWindow('https://mail.google.com/chat/u/0', asAccountIndex(0));
+    m.createAccountWindow('https://mail.google.com/chat/u/1', asAccountIndex(1));
+    h.activityTracker.recordActivity.mockClear();
+    leave(m);
+    expect(h.activityTracker.recordActivity).toHaveBeenCalledWith(1);
+  });
+
+  it('keeps the idle period of an account that was already behind another one', () => {
+    const m = new AccountViewManager();
+    m.createAccountWindow('https://mail.google.com/chat/u/1', asAccountIndex(1));
+    m.createAccountWindow('https://mail.google.com/chat/u/0', asAccountIndex(0));
+    h.activityTracker.recordActivity.mockClear();
+    m.dehydrateAccount(asAccountIndex(1));
+    expect(h.activityTracker.recordActivity).not.toHaveBeenCalledWith(1);
+  });
+
   it('survives setBounds errors during layout (logs warn, does not throw)', () => {
     const m = new AccountViewManager();
     m.createAccountWindow('https://a/', asAccountIndex(0));

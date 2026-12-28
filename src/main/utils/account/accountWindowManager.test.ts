@@ -1036,6 +1036,18 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
     expect(m.listAccountIndices()).toContain(asAccountIndex(1));
   });
 
+  it.each([
+    ['starts the idle period of an account that was on screen', true, 1],
+    ['keeps the idle period of an account that was already hidden', false, 0],
+  ])('dehydrateAccount %s', (_label, isVisible, stamps) => {
+    const m = new AccountWindowManager(makeFactory());
+    const w = asType<MockBWInstance>(m.createAccountWindow('https://chat/', asAccountIndex(1)));
+    w.isVisible.mockReturnValue(isVisible);
+    h.recordActivity.mockClear();
+    m.dehydrateAccount(asAccountIndex(1));
+    expect(h.recordActivity.mock.calls).toEqual(Array.from({ length: stamps }, () => [1]));
+  });
+
   it('dehydrateAccount is a no-op for a bootstrap account', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
