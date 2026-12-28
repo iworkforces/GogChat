@@ -133,11 +133,10 @@ export function setDisableCertPinning(value: boolean): Promise<void> {
 /**
  * Returns the persisted `disableCdpTelemetry` flag.
  *
- * Defaults to `false` (telemetry enabled). When set to `true`, the CDP
- * telemetry feature becomes a no-op — useful as a privacy/perf kill switch
- * without rebuilding the app. Stored alongside other secure flags so it
- * cannot be silently flipped via tampering with the plaintext-MAC-less
- * electron-store mirror.
+ * Defaults to `false`. Telemetry is opt-in (`GOGCHAT_CDP_TELEMETRY=1`); `true`
+ * keeps it off even then. Stored alongside other secure flags so it cannot be
+ * silently flipped via tampering with the plaintext-MAC-less electron-store
+ * mirror.
  */
 export function getDisableCdpTelemetry(): Promise<boolean> {
   return readFlag('disableCdpTelemetry');

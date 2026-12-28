@@ -47,7 +47,7 @@ GogChat is an unofficial macOS desktop wrapper for Google Chat, built with Elect
 - Icon cache warmup and tiered icon loading (off the pre-window critical path)
 - Optional DNS/TCP/TLS preconnect for Google Chat-related hosts (`GOGCHAT_DISABLE_PRECONNECT=1` skips it)
 - Main-process V8 heap cap via `GOGCHAT_V8_HEAP_CAP_MB` (default: 512 MB)
-- Local-only CDP RUM telemetry, killable via secure flag
+- Opt-in, local-only CDP RUM telemetry: off unless the app starts with `GOGCHAT_CDP_TELEMETRY=1`
 - CI performance budget gate using headless startup metrics (memory units are MB)
 
 ## Architecture

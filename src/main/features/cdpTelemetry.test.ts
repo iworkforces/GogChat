@@ -2,8 +2,10 @@
  * When the local performance telemetry may attach its debugger.
  */
 
+import type { Mock } from 'vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IAccountWindowManager } from '../../shared/types/window.js';
+import { cleanupOldRecords, recordMetrics } from '../utils/lifecycle/cdpMetrics.js';
 import { getDisableCdpTelemetry } from '../utils/security/secureFlags.js';
 import initCdpTelemetry from './cdpTelemetry.js';
 
@@ -20,8 +22,8 @@ vi.mock('../utils/lifecycle/cdpMetrics.js', () => ({
 
 function fakeAccount(): {
   manager: IAccountWindowManager;
-  debug: { attach: ReturnType<typeof vi.fn> };
-  webContents: { isDestroyed: ReturnType<typeof vi.fn> };
+  debug: { attach: Mock; detach: Mock; sendCommand: Mock };
+  webContents: { isDestroyed: Mock };
 } {
   let isAttached = false;
   const debug = {
@@ -43,10 +45,47 @@ describe('initCdpTelemetry', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useFakeTimers();
+    vi.stubEnv('GOGCHAT_CDP_TELEMETRY', '1');
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
+
+  it.each([undefined, '', '0', 'true', '11'])(
+    'touches nothing when GOGCHAT_CDP_TELEMETRY is %j',
+    async (value) => {
+      vi.stubEnv('GOGCHAT_CDP_TELEMETRY', value);
+      const { manager, debug } = fakeAccount();
+
+      expect(await initCdpTelemetry(manager)).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(getDisableCdpTelemetry).not.toHaveBeenCalled();
+      expect(manager.getAccountWebContents).not.toHaveBeenCalled();
+      expect(debug.attach).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(cleanupOldRecords).not.toHaveBeenCalled();
+      expect(recordMetrics).not.toHaveBeenCalled();
+    }
+  );
+
+  it('records a sample every 30 seconds with GOGCHAT_CDP_TELEMETRY=1', async () => {
+    vi.mocked(getDisableCdpTelemetry).mockResolvedValue(false);
+    const { manager, debug } = fakeAccount();
+    debug.sendCommand.mockResolvedValue({ metrics: [{ name: 'Nodes', value: 7 }] });
+
+    const cleanup = await initCdpTelemetry(manager);
+    expect(cleanupOldRecords).toHaveBeenCalledExactlyOnceWith(0, 7);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(recordMetrics).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(recordMetrics).toHaveBeenCalledExactlyOnceWith(0, { Nodes: 7 });
+
+    cleanup?.();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(recordMetrics).toHaveBeenCalledOnce();
   });
 
   it('waits for the kill switch before it attaches', async () => {
