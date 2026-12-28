@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FeatureContext, FeaturePriority, FeatureSpec } from './featureConfigTypes.js';
 import type * as FeatureRunner from './featureRunner.js';
+import { expectNoSentinels, makeSecretError, spiesOf } from '../../../../tests/mocks/logCapture';
 
 const { featurePlan } = vi.hoisted(() => {
   const featurePlan: Record<FeaturePriority, FeatureSpec[][]> = {
@@ -533,7 +534,7 @@ describe('featureRunner', () => {
       [{ name: 'late-required', phase: 'security', required: true, init: () => held.promise }],
     ];
     const phase = runner.runPhase('security', context);
-    const failure = new Error('late required failure');
+    const failure = makeSecretError();
     const observed = expect(phase).rejects.toBe(failure);
     const cleanup = runner.cleanupAll(context, controller.signal);
     controller.abort();
@@ -542,8 +543,8 @@ describe('featureRunner', () => {
     await observed;
     const { default: log } = await import('electron-log');
     expect(log.error).toHaveBeenCalledWith(
-      "[FeatureRunner] ✗ REQUIRED feature 'late-required' failed:",
-      failure
+      "[FeatureRunner] ✗ REQUIRED feature 'late-required' failed"
     );
+    expectNoSentinels(spiesOf(log));
   });
 });

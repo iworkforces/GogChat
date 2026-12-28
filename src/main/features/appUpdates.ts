@@ -4,7 +4,7 @@
  * the validated GitHub release pipeline.
  */
 
-import { app, powerMonitor } from 'electron';
+import { app, net, powerMonitor } from 'electron';
 import log from 'electron-log';
 import { sanitizeLogError } from '../../shared/logSanitizer.js';
 import { configGet, configSet } from '../config.js';
@@ -21,6 +21,7 @@ import {
   beginUpdateDialogSession,
   isUpdateSessionDismissed,
   presentUpdateDialog,
+  raiseUpdateWindow,
 } from '../utils/platform/updateWindow.js';
 import { asType } from '../../shared/typeUtils.js';
 import type { EventTarget } from '../utils/lifecycle/cleanupTypes.js';
@@ -30,6 +31,10 @@ import { getMenuAction, registerMenuAction } from './menuActionRegistry.js';
 
 let interval: ReturnType<typeof setInterval> | null = null;
 let initialCheck: ReturnType<typeof setTimeout> | null = null;
+/** Waits after the first, second and third failed attempt; the daily check starts over. */
+const RETRY_DELAYS_MS = [5 * 60_000, 30 * 60_000, 2 * 60 * 60_000];
+/** The next attempt of a failed automatic check. It does not hold the session gate. */
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
 /**
  * One update session at a time. Taken before `beginUpdateDialogSession()` and
  * held through Download so another entry cannot clear that session's dismissal
@@ -38,9 +43,8 @@ let initialCheck: ReturnType<typeof setTimeout> | null = null;
 let updateSessionGate = false;
 type UpdateSessionOwner = 'manual' | 'background';
 let sessionOwner: UpdateSessionOwner | null = null;
-/** One manual check waiting for a background session to finish. */
-let manualWaiter: (() => void) | null = null;
-let manualWaitGeneration = 0;
+/** A click on Check For Updates that waits for the running session. True lets it check now. */
+let manualWaiter: ((mayCheck: boolean) => void) | null = null;
 /** Latches on `before-quit` and the update cleanup task. */
 let backgroundShutdown = false;
 
@@ -147,12 +151,7 @@ function listenForSystemResume(): void {
 
 /** Test-only: release the shared session gate after a hung or aborted case. */
 export function resetManualUpdateGateForTests(): void {
-  updateSessionGate = false;
-  sessionOwner = null;
-  manualWaitGeneration += 1;
-  const wake = manualWaiter;
-  manualWaiter = null;
-  wake?.();
+  releaseUpdateSession(true);
 }
 
 /** Test-only: clear the shutdown latch without touching the session gate. */
@@ -164,16 +163,16 @@ function shutdownBlocksUpdateUi(): boolean {
   return backgroundShutdown;
 }
 
-function releaseUpdateSession(): void {
+/** `answered`: this session has shown its result, so a waiting click needs no check of its own. */
+function releaseUpdateSession(answered: boolean): void {
   updateSessionGate = false;
   sessionOwner = null;
   const wake = manualWaiter;
-  if (wake) {
-    void Promise.resolve().then(wake);
-  }
+  manualWaiter = null;
+  wake?.(!answered);
 }
 
-/** Deadline for the user-initiated GitHub releases fetch. */
+/** Deadline for the GitHub releases request, including its response body. */
 export const MANUAL_UPDATE_FETCH_TIMEOUT_MS = 10_000;
 
 export interface StableGithubRelease {
@@ -364,18 +363,25 @@ export function isVersionNewer(latest: string, current: string): boolean {
   return false;
 }
 
+/** Ask GitHub for its releases. An answer to any check ends a waiting retry; a failure throws. */
 async function fetchLatestRelease(repo: string): Promise<StableGithubRelease | null> {
-  const response = await fetch(`https://api.github.com/repos/${repo}/releases`, {
+  const response = await net.fetch(`https://api.github.com/repos/${repo}/releases`, {
     headers: {
       Accept: 'application/vnd.github+json',
       'User-Agent': `GogChat/${app.getVersion()}`,
     },
     signal: AbortSignal.timeout(MANUAL_UPDATE_FETCH_TIMEOUT_MS),
+    cache: 'no-store',
+    credentials: 'omit',
   });
   if (!response.ok) {
     throw new Error(`GitHub releases HTTP ${response.status}`);
   }
   const payload: unknown = await response.json();
+  if (!Array.isArray(payload)) {
+    throw new Error('GitHub releases answer is not a list');
+  }
+  cancelRetry();
   return selectFirstStableGithubRelease(payload, repo);
 }
 
@@ -409,27 +415,25 @@ function canRunUpdateFetch(): boolean {
 }
 
 /**
- * User-initiated “Check for Updates…” from Help.
- * Always surfaces the native update dialog for terminal outcomes.
+ * User-initiated “Check for Updates…” from Help. Every click ends with an update window in front:
+ * the one that is open, the prompt of a running background check, or the result of its own check.
  */
 export async function checkForUpdatesManual(): Promise<void> {
-  // Another manual session stays a no-op. A background session is left untouched;
-  // this click runs only after that session releases the gate.
-  if (updateSessionGate && sessionOwner === 'manual') {
+  if (raiseUpdateWindow()) {
     return;
   }
-  if (updateSessionGate && sessionOwner === 'background') {
-    if (manualWaiter) {
+  if (updateSessionGate) {
+    // A manual check shows its own window, unless the user has closed that window meanwhile.
+    const willShow = sessionOwner === 'manual' && !isUpdateSessionDismissed();
+    if (manualWaiter || willShow) {
       return;
     }
-    const generation = manualWaitGeneration;
-    await new Promise<void>((resolve) => {
+    const mayCheck = await new Promise<boolean>((resolve) => {
       manualWaiter = resolve;
     });
-    if (generation !== manualWaitGeneration) {
+    if (!mayCheck) {
       return;
     }
-    manualWaiter = null;
   }
   if (backgroundShutdown || updateSessionGate) {
     return;
@@ -538,30 +542,48 @@ export async function checkForUpdatesManual(): Promise<void> {
       await openReleasePage(latest.html_url, repo, latest.tag_name);
     }
   } finally {
-    releaseUpdateSession();
+    releaseUpdateSession(false);
   }
+}
+
+function mayCheckInBackground(): boolean {
+  return (
+    Boolean(configGet('app.autoCheckForUpdates')) && !shutdownBlocksUpdateUi() && !isUpdateSnoozed()
+  );
+}
+
+function cancelRetry(): void {
+  if (retryTimer) cancelTrackedTimeout(retryTimer);
+  retryTimer = null;
+}
+
+/** Plan the attempt that follows `attempt`, which has just failed. */
+function planRetry(attempt: number): void {
+  cancelRetry();
+  const delay = RETRY_DELAYS_MS[attempt];
+  if (delay === undefined || !mayCheckInBackground()) {
+    return;
+  }
+  retryTimer = createTrackedTimeout(
+    () => {
+      retryTimer = null;
+      void runBackgroundUpdateCheck(attempt + 1);
+    },
+    delay,
+    'appUpdates-retry'
+  );
 }
 
 /**
  * Scheduled update check. Silent unless a newer stable release exists:
  * no checking, up-to-date, or error window, and no rejected promise.
+ * A request without a readable answer is repeated after {@link RETRY_DELAYS_MS}.
  */
-export async function runBackgroundUpdateCheck(): Promise<void> {
+export async function runBackgroundUpdateCheck(attempt = 0): Promise<void> {
   let acquired = false;
+  let prompted = false;
   try {
-    if (!configGet('app.autoCheckForUpdates')) {
-      return;
-    }
-    if (!canRunUpdateFetch()) {
-      return;
-    }
-    if (shutdownBlocksUpdateUi()) {
-      return;
-    }
-    if (isUpdateSnoozed()) {
-      return;
-    }
-    if (updateSessionGate) {
+    if (!mayCheckInBackground() || !canRunUpdateFetch() || updateSessionGate) {
       return;
     }
     updateSessionGate = true;
@@ -581,15 +603,11 @@ export async function runBackgroundUpdateCheck(): Promise<void> {
       latest = await fetchLatestRelease(repo);
     } catch (err: unknown) {
       log.error('[Updates] Background check failed:', sanitizeLogError(err));
+      planRetry(attempt);
       return;
     }
 
-    if (
-      !configGet('app.autoCheckForUpdates') ||
-      shutdownBlocksUpdateUi() ||
-      fetchEpoch !== snoozeEpoch ||
-      isUpdateSnoozed()
-    ) {
+    if (!mayCheckInBackground() || fetchEpoch !== snoozeEpoch) {
       return;
     }
     if (!latest) {
@@ -611,6 +629,7 @@ export async function runBackgroundUpdateCheck(): Promise<void> {
       cancelId: 1,
       phase: 'result',
     });
+    prompted = true;
 
     if (shutdownBlocksUpdateUi()) {
       return;
@@ -622,7 +641,7 @@ export async function runBackgroundUpdateCheck(): Promise<void> {
     log.error('[Updates] Background check failed:', sanitizeLogError(err));
   } finally {
     if (acquired) {
-      releaseUpdateSession();
+      releaseUpdateSession(prompted);
     }
   }
 }
@@ -630,6 +649,7 @@ export async function runBackgroundUpdateCheck(): Promise<void> {
 export default () => {
   if (initialCheck) cancelTrackedTimeout(initialCheck);
   if (interval) cancelTrackedInterval(interval);
+  cancelRetry();
 
   const runScheduledBackgroundCheck = (): void => {
     reconcileSnooze(false);

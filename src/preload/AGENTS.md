@@ -41,13 +41,15 @@ Account webPreferences attach only `lib/preload/index.js`. Rsbuild still emits e
   - **`http-error` / `network-error` / `timeout`** → dispatch DOM-only `CustomEvent` `app:onlineCheckFailed` with `detail` `{ outcome, httpStatus? }` so the offline page shows feedback and restores retry UI. **Do not** `location.reload()`.
 - Older or unknown `attemptId` values, and payloads that fail `validateOnlineStatusData` (legacy `online` boolean, unknown outcome, bad status), must not clear the deadline, restore retry, or navigate.
 - Each check arms a 6,000 ms deadline; a newer check clears and rearms it. Timeout dispatches `app:onlineCheckFailed` with `{ outcome: 'timeout' }` once (the same state as a main-side timeout) and invalidates that attempt so a late reply of any outcome is ignored. Clear the deadline on a current response or unload.
-- `beforeunload` removes the check listener, cancels the deadline/attempt, and unsubscribes from online status.
+- `pagehide` removes the check listener, cancels the deadline/attempt, and unsubscribes from online status.
 - Keep the existing narrow bridge surface; never expose raw `ipcRenderer` to the offline page.
 
 ## DOM behavior
 
 - DOM observation uses `MutationObserver`.
+- Clean up on `pagehide`, which fires only when the document goes away. `beforeunload` also fires when the page stays (an e-mail link, a download, a navigation the app cancels), so no preload file listens for it.
 - `disableWebAuthn.ts` must remain the first feature import in `src/preload/index.ts` so `navigator.credentials` is neutralized before Google scripts. Keep that authored order when adding modules.
+- `unreadCount.ts` sends nothing while the page has no `SELECTORS.UNREAD_BADGE_CONTAINER`, and holds the first count until it has stopped changing for two seconds. Main takes that count as the starting point for banners, so an early zero would announce the backlog as new.
 - Keep selectors and timing constants in shared constants where practical.
 
 ## Notification override

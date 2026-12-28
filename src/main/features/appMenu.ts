@@ -6,7 +6,11 @@ import environment from '../../environment.js';
 import { IPC_CHANNELS } from '../../shared/constants.js';
 import { sanitizeLogError } from '../../shared/logSanitizer.js';
 import { asAccountIndex } from '../../shared/types/branded.js';
-import type { SessionMaintenanceMode } from '../../shared/types/config.js';
+import type {
+  SessionMaintenanceMode,
+  StoreKeyPaths,
+  StoreType,
+} from '../../shared/types/config.js';
 import { getMenuAction, registerMenuAction } from './menuActionRegistry.js';
 import { buildHelpSubMenu, relaunchApp } from '../utils/platform/helpMenuBuilder.js';
 import { supports } from '../utils/platform/platformDetection.js';
@@ -136,9 +140,12 @@ function buildAccountLabelsSubmenu(
             if (result === null) {
               return;
             }
-            setStoredAccountLabel(index, result);
-            // Rebuild menu so labels refresh (same-module callback — no self-import cycle)
-            rebuildMenu(parentWindow);
+            if (
+              trySave('app.accountLabels', parentWindow, () => setStoredAccountLabel(index, result))
+            ) {
+              // Rebuild menu so labels refresh (same-module callback — no self-import cycle)
+              rebuildMenu(parentWindow);
+            }
           })();
         },
       });
@@ -150,8 +157,9 @@ function buildAccountLabelsSubmenu(
     label: 'Clear All Labels',
     enabled: Object.keys(stored).length > 0,
     click: () => {
-      clearStoredAccountLabels();
-      rebuildMenu(parentWindow);
+      if (trySave('app.accountLabels', parentWindow, clearStoredAccountLabels)) {
+        rebuildMenu(parentWindow);
+      }
     },
   });
 
@@ -178,13 +186,64 @@ function runUpdateSnoozeAction(
   }
 }
 
-function selectSessionMaintenanceMode(mode: SessionMaintenanceMode, window: BrowserWindow): void {
+type SwitchSetting =
+  | 'app.autoCheckForUpdates'
+  | 'app.autoLaunchAtLogin'
+  | 'app.startHidden'
+  | 'app.hideMenuBar'
+  | 'app.disableSpellChecker'
+  | 'app.unreadDeltaNotifications';
+
+/**
+ * Run one write to the settings. A failed write is logged by the name of the setting, never by its
+ * value, and the menu is rebuilt so that it shows what is stored. Returns whether it was saved.
+ */
+function trySave(
+  setting: StoreKeyPaths<StoreType>,
+  window: BrowserWindow,
+  write: () => void
+): boolean {
   try {
-    configSet('app.sessionMaintenanceMode', mode);
-  } catch (err: unknown) {
-    log.error('[AppMenu] Failed to persist session maintenance mode:', sanitizeLogError(err));
+    write();
+    return true;
+  } catch (error: unknown) {
+    log.error(`[AppMenu] Failed to save ${setting}:`, sanitizeLogError(error));
     setAppMenu(window);
+    return false;
   }
+}
+
+function saveSwitch(setting: SwitchSetting, on: boolean, window: BrowserWindow): boolean {
+  return trySave(setting, window, () => store.set(setting, on));
+}
+
+/**
+ * The setting is saved first, so a failed write never touches the login item. When the login item
+ * cannot be changed, the setting goes back, and so does what a broken off enable() left behind.
+ */
+async function setAutoLaunch(on: boolean, window: BrowserWindow): Promise<void> {
+  const setting = 'app.autoLaunchAtLogin';
+  const action = getMenuAction('autoLaunch');
+  if (!action || !saveSwitch(setting, on, window)) return;
+  const apply = async (enable: boolean): Promise<boolean> => {
+    try {
+      const loginItem = action.handler();
+      await (enable ? loginItem.enable() : loginItem.disable());
+      return true;
+    } catch (error: unknown) {
+      log.error(`[AppMenu] Failed to apply ${setting}:`, sanitizeLogError(error));
+      return false;
+    }
+  };
+  if (await apply(on)) return;
+  if (on) await apply(false);
+  if (saveSwitch(setting, !on, window)) setAppMenu(window);
+}
+
+function selectSessionMaintenanceMode(mode: SessionMaintenanceMode, window: BrowserWindow): void {
+  trySave('app.sessionMaintenanceMode', window, () =>
+    configSet('app.sessionMaintenanceMode', mode)
+  );
 }
 
 function setAppMenu(window: BrowserWindow): void {
@@ -356,7 +415,7 @@ function setAppMenu(window: BrowserWindow): void {
           enabled: true,
           checked: configGet('app.autoCheckForUpdates') ?? false,
           click: (menuItem: Electron.MenuItem) => {
-            store.set('app.autoCheckForUpdates', menuItem.checked);
+            saveSwitch('app.autoCheckForUpdates', menuItem.checked, window);
           },
         },
         {
@@ -379,19 +438,7 @@ function setAppMenu(window: BrowserWindow): void {
           enabled: autoLaunchSupported,
           checked: autoLaunchSupported && (configGet('app.autoLaunchAtLogin') ?? false),
           click: (menuItem: Electron.MenuItem) => {
-            void (async () => {
-              if (!autoLaunchSupported) return;
-              const autoLaunchAction = getMenuAction('autoLaunch');
-              if (!autoLaunchAction) return;
-              const instance = autoLaunchAction.handler();
-              if (menuItem.checked) {
-                await instance.enable();
-              } else {
-                await instance.disable();
-              }
-
-              store.set('app.autoLaunchAtLogin', menuItem.checked);
-            })();
+            if (autoLaunchSupported) void setAutoLaunch(menuItem.checked, window);
           },
         },
         {
@@ -399,7 +446,7 @@ function setAppMenu(window: BrowserWindow): void {
           type: 'checkbox',
           checked: configGet('app.startHidden') ?? false,
           click: (menuItem: Electron.MenuItem) => {
-            store.set('app.startHidden', menuItem.checked);
+            saveSwitch('app.startHidden', menuItem.checked, window);
           },
         },
         {
@@ -408,9 +455,9 @@ function setAppMenu(window: BrowserWindow): void {
           enabled: process.platform !== 'darwin',
           checked: configGet('app.hideMenuBar') ?? false,
           click: (menuItem: Electron.MenuItem) => {
+            if (!saveSwitch('app.hideMenuBar', menuItem.checked, window)) return;
             window.setMenuBarVisibility(!menuItem.checked);
             window.setAutoHideMenuBar(menuItem.checked);
-            store.set('app.hideMenuBar', menuItem.checked);
           },
         },
         {
@@ -418,8 +465,8 @@ function setAppMenu(window: BrowserWindow): void {
           type: 'checkbox',
           checked: configGet('app.disableSpellChecker') ?? false,
           click: (menuItem: Electron.MenuItem) => {
+            if (!saveSwitch('app.disableSpellChecker', menuItem.checked, window)) return;
             window.webContents.session.setSpellCheckerEnabled(!menuItem.checked);
-            store.set('app.disableSpellChecker', menuItem.checked);
           },
         },
         {
@@ -430,7 +477,7 @@ function setAppMenu(window: BrowserWindow): void {
           type: 'checkbox',
           checked: configGet('app.unreadDeltaNotifications') ?? false,
           click: (menuItem: Electron.MenuItem) => {
-            store.set('app.unreadDeltaNotifications', menuItem.checked);
+            saveSwitch('app.unreadDeltaNotifications', menuItem.checked, window);
           },
         },
         {

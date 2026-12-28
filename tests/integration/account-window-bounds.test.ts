@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { _electron as electron } from '@playwright/test';
 import Conf from 'conf';
+import { createProfileHome } from '../../scripts/profile-home.js';
 import { schema } from '../../src/main/utils/config/configSchema.js';
 import { APP_IDENTITY } from '../../src/shared/appIdentity.js';
 import { asAccountIndex } from '../../src/shared/types/branded.js';
@@ -23,12 +24,13 @@ import {
   closeElectronApp,
   ELECTRON_FIRST_WINDOW_TIMEOUT_MS,
   expect,
+  launchArgs,
   launchElectronAppWithWindow,
-  peekElectronChildProcess,
   test,
   wrapEvaluateWithGcRetry,
 } from '../helpers/electron-test.js';
 import type { LaunchedElectronApp } from '../helpers/electron-test.js';
+import { quitApp } from '../helpers/profileRestart.js';
 
 const projectRoot = join(import.meta.dirname, '../..');
 const harnessUrl = pathToFileURL(join(projectRoot, 'tests/fixtures/electron-harness.html')).href;
@@ -115,8 +117,8 @@ async function launchExact(userDataDir: string): Promise<LaunchedElectronApp> {
     try {
       app = await electron.launch({
         cwd: projectRoot,
-        args: [projectRoot, `--user-data-dir=${userDataDir}`],
-        env: launchEnv(),
+        args: launchArgs(projectRoot, userDataDir),
+        env: { ...launchEnv(), HOME: createProfileHome(userDataDir) },
         timeout: 45_000,
       });
       await app.firstWindow({ timeout: ELECTRON_FIRST_WINDOW_TIMEOUT_MS });
@@ -129,34 +131,6 @@ async function launchExact(userDataDir: string): Promise<LaunchedElectronApp> {
     }
   }
   throw new Error(`relaunch failed for ${userDataDir}: ${String(lastError)}`);
-}
-
-async function quitApp(app: LaunchedElectronApp): Promise<void> {
-  const child = peekElectronChildProcess(app);
-  if (!child) throw new Error('Electron child process is unavailable');
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const exited = new Promise<void>((resolve) => {
-    child.once('exit', () => resolve());
-  });
-  try {
-    await app
-      .evaluate(({ app: electronApp }) => {
-        electronApp.quit();
-      })
-      .catch(() => undefined);
-    await Promise.race([
-      exited,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-          () => reject(new Error('quit did not finish before the shutdown ceiling')),
-          12_000
-        );
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-  expect(child.exitCode).toBe(0);
 }
 
 function expectNear(actual: Rect, expected: Rect, detail: string): void {

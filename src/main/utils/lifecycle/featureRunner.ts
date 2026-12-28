@@ -143,7 +143,8 @@ async function runFeature(spec: FeatureSpec, context: FeatureContext): Promise<v
     );
   } catch (error) {
     if (spec.required) {
-      log.error(`[FeatureRunner] ✗ REQUIRED feature '${featureName}' failed:`, error);
+      // No error text: registerAppReady logs the class and code of the failure it receives.
+      log.error(`[FeatureRunner] ✗ REQUIRED feature '${featureName}' failed`);
       throw error;
     }
     log.warn(`[FeatureRunner] ✗ optional feature '${featureName}' failed:`, error);

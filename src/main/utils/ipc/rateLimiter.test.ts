@@ -7,6 +7,16 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { IPCRateLimiter, getRateLimiter, destroyRateLimiter } from './rateLimiter';
 import { IPC_CHANNELS } from '../../../shared/constants';
 
+// Mock electron-log
+vi.mock('electron-log', () => ({
+  default: {
+    info: vi.fn(),
+    warn: vi.fn(),
+    debug: vi.fn(),
+    error: vi.fn(),
+  },
+}));
+
 describe('IPCRateLimiter', () => {
   let limiter: IPCRateLimiter;
 

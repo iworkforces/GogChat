@@ -42,7 +42,11 @@ import { configSet } from '../../config.js';
 import { TIMING } from '../../../shared/constants.js';
 import { asAccountIndex } from '../../../shared/types/branded.js';
 import { asType } from '../../../shared/typeUtils.js';
-import type { AccountWindowState, AccountWindowsMap } from '../../../shared/types/window.js';
+import type {
+  AccountWindowState,
+  AccountWindowsMap,
+  IAccountWindowManager,
+} from '../../../shared/types/window.js';
 import { schema } from '../config/configSchema.js';
 import {
   applyAccountWindowState,
@@ -61,6 +65,7 @@ import {
   updateAccountWindows,
   watchAccountWindow,
 } from './accountWindowsStore.js';
+import { holdWindows, revealHeldWindows } from './startupReveal.js';
 
 interface FakeWindow {
   destroyed: boolean;
@@ -79,6 +84,7 @@ interface FakeWindow {
   isDestroyed: () => boolean;
   emit: EventEmitter['emit'];
   on: EventEmitter['on'];
+  once: EventEmitter['once'];
   removeListener: EventEmitter['removeListener'];
   listenerCount: EventEmitter['listenerCount'];
 }
@@ -105,6 +111,7 @@ function fakeWindow(): FakeWindow {
     isDestroyed: () => win.destroyed,
     emit: emitter.emit.bind(emitter),
     on: emitter.on.bind(emitter),
+    once: emitter.once.bind(emitter),
     removeListener: emitter.removeListener.bind(emitter),
     listenerCount: emitter.listenerCount.bind(emitter),
   };
@@ -244,6 +251,29 @@ describe('accountWindowsStore migration', () => {
     expect(stored[1]).toEqual(valid(3, 4, 520, 620));
   });
 
+  it('leaves the legacy value for the next launch when the copy cannot be written', async () => {
+    h.store['window'] = valid(5, 6);
+    vi.mocked(configSet).mockImplementationOnce(() => {
+      throw new Error('disk full');
+    });
+    await expect(migrateLegacyWindowToAccountZero()).rejects.toThrow('disk full');
+
+    // Saving account 0 now would make the next launch skip the copy.
+    const win = fakeWindow();
+    watchAccountWindow(asWindow(win), asAccountIndex(0));
+    win.emit('close');
+    await persistAccountWindowState(asAccountIndex(2), valid(1, 2));
+    await flushAccountWindowsWrites();
+    expect(readAccountWindowState(asAccountIndex(0))).toBeNull();
+    expect(readAccountWindowState(asAccountIndex(2))).toEqual(valid(1, 2));
+    expect(h.store['window']).toEqual(valid(5, 6));
+
+    await migrateLegacyWindowToAccountZero();
+    expect(readAccountWindowState(asAccountIndex(0))).toEqual(valid(5, 6));
+    await persistAccountWindowState(asAccountIndex(0), valid(9, 9));
+    expect(readAccountWindowState(asAccountIndex(0))).toEqual(valid(9, 9));
+  });
+
   it('does not write when the legacy window value is also unusable', async () => {
     h.store['window'] = { bounds: { x: 1, y: 1, width: 0, height: 10 }, isMaximized: false };
     await migrateLegacyWindowToAccountZero();
@@ -329,6 +359,83 @@ describe('accountWindowsStore writes', () => {
   });
 });
 
+describe('accountWindowsStore on a hidden launch', () => {
+  const saved = (extra: Partial<AccountWindowState>): AccountWindowState => ({
+    bounds: { x: 60, y: 70, width: 900, height: 700 },
+    isMaximized: false,
+    ...extra,
+  });
+
+  beforeEach(() => {
+    holdWindows(asType<IAccountWindowManager>({ getAllWindows: () => [] }));
+  });
+
+  afterEach(() => {
+    revealHeldWindows(asWindow(fakeWindow()));
+  });
+
+  it.each([
+    ['maximized', saved({ isMaximized: true })],
+    ['full-screen', saved({ isFullScreen: true })],
+  ])('places a %s window at once and waits for its first show to enlarge it', (_name, state) => {
+    const win = fakeWindow();
+    h.store['accountWindows'] = { 0: state };
+    applyAccountWindowState(asWindow(win), asAccountIndex(0));
+    expect(win.setBounds).toHaveBeenCalledWith(state.bounds);
+    expect(win.maximize).not.toHaveBeenCalled();
+    expect(win.setFullScreen).not.toHaveBeenCalled();
+
+    win.emit('show');
+    win.emit('show');
+    expect(win.maximize).toHaveBeenCalledTimes(state.isMaximized ? 1 : 0);
+    expect(win.setFullScreen.mock.calls).toEqual(state.isFullScreen === true ? [[true]] : []);
+  });
+
+  it.each([
+    ['maximized', saved({ isMaximized: true })],
+    ['full-screen', saved({ isFullScreen: true })],
+  ])('keeps the saved %s state when the app quits before the first show', async (_name, state) => {
+    const win = fakeWindow();
+    // macOS reports the move from inside setBounds, before apply has returned.
+    win.setBounds.mockImplementation((bounds: FakeWindow['bounds']) => {
+      win.bounds = { ...bounds };
+      win.emit('move');
+    });
+    h.store['accountWindows'] = { 0: state };
+    watchAccountWindow(asWindow(win), asAccountIndex(0));
+    applyAccountWindowState(asWindow(win), asAccountIndex(0));
+    await flushAccountWindowsWrites();
+    expect(readAccountWindowState(asAccountIndex(0))).toEqual(state);
+
+    expect(readNormalBounds(asWindow(win))).toEqual(state);
+    expect(captureAccountWindowSnapshot(asWindow(win))).toEqual(state);
+    captureWatchedAccountWindows();
+    win.emit('close');
+    await flushAccountWindowsWrites();
+    expect(readAccountWindowState(asAccountIndex(0))).toEqual(state);
+  });
+
+  it('follows the live window again once it has been shown', async () => {
+    const win = fakeWindow();
+    h.store['accountWindows'] = { 0: saved({ isMaximized: true }) };
+    watchAccountWindow(asWindow(win), asAccountIndex(0));
+    applyAccountWindowState(asWindow(win), asAccountIndex(0));
+    win.emit('show');
+
+    win.maximized = false;
+    win.emit('unmaximize');
+    await flushAccountWindowsWrites();
+    expect(readAccountWindowState(asAccountIndex(0))).toEqual(saved({}));
+  });
+
+  it('needs no first-show listener for a window without a saved enlarged state', () => {
+    const win = fakeWindow();
+    h.store['accountWindows'] = { 0: saved({}) };
+    applyAccountWindowState(asWindow(win), asAccountIndex(0));
+    expect(win.setBounds).toHaveBeenCalledTimes(1);
+    expect(win.listenerCount('show')).toBe(0);
+  });
+});
 describe('accountWindowsStore restore', () => {
   it('does nothing when the account has no entry or the window is destroyed', () => {
     const win = fakeWindow();
@@ -434,6 +541,25 @@ describe('accountWindowsStore restore', () => {
       bounds: { x: 20, y: 30, width: 880, height: 640 },
       isMaximized: false,
     });
+  });
+
+  it('leaves full screen of a restored account to its first focus, so account 0 stays in front', async () => {
+    const win = fakeWindow();
+    const state = {
+      bounds: { x: 20, y: 30, width: 880, height: 640 },
+      isMaximized: false,
+      isFullScreen: true,
+    };
+    h.store['accountWindows'] = { 2: state };
+    applyAccountWindowState(asWindow(win), asAccountIndex(2));
+    win.emit('show');
+    expect(win.setBounds).toHaveBeenCalledWith(state.bounds);
+    expect(win.setFullScreen).not.toHaveBeenCalled();
+    expect(captureAccountWindowSnapshot(asWindow(win))).toEqual(state);
+
+    win.emit('focus');
+    win.emit('focus');
+    expect(win.setFullScreen).toHaveBeenCalledExactlyOnceWith(true);
   });
 
   it('moves a window that misses every display onto the primary work area', () => {

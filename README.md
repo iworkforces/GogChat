@@ -29,7 +29,7 @@ GogChat is an unofficial macOS desktop wrapper for Google Chat, built with Elect
 - Dual backends behind `IAccountWindowManager`: BrowserWindow is the default; WebContentsView is opt-in via `app.useWebContentsView`
 - WebContents-first navigation (`loadAccountURL`); the WebContentsView host window is never navigated
 - Bootstrap login window promotion after authentication
-- Idle account session maintenance for cache cleanup; memory-pressure dehydration never targets account 0
+- Idle account session maintenance for cache cleanup; idle parking never targets account 0
 
 ### Security
 
@@ -47,7 +47,7 @@ GogChat is an unofficial macOS desktop wrapper for Google Chat, built with Elect
 - Icon cache warmup and tiered icon loading (off the pre-window critical path)
 - Optional DNS/TCP/TLS preconnect for Google Chat-related hosts (`GOGCHAT_DISABLE_PRECONNECT=1` skips it)
 - Main-process V8 heap cap via `GOGCHAT_V8_HEAP_CAP_MB` (default: 512 MB)
-- Local-only CDP RUM telemetry, killable via secure flag
+- Opt-in, local-only CDP RUM telemetry: off unless the app starts with `GOGCHAT_CDP_TELEMETRY=1`
 - CI performance budget gate using headless startup metrics (memory units are MB)
 
 ## Architecture
@@ -85,11 +85,11 @@ New features should be added as feature modules under `src/main/features/` and d
 
 1. **Main process:** ESM, `electron-main` target, single entry at `src/main/index.ts` → `lib/main/index.js`.
 2. **Preload scripts:** CommonJS, `electron-renderer` target, one entry per `src/preload/*.ts` file.
-3. **Offline retry:** Self-contained classic browser script, `web` target, `src/offline/index.ts` → `lib/offline/index.js`, without chunk loading or typecheck emit. HTML, CSS, and the SVG logo ship alongside it with sibling-relative references; the non-watch build verifies all local page references stay inside shipped `lib/`.
+3. **Offline retry:** Self-contained classic browser script, `web` target, `src/offline/index.ts` → `lib/offline/index.js`, without chunk loading. HTML, CSS, and the SVG logo ship alongside it with sibling-relative references; the non-watch build verifies all local page references stay inside shipped `lib/`.
 
 The preload build must remain CommonJS because Electron sandboxed preload scripts cannot load ESM. The preload pass also keeps `cleanDistPath: false` so it does not wipe the main-process output.
 
-`bun run typecheck` runs `@typescript/native` (`tsc -b`). That emit writes into `lib/` and overwrites the Rsbuild bundle — measure `mainBundleSize` only after `bun run build:prod`. The on-disk `typescript` 6.x package is used only by the feature-plan parser.
+`bun run typecheck` runs `@typescript/native` (`tsc -b`) and writes no JavaScript. The on-disk `typescript` 6.x package is used only by the feature-plan parser.
 
 ## Development
 

@@ -8,7 +8,6 @@
  * - rateLimiter: Destroys the IPC rate limiter
  * - deduplicator: Destroys the IPC deduplicator
  * - iconCache: Clears the icon cache
- * - configCache: Clears the config cache
  */
 
 import { getCleanupManager } from '../utils/lifecycle/resourceCleanup.js';
@@ -21,17 +20,12 @@ import { asType } from '../../shared/typeUtils.js';
  */
 export async function registerGlobalCleanups(): Promise<void> {
   const manager = getCleanupManager();
-  const [
-    { destroyRateLimiter },
-    { destroyDeduplicator },
-    { getIconCache: getIconCacheLazy },
-    { clearConfigCache },
-  ] = await Promise.all([
-    import('../utils/ipc/rateLimiter.js'),
-    import('../utils/ipc/ipcDeduplicator.js'),
-    import('../utils/platform/iconCache.js'),
-    import('../utils/config/configCache.js'),
-  ]);
+  const [{ destroyRateLimiter }, { destroyDeduplicator }, { getIconCache: getIconCacheLazy }] =
+    await Promise.all([
+      import('../utils/ipc/rateLimiter.js'),
+      import('../utils/ipc/ipcDeduplicator.js'),
+      import('../utils/platform/iconCache.js'),
+    ]);
   manager.registerGlobalCleanupCallback('rateLimiter', destroyRateLimiter, 'Rate limiter');
   manager.registerGlobalCleanupCallback('deduplicator', destroyDeduplicator, 'Deduplicator');
   manager.registerGlobalCleanupCallback(
@@ -39,7 +33,6 @@ export async function registerGlobalCleanups(): Promise<void> {
     () => getIconCacheLazy().clear(),
     'Icon cache'
   );
-  manager.registerGlobalCleanupCallback('configCache', clearConfigCache, 'Config cache');
   manager.registerGlobalCleanupCallback(
     'sessionMaintenance',
     () => {

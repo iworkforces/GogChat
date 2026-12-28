@@ -41,11 +41,6 @@ vi.mock('../utils/platform/iconCache.js', () => ({
     }),
   }),
 }));
-vi.mock('../config.js', () => ({
-  getStore: () => {
-    throw new Error('store unused');
-  },
-}));
 vi.mock('../utils/ipc/rateLimiter.js', () => ({
   getRateLimiter: () => ({
     getAllStats: () => new Map(),

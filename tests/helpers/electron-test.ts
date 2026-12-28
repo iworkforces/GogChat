@@ -35,8 +35,14 @@ const __dirname = import.meta.dirname;
 
 import { join } from 'path';
 import { existsSync, mkdirSync, mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
+import { createProfileHome } from '../../scripts/profile-home.js';
+import type { getPerformanceMonitor } from '../../src/main/utils/lifecycle/performanceMonitor.js';
+
+const PROJECT_ROOT = join(__dirname, '../..');
+const MAIN_ENTRY = join(PROJECT_ROOT, 'lib/main/index.js');
 
 /**
  * Test fixtures for Electron testing
@@ -53,21 +59,20 @@ export interface ElectronTestFixtures {
  */
 export const test = base.extend<ElectronTestFixtures>({
   appPath: async ({}, use) => {
-    // Path to the compiled Electron app
-    const appPath = join(__dirname, '../../lib/main/index.js');
-    await use(appPath);
+    // The project root, like `electron .`: Electron reads the app name, the
+    // version and the folder of the preload script from its package.json.
+    await use(PROJECT_ROOT);
   },
 
   extraElectronEnv: [{}, { option: true }],
 
   electronApp: [
     async ({ appPath, extraElectronEnv }, use) => {
-      if (!existsSync(appPath)) {
+      if (!existsSync(MAIN_ENTRY)) {
         throw new Error(
-          `Electron fixture: missing built main entry at ${appPath}. Run \`bun scripts/build-rsbuild.js\` before Playwright.`
+          `Electron fixture: missing built main entry at ${MAIN_ENTRY}. Run \`bun scripts/build-rsbuild.js\` before Playwright.`
         );
       }
-      const projectRoot = join(__dirname, '../..');
       const userDataDir = mkdtempSync(join(tmpdir(), 'gogchat-pw-'));
       const env: NodeJS.ProcessEnv = {
         ...process.env,
@@ -80,23 +85,26 @@ export const test = base.extend<ElectronTestFixtures>({
       if (!extraElectronEnv['GOGCHAT_TEST_HANG_SHUTDOWN']) {
         delete env['GOGCHAT_TEST_HANG_SHUTDOWN'];
       }
-      const { app } = await launchElectronAppWithWindow({
-        appPath,
-        cwd: projectRoot,
-        userDataDir,
-        env,
-      });
+      try {
+        const { app } = await launchElectronAppWithWindow({
+          appPath,
+          cwd: PROJECT_ROOT,
+          userDataDir,
+          env,
+        });
 
-      // Product windows start show:false and only show() on ready-to-show.
-      // Unauthenticated Chat often never paints on macos-latest, so that
-      // event never fires. Force-show is best-effort: Playwright Electron
-      // evaluate can throw "Resulting promise was garbage collected" after
-      // many sequential launches. Do not fail the fixture for that.
-      wrapEvaluateWithGcRetry(app);
-      await showMainWindowBestEffort(app);
+        // The app shows its window by itself, after the retained accounts. This
+        // only saves the tests the wait. Force-show is best-effort: Playwright
+        // Electron evaluate can throw "Resulting promise was garbage collected"
+        // after many sequential launches. Do not fail the fixture for that.
+        wrapEvaluateWithGcRetry(app);
+        await showMainWindowBestEffort(app);
 
-      await use(app);
-      await closeElectronApp(app);
+        await use(app);
+        await closeElectronApp(app);
+      } finally {
+        await removeLaunchProfiles(userDataDir);
+      }
     },
     { timeout: 120_000 },
   ],
@@ -118,9 +126,10 @@ export function isEvaluateGarbageCollectedError(error: unknown): boolean {
   return /resulting promise was garbage collected/i.test(formatUnknownError(error));
 }
 
-type ElectronChildProcess = {
+export type ElectronChildProcess = {
   pid?: number;
   exitCode: number | null;
+  signalCode?: string | null;
   killed: boolean;
   once: (event: 'exit', listener: () => void) => void;
   kill?: (signal?: string) => boolean | void;
@@ -138,11 +147,12 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-function isChildGone(child: ElectronChildProcess): boolean {
+export function isChildGone(child: ElectronChildProcess): boolean {
   try {
     // `killed` is set when kill() is *called*, not when the process has exited.
     // Treating it as gone skipped the exit wait and the next launch lost firstWindow.
-    return child.exitCode !== null;
+    // A process that a signal ended has a `signalCode` and no `exitCode`.
+    return child.exitCode !== null || Boolean(child.signalCode);
   } catch {
     return true;
   }
@@ -221,6 +231,16 @@ export function electronHarnessFileUrl(): string {
   return pathToFileURL(join(__dirname, '../fixtures/electron-harness.html')).href;
 }
 
+/**
+ * Arguments that start `entry` on one profile. Without the last two, macOS
+ * sometimes stops a launch before `ready` to ask whether it should reopen the
+ * windows of an app that quit unexpectedly. No window appears until someone
+ * answers, so the test run loses the whole first-window limit.
+ */
+export function launchArgs(entry: string, profileDir: string): string[] {
+  return [entry, `--user-data-dir=${profileDir}`, '-ApplePersistenceIgnoreState', 'YES'];
+}
+
 export async function launchElectronAppWithWindow(options: {
   appPath: string;
   cwd?: string;
@@ -234,29 +254,43 @@ export async function launchElectronAppWithWindow(options: {
   if (env['TESTING'] === 'true' && env['GOGCHAT_TEST_APP_URL'] === undefined) {
     env['GOGCHAT_TEST_APP_URL'] = electronHarnessFileUrl();
   }
-  let lastError: unknown;
+  const failures: string[] = [];
   for (let attempt = 1; attempt <= ELECTRON_LAUNCH_ATTEMPTS; attempt++) {
     const attemptUserData = `${options.userDataDir}-a${attempt}`;
     let app: LaunchedElectronApp | undefined;
     try {
       app = await electron.launch({
         ...(options.cwd ? { cwd: options.cwd } : {}),
-        args: [options.appPath, `--user-data-dir=${attemptUserData}`],
-        env,
+        args: launchArgs(options.appPath, attemptUserData),
+        env: { ...env, HOME: createProfileHome(attemptUserData) },
         timeout: 45_000,
       });
       await app.firstWindow({ timeout: ELECTRON_FIRST_WINDOW_TIMEOUT_MS });
+      if (failures.length > 0) {
+        console.warn(`Electron fixture: launch needed a retry. ${failures.join('; ')}`);
+      }
       return { app };
     } catch (error) {
-      lastError = error;
+      failures.push(`attempt ${attempt}: ${formatUnknownError(error)}`);
       if (app) {
         await closeElectronApp(app);
       }
     }
   }
   throw new Error(
-    `Electron fixture: firstWindow timed out or failed — BrowserWindow never appeared after ${ELECTRON_LAUNCH_ATTEMPTS} attempts: ${formatUnknownError(lastError)}`
+    `Electron fixture: firstWindow timed out or failed — BrowserWindow never appeared after ${ELECTRON_LAUNCH_ATTEMPTS} attempts. ${failures.join('; ')}`
   );
+}
+
+/** Delete the profiles of all launch attempts, with the HOME and log inside each. */
+export async function removeLaunchProfiles(userDataDir: string): Promise<void> {
+  const directories = [userDataDir];
+  for (let attempt = 1; attempt <= ELECTRON_LAUNCH_ATTEMPTS; attempt++) {
+    directories.push(`${userDataDir}-a${attempt}`);
+  }
+  for (const directory of directories) {
+    await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+  }
 }
 
 export async function closeElectronApp(
@@ -335,43 +369,36 @@ export async function evaluateWithRequire<T>(
   }, work.toString());
 }
 
-export async function getMainBounds(
-  electronApp: ElectronApplication
-): Promise<{ x: number; y: number; width: number; height: number } | null> {
-  return electronApp.evaluate(({ BrowserWindow }) => {
-    const window = BrowserWindow.getAllWindows()[0];
-    return window ? window.getBounds() : null;
-  });
-}
-
-export async function setMainSize(
-  electronApp: ElectronApplication,
-  width: number,
-  height: number
-): Promise<void> {
-  await electronApp.evaluate(
-    ({ BrowserWindow }, size) => {
-      const window = BrowserWindow.getAllWindows()[0];
-      if (!window) {
-        throw new Error('No windows found');
-      }
-      window.setSize(size.width, size.height);
-    },
-    { width, height }
-  );
-}
-
+/** Whether the first window is on screen. A failed `evaluate` fails the test. */
 export async function isMainWindowVisible(electronApp: {
   evaluate: (fn: (api: ElectronEvaluateApi) => boolean) => Promise<boolean>;
 }): Promise<boolean> {
-  try {
-    return await electronApp.evaluate(({ BrowserWindow }) => {
-      const window = BrowserWindow.getAllWindows()[0];
-      return Boolean(window && !window.isDestroyed() && window.isVisible());
-    });
-  } catch {
-    return false;
-  }
+  return electronApp.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    return Boolean(window && !window.isDestroyed() && window.isVisible());
+  });
+}
+
+/** The text on the Dock icon. Empty without a badge. */
+export async function dockBadge(electronApp: ElectronApplication): Promise<string> {
+  return electronApp.evaluate(({ app }) => app.dock.getBadge());
+}
+
+/** Wait until the deferred features run: message handlers, menu, link guards and close handling. */
+export async function waitForAllFeatures(electronApp: ElectronApplication): Promise<void> {
+  await expect
+    .poll(
+      () =>
+        electronApp.evaluate(() => {
+          const getMonitor: typeof getPerformanceMonitor = Reflect.get(
+            globalThis,
+            '__gogchatIPCPerformance'
+          );
+          return 'all-features-loaded' in getMonitor().getMetrics();
+        }),
+      { message: 'the deferred features of the app have loaded', timeout: 15_000 }
+    )
+    .toBe(true);
 }
 
 /** Force native show(). Returns false if evaluate dies or no window exists. */
@@ -394,66 +421,8 @@ export async function showMainWindowBestEffort(electronApp: {
   }
 }
 
-/** Poll until the native window is shown, or `timeoutMs` elapses. */
-export async function waitForMainWindowVisible(
-  electronApp: {
-    evaluate: (fn: (api: ElectronEvaluateApi) => boolean) => Promise<boolean>;
-  },
-  timeoutMs = 1500
-): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await isMainWindowVisible(electronApp)) {
-      return true;
-    }
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 20);
-    });
-  }
-  return isMainWindowVisible(electronApp);
-}
-
-export function isChatUrl(url: string): boolean {
-  return (
-    url.includes('mail.google.com/chat') ||
-    url.includes('chat.google.com') ||
-    url.includes('workspace.google.com')
-  );
-}
-
-/** Unauthenticated CI often lands on accounts.google.com instead of Chat. */
-export function isGoogleSurfaceUrl(url: string): boolean {
-  return isChatUrl(url) || url.includes('google.com');
-}
-
 export function isHarnessUrl(url: string): boolean {
   return url.startsWith('file:') && url.includes('electron-harness.html');
-}
-
-export function isTestDocumentUrl(url: string): boolean {
-  return isHarnessUrl(url) || isGoogleSurfaceUrl(url);
-}
-
-/**
- * Bounded load-state wait. Google Chat keeps sockets open, so `networkidle`
- * can run to the project timeout on macos-latest.
- */
-export async function waitForLoadStateBounded(
-  page: {
-    waitForLoadState: (
-      state: 'load' | 'domcontentloaded' | 'networkidle',
-      options?: { timeout?: number }
-    ) => Promise<void>;
-  },
-  state: 'load' | 'domcontentloaded' | 'networkidle',
-  timeoutMs = 8_000
-): Promise<boolean> {
-  try {
-    await page.waitForLoadState(state, { timeout: timeoutMs });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -682,20 +651,6 @@ export async function cleanupTestData(app: ElectronApplication): Promise<void> {
 }
 
 /**
- * Helper to simulate offline mode
- */
-export async function goOffline(page: Page): Promise<void> {
-  await page.context().setOffline(true);
-}
-
-/**
- * Helper to simulate online mode
- */
-export async function goOnline(page: Page): Promise<void> {
-  await page.context().setOffline(false);
-}
-
-/**
  * Helper to get logs from the main process
  */
 export async function getMainProcessLogs(app: ElectronApplication): Promise<string[]> {
@@ -707,19 +662,7 @@ export async function getMainProcessLogs(app: ElectronApplication): Promise<stri
   });
 }
 
-/**
- * Helper to simulate keyboard shortcuts
- */
-export async function pressShortcut(page: Page, shortcut: string): Promise<void> {
-  // Convert shortcut format (e.g., 'Cmd+F' to 'Meta+F')
-  const key = shortcut.replace('Cmd', 'Meta').replace('Ctrl', 'Control').replace('Option', 'Alt');
-
-  await page.keyboard.press(key);
-}
-
-/**
- * Helper to check if the app has proper security settings
- */
+/** The security settings the page of the first window runs with. */
 export async function checkSecuritySettings(app: ElectronApplication): Promise<{
   contextIsolation: boolean;
   nodeIntegration: boolean;
@@ -727,30 +670,10 @@ export async function checkSecuritySettings(app: ElectronApplication): Promise<{
   webSecurity: boolean;
 }> {
   return app.evaluate(({ BrowserWindow }) => {
-    const windows = BrowserWindow.getAllWindows();
-    if (windows.length === 0) {
-      throw new Error('No windows found');
-    }
-
-    const webContents = windows[0].webContents as {
-      getWebPreferences?: () => {
-        contextIsolation?: boolean;
-        nodeIntegration?: boolean;
-        sandbox?: boolean;
-        webSecurity?: boolean;
-      };
-    };
-    const webPreferences = webContents.getWebPreferences?.() ?? {
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webSecurity: true,
-    };
-    return {
-      contextIsolation: webPreferences.contextIsolation || false,
-      nodeIntegration: webPreferences.nodeIntegration || false,
-      sandbox: webPreferences.sandbox !== false,
-      webSecurity: webPreferences.webSecurity !== false,
-    };
+    // Not in the Electron types. The page cannot report these values itself.
+    const { webContents } = BrowserWindow.getAllWindows()[0];
+    const { contextIsolation, nodeIntegration, sandbox, webSecurity } =
+      webContents.getLastWebPreferences();
+    return { contextIsolation, nodeIntegration, sandbox, webSecurity };
   });
 }

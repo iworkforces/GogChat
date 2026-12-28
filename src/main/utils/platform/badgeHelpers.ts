@@ -12,7 +12,9 @@
  *                            Does not create or update a menu-bar tray.
  *
  * Unread counts are tracked per account (from IPC sender). Dock badge is the
- * sum across accounts, capped at BADGE.DISPLAY_MAX (99).
+ * sum across accounts, capped at BADGE.DISPLAY_MAX (99). A new document in an
+ * account drops that account's count: the first count it reports is the starting
+ * point for unread-delta banners, and a signed-out account adds nothing.
  */
 
 import { app } from 'electron';
@@ -124,7 +126,16 @@ export function setupBadgeHandlers(window: BrowserWindow): BadgeHandlerCleanups 
   const webContentsCleanup = onAccountWebContentsCreated(({ accountIndex, webContents }) => {
     if (!active) return;
     currentSenders.set(accountIndex, webContents);
+    // Main-frame commits only; navigation within the page has its own event.
+    const forgetCount = (): void => {
+      const state = stateByAccount.get(accountIndex);
+      if (state?.unreadCount === undefined) return;
+      delete state.unreadCount;
+      renderPresentation();
+    };
+    webContents.on('did-navigate', forgetCount);
     return () => {
+      webContents.removeListener('did-navigate', forgetCount);
       if (currentSenders.get(accountIndex) === webContents) {
         currentSenders.delete(accountIndex);
       }

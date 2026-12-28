@@ -46,6 +46,8 @@ let updateWindow: BrowserWindow | null = null;
  * in-flight loadURL completions never re-show or cancel a newer waiter.
  */
 let dialogGeneration = 0;
+/** Generation whose content is on screen. A newer one is still loading, or its dialog has ended. */
+let presentedGeneration = -1;
 /** Result-phase waiter (checking phase returns immediately and has no waiter). */
 let pending: {
   gen: number;
@@ -132,6 +134,17 @@ function settleAndHide(response: number): void {
     hideUpdateWindow(win);
   }
   resolvePending(response);
+}
+
+/**
+ * Bring the open update window to the front as it is. Returns false, and touches nothing, while its
+ * content is still loading and when no dialog is open: a hidden window is only a cache then.
+ */
+export function raiseUpdateWindow(): boolean {
+  if (!updateWindow || updateWindow.isDestroyed()) return false;
+  if (!dialogOpen || presentedGeneration !== dialogGeneration) return false;
+  presentWindow(updateWindow);
+  return true;
 }
 
 export function isUpdateDialogOpen(): boolean {
@@ -440,6 +453,7 @@ let activeWindowHeight = updateWindowHeightForButtonCount(0);
 
 function presentWindow(win: BrowserWindow): void {
   if (win.isDestroyed()) return;
+  presentedGeneration = dialogGeneration;
   if (typeof win.setSize === 'function') {
     win.setSize(UPDATE_WINDOW_WIDTH, activeWindowHeight);
   }

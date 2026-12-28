@@ -23,6 +23,7 @@ interface CapturedAccountWindow {
 interface AccountWindowApi {
   migrate: () => Promise<void>;
   apply: (window: BrowserWindow, accountIndex: AccountIndex) => void;
+  enlargeOn: (event: 'show' | 'focus', window: BrowserWindow, state: AccountWindowState) => void;
   watch: (window: BrowserWindow, accountIndex: AccountIndex) => void;
   unwatch: (window: BrowserWindow) => void;
   read: (accountIndex: AccountIndex) => AccountWindowState | null;
@@ -81,6 +82,11 @@ export function prepareAccountWindows(): Promise<void> {
 
 export function applyAccountWindowState(window: BrowserWindow, accountIndex: AccountIndex): void {
   api?.apply(window, accountIndex);
+}
+
+/** Enter full screen when the user first goes to `window`: macOS moves the focus along. */
+export function enterFullScreenOnFocus(window: BrowserWindow, state: AccountWindowState): void {
+  api?.enlargeOn('focus', window, state);
 }
 
 export function watchAccountWindow(window: BrowserWindow, accountIndex: AccountIndex): void {

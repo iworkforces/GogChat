@@ -9,7 +9,7 @@
  */
 
 import { ipcRenderer, webFrame } from 'electron';
-import { IPC_CHANNELS, TIMING } from '../shared/constants.js';
+import { IPC_CHANNELS } from '../shared/constants.js';
 import {
   isSafeObject,
   validateNotificationCloseRequest,
@@ -20,7 +20,8 @@ import {
 const EVENT_PREFIX = '__gogchatNotification';
 
 /**
- * Bound bursts as well as silent IPC throttling; each entry also expires at the native deadline.
+ * Instances have no time limit, so this bounds the ones the user has not dealt with and the ones main
+ * dropped because of its rate limit, for which no event ever comes back. The next one ends the oldest.
  */
 const MAX_LIVE_INSTANCES = 64;
 
@@ -34,7 +35,8 @@ function eventNames(documentId: string) {
 
 type EventNames = ReturnType<typeof eventNames>;
 
-function buildPageWorldBridge(names: EventNames): string {
+/** `tagId` keeps an untagged notification from replacing the banner of an earlier page. */
+function buildPageWorldBridge(names: EventNames, tagId: string): string {
   return `(() => {
   const NativeNotification = window.Notification;
   if (!NativeNotification || window.__gogchatNotificationBridgeInstalled === true) return;
@@ -44,6 +46,7 @@ function buildPageWorldBridge(names: EventNames): string {
   const CLOSE_EVENT = ${JSON.stringify(names.close)};
   const DELIVER_EVENT = ${JSON.stringify(names.deliver)};
   const MAX_LIVE = ${MAX_LIVE_INSTANCES};
+  const TAG_PREFIX = ${JSON.stringify(`notification-${tagId}-`)};
   const states = new WeakMap();
   const live = new Map();
   let notificationIdCounter = 0;
@@ -65,7 +68,6 @@ function buildPageWorldBridge(names: EventNames): string {
     const state = states.get(notification);
     if (state === undefined || state.settled) return;
     state.settled = true;
-    clearTimeout(state.deadline);
     live.delete(state.id);
     if (requestClose) {
       window.dispatchEvent(new CustomEvent(CLOSE_EVENT, { detail: { instanceId: state.id } }));
@@ -93,7 +95,7 @@ function buildPageWorldBridge(names: EventNames): string {
       this.title = String(title);
       this.body = options.body || '';
       this.icon = options.icon || '';
-      this.tag = options.tag || 'notification-' + notificationIdCounter++;
+      this.tag = options.tag || TAG_PREFIX + notificationIdCounter++;
       this.data = options.data;
       this.dir = options.dir || 'auto';
       this.lang = options.lang || '';
@@ -106,8 +108,7 @@ function buildPageWorldBridge(names: EventNames): string {
       this.onshow = null;
 
       const id = 'n' + instanceCounter++;
-      const deadline = setTimeout(() => settle(this, true), ${TIMING.NOTIFICATION_AUTO_DISMISS});
-      states.set(this, { id, settled: false, clicked: false, deadline });
+      states.set(this, { id, settled: false, clicked: false });
       live.set(id, this);
       if (live.size > MAX_LIVE) settle(live.values().next().value, true);
 
@@ -188,13 +189,13 @@ function deliverLifecycleEvent(documentId: string, names: EventNames, data: unkn
 }
 
 /** `getRandomValues` works in every context; `randomUUID` exists only in secure ones. */
-function createDocumentId(): string {
+function createRandomId(): string {
   const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 export function installNotificationBridge(): void {
-  const documentId = createDocumentId();
+  const documentId = createRandomId();
   const names = eventNames(documentId);
 
   window.addEventListener(names.show, (event) => {
@@ -211,7 +212,9 @@ export function installNotificationBridge(): void {
     deliverLifecycleEvent(documentId, names, data);
   });
 
-  void webFrame.executeJavaScript(buildPageWorldBridge(names)).catch((error: unknown) => {
-    console.error('[notificationBridge] Failed to install page notification bridge:', error);
-  });
+  void webFrame
+    .executeJavaScript(buildPageWorldBridge(names, createRandomId()))
+    .catch((error: unknown) => {
+      console.error('[notificationBridge] Failed to install page notification bridge:', error);
+    });
 }

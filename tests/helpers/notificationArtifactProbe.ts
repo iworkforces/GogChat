@@ -12,7 +12,10 @@ export async function exerciseBuiltNotificationWrapper(app: ElectronApplication,
     const create = () => {
       const events: string[] = [];
       const objects = ['old', 'new'].map((title) => {
-        const notification = new Notification(title, { tag: 'artifact-room' });
+        const notification = new Notification(title, {
+          tag: 'artifact-room',
+          icon: 'https://evil.example/avatar.png',
+        });
         notification.onclick = () => events.push(`${title}:click`);
         notification.onclose = () => events.push(`${title}:close`);
         return notification;
@@ -52,7 +55,12 @@ export async function exerciseBuiltNotificationWrapper(app: ElectronApplication,
         }),
       `(${create.toString()})()`
     );
-    return refs.map(validateNotificationCloseRequest);
+    const instances = refs.map(validateNotificationCloseRequest);
+    // Exact payloads: the foreign icon is dropped, everything else still arrives.
+    expect(refs).toEqual(
+      ['old', 'new'].map((title, index) => ({ title, tag: 'artifact-room', ...instances[index] }))
+    );
+    return instances;
   };
   const deliver = async (
     events: readonly (NotificationInstanceRef & { type: 'click' | 'close' })[]

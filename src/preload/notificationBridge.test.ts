@@ -99,16 +99,20 @@ describe('notificationBridge', () => {
     expect(created.tag).toBe('chat-message-1');
   });
 
-  it('defaults the tag and gives each instance its own id', async () => {
-    const { notify } = await loadDocument();
+  it('gives each untagged notification its own tag, also after a reload', async () => {
+    const before = await loadDocument();
+    before.notify('First');
+    before.notify('Second');
+    // Main replaces a banner that has the same tag, and banners outlive their page.
+    const after = await loadDocument();
+    const third = after.notify('Third');
 
-    notify('First');
-    notify('Second');
-
-    expect(mockSend.mock.calls.map(([, payload]) => payload)).toMatchObject([
-      { tag: 'notification-0', instanceId: 'n0' },
-      { tag: 'notification-1', instanceId: 'n1' },
-    ]);
+    const sent = mockSend.mock.calls.map(([, payload]) => payload);
+    expect(sent.map(({ instanceId }) => instanceId)).toEqual(['n0', 'n1', 'n0']);
+    expect(new Set(sent.map(({ tag }) => tag)).size).toBe(3);
+    // A page can read the tag, so the id of its private events must not be in it.
+    expect(third.tag).toMatch(/^notification-[0-9a-f]{32}-0$/);
+    expect(third.tag).not.toContain(sent[2].documentId);
   });
 
   it('overrides a document id forged inside a show event', async () => {
@@ -136,10 +140,40 @@ describe('notificationBridge', () => {
     expect(document.querySelectorAll('script')).toHaveLength(0);
   });
 
+  it('sends a notification whose icon is rejected without the address', async () => {
+    const { notify, deliver } = await loadDocument();
+    const events: string[] = [];
+    const created = notify('Alice', {
+      body: 'New message',
+      icon: 'https://evil.example/icon.png',
+      tag: 'room',
+    });
+    for (const type of ['click', 'close']) {
+      created.addEventListener(type, () => events.push(type));
+    }
+    await Promise.resolve();
+
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(mockSend).toHaveBeenCalledWith('notificationShow', {
+      title: 'Alice',
+      body: 'New message',
+      tag: 'room',
+      documentId: documentIdOf(),
+      instanceId: 'n0',
+    });
+    expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain('evil.example');
+
+    const ref = { documentId: documentIdOf(), instanceId: 'n0' };
+    deliver({ ...ref, type: 'click' });
+    created.close();
+    expect(events).toEqual(['click', 'close']);
+    expect(sentRefs('notificationClose')).toEqual([ref]);
+  });
+
   it('settles a payload that fails validation once without claiming a display', async () => {
     const { notify } = await loadDocument();
     const closed = vi.fn();
-    const created = notify('Alice', { icon: 'https://evil.example/icon.png' });
+    const created = notify('A'.repeat(501));
     created.addEventListener('close', closed);
 
     await Promise.resolve();
@@ -286,23 +320,27 @@ describe('notificationBridge', () => {
     expect(closedFirst.onshow).toHaveBeenCalledTimes(1);
   });
 
-  it('releases a silently throttled show at the dismissal deadline', async () => {
+  it('keeps an instance without a time limit until main reports its click and close', async () => {
     vi.useFakeTimers();
     const { notify, deliver } = await loadDocument();
-    const created = notify('Throttled');
-    created.onclose = vi.fn();
-    created.onclick = vi.fn();
+    const events: string[] = [];
+    const created = notify('Unattended');
+    for (const type of ['click', 'close']) {
+      created.addEventListener(type, () => events.push(type));
+    }
     const ref = { documentId: documentIdOf(), instanceId: 'n0' };
+    vi.advanceTimersByTime(0);
 
-    vi.advanceTimersByTime(10000);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+    expect(events).toEqual([]);
+
     deliver({ ...ref, type: 'click' });
     deliver({ ...ref, type: 'close' });
     created.close();
 
-    expect(created.onclose).toHaveBeenCalledTimes(1);
-    expect(created.onclick).not.toHaveBeenCalled();
-    expect(sentRefs('notificationClose')).toEqual([ref]);
-    expect(vi.getTimerCount()).toBe(0);
+    expect(events).toEqual(['click', 'close']);
+    expect(sentRefs('notificationClose')).toEqual([]);
   });
 
   it('delegates permission to the native Notification', async () => {

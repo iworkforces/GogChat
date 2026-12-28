@@ -5,7 +5,9 @@
  * and periodically samples `Performance.getMetrics`. All data is recorded
  * locally via {@link ../utils/cdpMetrics} — zero bytes leave the machine.
  *
- * Killable via `setDisableCdpTelemetry(true)` (safeStorage-backed). When the
+ * Opt-in: runs only with `GOGCHAT_CDP_TELEMETRY=1`, because every sample
+ * rewrites the whole metrics file and no part of the app uses the data. The
+ * safeStorage-backed `setDisableCdpTelemetry(true)` still turns it off. When the
  * user opens DevTools, the OS unilaterally detaches our debugger; we listen
  * for that and shut down gracefully without affecting the user.
  *
@@ -63,11 +65,6 @@ function flattenMetrics(reply: PerformanceGetMetricsReply): Record<string, numbe
  * (either by us or by an open DevTools window).
  */
 async function setupCdpTelemetry(accountWC: WebContents): Promise<boolean> {
-  if (getDisableCdpTelemetry()) {
-    log.debug('[CdpTelemetry] Disabled via secure flag — skipping');
-    return false;
-  }
-
   if (accountWC.debugger.isAttached()) {
     log.warn('[CdpTelemetry] Debugger already attached (DevTools open?) — skipping');
     return false;
@@ -158,14 +155,19 @@ export function teardownCdpTelemetry(): void {
 }
 
 /**
- * Feature entry point. Locates account-0 via the window manager, then attaches
- * the debugger. Non-required: returns silently if the account is missing or
- * the debugger cannot be attached. Returns a cleanup callback the
- * featureRunner registers for graceful shutdown.
+ * Feature entry point. Does nothing unless the user opted in. Locates account-0
+ * via the window manager, then attaches the debugger. Non-required: returns
+ * silently if the account is missing or the debugger cannot be attached.
+ * Returns a cleanup callback the featureRunner registers for graceful shutdown.
  */
 export default async function initCdpTelemetry(
   accountWindowManager: IAccountWindowManager | undefined
 ): Promise<(() => void) | undefined> {
+  if (process.env['GOGCHAT_CDP_TELEMETRY'] !== '1') return undefined;
+  if (await getDisableCdpTelemetry()) {
+    log.debug('[CdpTelemetry] Disabled via secure flag — skipping');
+    return undefined;
+  }
   if (!accountWindowManager) {
     log.debug('[CdpTelemetry] No account window manager — skipping');
     return undefined;

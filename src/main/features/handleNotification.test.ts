@@ -45,6 +45,7 @@ function makeFakeWindow() {
 const showNativeNotificationMock = vi.fn().mockReturnValue(true);
 const cleanupActiveNativeNotificationsMock = vi.fn();
 const closeNativeNotificationFromPageMock = vi.fn();
+const closeAccountNotificationsMock = vi.fn();
 const focusNotificationSourceMock = vi.fn();
 const resolveNotificationFocusWindowMock = vi.fn();
 const resolveAccountIndexMock = vi.fn().mockReturnValue(0);
@@ -121,6 +122,7 @@ vi.mock('../utils/platform/nativeNotification.js', () => ({
   cleanupActiveNativeNotifications: () => cleanupActiveNativeNotificationsMock(),
   closeNativeNotificationFromPage: (...args: unknown[]) =>
     closeNativeNotificationFromPageMock(...args),
+  closeAccountNotifications: (...args: unknown[]) => closeAccountNotificationsMock(...args),
   buildAccountAwareNotificationPayload: (...args: unknown[]) =>
     buildAccountAwarePayloadMock(...(args as [Record<string, unknown>])),
 }));
@@ -190,6 +192,18 @@ describe('handleNotification feature', () => {
     );
     expect(correlated).toMatchObject({ lifecycle: { documentId: 'doc-1', instanceId: 'n1' } });
     expect(uncorrelated).not.toHaveProperty('lifecycle');
+  });
+
+  it('closes the notifications of a removed account until the feature is cleaned up', async () => {
+    const { notifyAccountRemoved } = await import('../utils/account/accountWebContentsHooks.js');
+    const feature = await import('./handleNotification.js');
+    feature.default(fakeWindow as unknown as Electron.BrowserWindow);
+
+    notifyAccountRemoved(2 as never);
+    feature.cleanupNotificationHandler();
+    notifyAccountRemoved(3 as never);
+
+    expect(closeAccountNotificationsMock.mock.calls).toEqual([[2]]);
   });
 
   it('dismisses through the sender-owned registry, never by payload tag', async () => {

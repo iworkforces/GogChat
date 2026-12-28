@@ -2,7 +2,7 @@
  * Icon Cache Manager
  * Centralizes icon loading and caching to reduce file I/O operations
  * and improve startup performance
- * ⚡ OPTIMIZATION: Insertion-order LRU eviction matching configCache.ts pattern.
+ * ⚡ OPTIMIZATION: Insertion-order LRU eviction.
  *
  * DISJOINTNESS INVARIANT: INITIAL_ICON_PATHS (warmed during critical path),
  * SOON_DEFERRED_ICON_PATHS (warmed immediately after on setImmediate), and
@@ -57,8 +57,7 @@ interface CacheEntry {
  * Uses singleton pattern to ensure single cache instance across app lifecycle.
  *
  * Eviction policy: Map insertion order — oldest inserted entry evicted first.
- * On cache hit, the entry is re-inserted to move it to the most-recent position
- * (matching the canonical pattern in configCache.ts).
+ * On cache hit, the entry is re-inserted to move it to the most-recent position.
  */
 class IconCacheManager {
   private cache: Map<string, CacheEntry> = new Map();
@@ -98,7 +97,6 @@ class IconCacheManager {
       // Check if cache is full and evict oldest (insertion-order) entry if needed
       if (this.cache.size >= this.maxCacheSize) {
         // Insertion-order eviction: Map preserves insertion order, so first key is oldest.
-        // Mirrors the canonical pattern in configCache.ts:96-102.
         const oldestKey = this.cache.keys().next().value;
         if (oldestKey !== undefined) {
           const evicted = this.cache.get(oldestKey);

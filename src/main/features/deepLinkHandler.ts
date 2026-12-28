@@ -3,7 +3,8 @@ import log from 'electron-log';
 import { DEEP_LINK } from '../../shared/constants.js';
 import { sanitizeLogError } from '../../shared/logSanitizer.js';
 import {
-  isAuthenticatedChatUrl,
+  isChatUrl,
+  isFinishedSignIn,
   isGoogleAuthUrl,
   validateDeepLinkURL,
   validateExternalURL,
@@ -15,6 +16,7 @@ import {
   peekAccountWindowManager,
 } from '../utils/account/accountWindowManager.js';
 import { loadAccountURL, getAccountURL } from '../utils/account/accountNavigation.js';
+import { isSignInPending } from '../utils/account/bootstrapWatcher.js';
 import { extractDeepLinkFromArgv } from '../utils/account/deepLinkUtils.js';
 import { addTrackedListener } from '../utils/lifecycle/resourceCleanup.js';
 import { openExternal } from '../utils/security/shellWrapper.js';
@@ -53,8 +55,8 @@ function detachPendingReplay(): void {
 }
 
 /**
- * Replay a buffered deep link once the account reaches authenticated Chat.
- * One-shot: the first `isAuthenticatedChatUrl` `did-navigate` drains the buffer.
+ * Replay a buffered deep link once the sign-in of the account has finished.
+ * One-shot: the first `isFinishedSignIn` navigation drains the buffer.
  */
 function armPendingReplay(manager: IAccountWindowManager, accountIndex: AccountIndex): void {
   detachPendingReplay();
@@ -63,8 +65,8 @@ function armPendingReplay(manager: IAccountWindowManager, accountIndex: AccountI
     return;
   }
 
-  const onNavigate = (_event: Electron.Event, nextUrl: string): void => {
-    if (!isAuthenticatedChatUrl(nextUrl)) {
+  const onNavigate = (_event: Electron.Event, nextUrl: string, httpStatus: number): void => {
+    if (!isFinishedSignIn(nextUrl, httpStatus)) {
       return;
     }
     detachPendingReplay();
@@ -86,6 +88,17 @@ function armPendingReplay(manager: IAccountWindowManager, accountIndex: AccountI
       // webContents already gone
     }
   };
+}
+
+/**
+ * True on a Google sign-in page. Until the account shows Chat, any other web page counts as part of
+ * the login too: a company login page, or the landing page that stays beside a login popup.
+ */
+function isSigningIn(accountIndex: AccountIndex, currentUrl: string): boolean {
+  if (isGoogleAuthUrl(currentUrl)) return true;
+  return (
+    isSignInPending(accountIndex) && currentUrl.startsWith('https://') && !isChatUrl(currentUrl)
+  );
 }
 
 function navigateToUrl(url: string): void {
@@ -117,9 +130,9 @@ function navigateToUrl(url: string): void {
   manager.focusAccount(accountIndex);
 
   const currentUrl = getAccountURL(manager, accountIndex);
-  if (currentUrl !== null && isGoogleAuthUrl(currentUrl)) {
+  if (currentUrl !== null && isSigningIn(accountIndex, currentUrl)) {
     pendingDeepLinkUrl = url;
-    log.info('[DeepLink] Google auth in progress, buffering URL');
+    log.info('[DeepLink] Sign-in in progress, buffering URL');
     armPendingReplay(manager, accountIndex);
     return;
   }

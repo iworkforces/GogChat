@@ -10,7 +10,8 @@ import {
   validateAppleSystemPreferencesURL,
   isWhitelistedHost,
   validateDeepLinkURL,
-  isAuthenticatedChatUrl,
+  isFinishedSignIn,
+  isChatUrl,
   isGoogleAuthUrl,
 } from './urlValidators.js';
 
@@ -345,6 +346,39 @@ describe('isWhitelistedHost', () => {
 });
 
 // ---------------------------------------------------------------------------
+// isChatUrl
+// ---------------------------------------------------------------------------
+describe('isChatUrl', () => {
+  it.each([
+    'https://chat.google.com',
+    'https://chat.google.com/',
+    'https://chat.google.com/u/1/app',
+    'https://chat.google.com/room/AAAA?cls=10#top',
+    'https://mail.google.com/chat',
+    'https://mail.google.com/chat/u/0/#chat/home',
+  ])('accepts %s', (url) => {
+    expect(isChatUrl(url)).toBe(true);
+  });
+
+  it.each([
+    'https://accounts.google.com/v3/signin/identifier?continue=https://chat.google.com/',
+    'https://login.example.com/saml',
+    'https://workspace.google.com/products/chat/',
+    'https://mail.google.com/mail/u/0/',
+    'https://mail.google.com/chatter',
+    'http://chat.google.com/',
+    'https://chat.google.com.example.com/',
+    'https://sub.chat.google.com/',
+    'https://chat.google.com@example.com/',
+    'file:///offline.html',
+    'about:blank',
+    '',
+  ])('rejects %s', (url) => {
+    expect(isChatUrl(url)).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // validateDeepLinkURL
 // ---------------------------------------------------------------------------
 describe('validateDeepLinkURL', () => {
@@ -478,98 +512,27 @@ describe('validateDeepLinkURL', () => {
 });
 
 // ---------------------------------------------------------------------------
-// isAuthenticatedChatUrl
+// isFinishedSignIn
 // ---------------------------------------------------------------------------
-describe('isAuthenticatedChatUrl', () => {
-  describe('authenticated URLs — chat.google.com', () => {
-    it('returns true for /u/0/', () => {
-      expect(isAuthenticatedChatUrl('https://chat.google.com/u/0/')).toBe(true);
-    });
-
-    it('returns true for /u/1 (no trailing slash)', () => {
-      expect(isAuthenticatedChatUrl('https://chat.google.com/u/1')).toBe(true);
-    });
-
-    it('returns true for /u/0 with deeper path', () => {
-      expect(isAuthenticatedChatUrl('https://chat.google.com/u/0/room/AAAA9BixgjY')).toBe(true);
-    });
-
-    it('returns true for multi-digit account index', () => {
-      expect(isAuthenticatedChatUrl('https://chat.google.com/u/12/')).toBe(true);
-    });
+describe('isFinishedSignIn', () => {
+  it.each([
+    ['https://chat.google.com/', 200],
+    ['https://chat.google.com/u/3/app', 304],
+    ['https://mail.google.com/chat/u/0/', 399],
+  ])('accepts %s with status %i', (url, status) => {
+    expect(isFinishedSignIn(url, status)).toBe(true);
   });
 
-  describe('authenticated URLs — mail.google.com', () => {
-    it('returns true for /chat/u/0/', () => {
-      expect(isAuthenticatedChatUrl('https://mail.google.com/chat/u/0/')).toBe(true);
-    });
-
-    it('returns true for /chat/u/1/r/abc', () => {
-      expect(isAuthenticatedChatUrl('https://mail.google.com/chat/u/1/r/abc')).toBe(true);
-    });
-
-    it('returns true for /chat/u/0 (no trailing slash)', () => {
-      expect(isAuthenticatedChatUrl('https://mail.google.com/chat/u/0')).toBe(true);
-    });
+  it.each([199, 400, 404, 503, -1, undefined])('rejects Chat with status %s', (status) => {
+    expect(isFinishedSignIn('https://chat.google.com/', status)).toBe(false);
   });
 
-  describe('unauthenticated / non-Chat URLs', () => {
-    it('returns false for bare chat.google.com (no /u/N)', () => {
-      expect(isAuthenticatedChatUrl('https://chat.google.com/')).toBe(false);
-      expect(isAuthenticatedChatUrl('https://chat.google.com')).toBe(false);
-    });
-
-    it('returns false for accounts.google.com', () => {
-      expect(isAuthenticatedChatUrl('https://accounts.google.com/signin')).toBe(false);
-    });
-
-    it('returns false for mail.google.com non-chat path', () => {
-      expect(isAuthenticatedChatUrl('https://mail.google.com/mail/u/0/')).toBe(false);
-    });
-
-    it('returns false for non-Google domains', () => {
-      expect(isAuthenticatedChatUrl('https://evil.com/u/0/')).toBe(false);
-    });
-
-    it('returns false for http (non-https) URLs', () => {
-      expect(isAuthenticatedChatUrl('http://chat.google.com/u/0/')).toBe(false);
-    });
-  });
-
-  describe('input validation', () => {
-    it('returns false for non-string input', () => {
-      expect(isAuthenticatedChatUrl(null)).toBe(false);
-      expect(isAuthenticatedChatUrl(undefined)).toBe(false);
-      expect(isAuthenticatedChatUrl(42)).toBe(false);
-      expect(isAuthenticatedChatUrl({})).toBe(false);
-    });
-
-    it('returns false for empty string', () => {
-      expect(isAuthenticatedChatUrl('')).toBe(false);
-    });
-
-    it('returns false for unparseable strings', () => {
-      expect(isAuthenticatedChatUrl('not a url')).toBe(false);
-    });
-  });
-
-  describe('edge cases', () => {
-    it('returns false for /u/ without a digit', () => {
-      expect(isAuthenticatedChatUrl('https://chat.google.com/u/')).toBe(false);
-      expect(isAuthenticatedChatUrl('https://chat.google.com/u/abc')).toBe(false);
-    });
-
-    it('handles URLs with query strings', () => {
-      expect(isAuthenticatedChatUrl('https://chat.google.com/u/0/?authuser=0')).toBe(true);
-    });
-
-    it('handles URLs with fragments', () => {
-      expect(isAuthenticatedChatUrl('https://chat.google.com/u/0/#section')).toBe(true);
-    });
-
-    it('returns false for chat.google.com with /u/N buried in query', () => {
-      expect(isAuthenticatedChatUrl('https://chat.google.com/?redirect=/u/0')).toBe(false);
-    });
+  it.each([
+    'https://accounts.google.com/v3/signin/identifier',
+    'https://login.example.com/saml',
+    'https://workspace.google.com/products/chat/',
+  ])('rejects %s with status 200', (url) => {
+    expect(isFinishedSignIn(url, 200)).toBe(false);
   });
 });
 

@@ -9,7 +9,7 @@
 | Area                 | Path         | Guide                 |
 | -------------------- | ------------ | --------------------- |
 | Account backends     | `account/`   | `account/AGENTS.md`   |
-| Config cache/access  | `config/`    | `config/AGENTS.md`    |
+| Settings store       | `config/`    | `config/AGENTS.md`    |
 | IPC pipeline         | `ipc/`       | `ipc/AGENTS.md`       |
 | Lifecycle/resources  | `lifecycle/` | `lifecycle/AGENTS.md` |
 | Platform/menu/badges | `platform/`  | `platform/AGENTS.md`  |
@@ -17,19 +17,19 @@
 
 ## Utility ownership
 
-- `account/` owns BrowserWindow and WebContentsView account backends, WC-first `accountNavigation`, shared `accountWebPreferences`, multi-account `accountWebContentsHooks`, `accountLifecycleHelpers` / `accountWindowsStore` composition, hydration ownership, `enumerateAccountWebContents()`, sparse indices/visibility, and WCV host `ready-to-show` notification permission ensure.
+- `account/` owns BrowserWindow and WebContentsView account backends, WC-first `accountNavigation`, shared `accountWebPreferences`, multi-account `accountWebContentsHooks`, `accountLifecycleHelpers` / `accountWindowsStore` composition, hydration ownership, `enumerateAccountWebContents()`, sparse indices/visibility, the startup reveal and hidden-launch hold (`startupReveal.ts`), and the notification permission ensure when the WCV host is first shown.
 - `lifecycle/` owns feature execution, cleanup tracking, errors, performance monitors/export/finalizer, local CDP JSON (`cdpMetrics`), optional config profiling, and context storage.
 - `ipc/` owns main-side handler wrappers (`defineIPC` for new handlers), rate limiting, dedup, fast-path send helpers, and validators.
 - `security/` owns shell wrappers, SafeStorage secure flags (e.g. CDP kill switch; residual cert-pin key unused for TLS), permission/CSP helpers, media access, **notification authorization** (`notificationAccess.ts`), and encryption key utilities. Custom certificate pinning is **not** owned here (feature removed; Chromium is TLS trust).
 - `platform/` owns dock/app badges (startup does not create a menu-bar tray), native notification **presentation** (`nativeNotification`, `notificationFocus`, account label/identity helpers), unread-delta visibility gate, icon cache, dock/menu helpers, window defaults, **native About/Update dialog chrome** (`dialogChrome.ts`, `updateWindow.ts`), and help-menu builders (shared across arm64/x64 packaging arches).
-- `config/` owns typed electron-store schema/cache helpers only; secure flags are not config.
+- `config/` owns the settings schema and how the encrypted settings are opened, repaired and re-encrypted; secure flags are not config.
 
 ## Resource rules
 
 - `cacheWarmer` is dynamically imported from `registerAppReady` (bundle budget).
 - Deep performance notes live in `PERFORMANCE_UTILITIES.md` when present; always prefer `lifecycle/AGENTS.md` and `performanceTypes.ts` for the versioned export contract, MB units, and finalizer ownership.
 - Main-process timers/listeners must be tracked with `createTrackedInterval`, `createTrackedTimeout`, `addTrackedListener`, `registerCleanupTask`, or `registerGlobalCleanupCallback`.
-- Bare timer exceptions must be documented and rare; `errorHandler` has a circular-dependency exception.
+- Bare timer exceptions must be documented and rare; `errorHandler` has one, so that the quit after an uncaught exception depends on no other module.
 - Cleanups should be idempotent and safe during partial startup failures.
 - Metrics export must not run from ad-hoc feature code; use the finalizer path.
 

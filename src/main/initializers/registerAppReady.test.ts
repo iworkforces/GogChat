@@ -1,24 +1,29 @@
+import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { asType } from '../../shared/typeUtils.js';
 import { asAccountIndex } from '../../shared/types/branded.js';
 import type { registerAppReady as RegisterAppReady } from './registerAppReady.js';
-import type { closeStartupAdmission as CloseStartupAdmission } from '../utils/lifecycle/startupAdmission.js';
+import type {
+  closeStartupAdmission as CloseStartupAdmission,
+  isFirstWindowPending as IsFirstWindowPending,
+} from '../utils/lifecycle/startupAdmission.js';
+import type * as StartupReveal from '../utils/account/startupReveal.js';
 
 type ReadyHandler = () => Promise<void> | void;
 type WcListener = (...args: unknown[]) => void;
 
 const mocks = vi.hoisted(() => {
   const order: string[] = [];
-  const didFinishLoadListeners: WcListener[] = [];
-  const didFailLoadListeners: WcListener[] = [];
+  const wcListeners = new Map<string, Set<WcListener>>();
 
   const account0Wc = {
     isDestroyed: vi.fn(() => false),
-    once: vi.fn((event: string, listener: WcListener) => {
-      if (event === 'did-finish-load') didFinishLoadListeners.push(listener);
-    }),
     on: vi.fn((event: string, listener: WcListener) => {
-      if (event === 'did-fail-load') didFailLoadListeners.push(listener);
+      wcListeners.set(event, (wcListeners.get(event) ?? new Set()).add(listener));
+    }),
+    removeListener: vi.fn((event: string, listener: WcListener) => {
+      wcListeners.get(event)?.delete(listener);
     }),
   };
 
@@ -32,24 +37,33 @@ const mocks = vi.hoisted(() => {
     order.push(`preconnect:${opts.url}`);
   });
 
+  const mainWindow = { id: 1, isDestroyed: () => false, showInactive: vi.fn() };
+  const secondWindow = {
+    id: 2,
+    isDestroyed: () => false,
+    showInactive: vi.fn(() => order.push('show-inactive:2')),
+  };
+
   const accountWindowManager = {
     markAsBootstrap: vi.fn(),
     createAccountWindow: vi.fn<(url: string, index: number) => void>(),
     getAccountWebContents: vi.fn(() => account0Wc),
     hostWebContents: hostOnlyWc,
+    getAllWindows: vi.fn((): unknown[] => [mainWindow, secondWindow]),
+    selectAccount: vi.fn((index: number) => order.push(`select-account:${index}`)),
+    focusAccount: vi.fn((index: number) => order.push(`focus-account:${index}`)),
   };
-
-  const mainWindow = { id: 1, isDestroyed: () => false };
 
   return {
     order,
-    didFinishLoadListeners,
-    didFailLoadListeners,
+    wcListeners,
     account0Wc,
     hostOnlyWc,
     preconnect,
     accountWindowManager,
     mainWindow,
+    secondWindow,
+    getWindowDefaults: vi.fn(() => ({ startHidden: false })),
     whenReadyThen: vi.fn((handler: ReadyHandler) => {
       return Promise.resolve()
         .then(handler)
@@ -59,7 +73,12 @@ const mocks = vi.hoisted(() => {
       whenReady: vi.fn(),
       quit: vi.fn(),
       isPackaged: true,
+      commandLine: { hasSwitch: vi.fn((_name: string) => false) },
+      getPath: vi.fn((_name: string) => ''),
     },
+    showMessageBox: vi.fn(async (_options: { type: string; message: string; detail: string }) => ({
+      response: 0,
+    })),
     sessionFromPartition: vi.fn(() => ({ preconnect })),
     initializeErrorHandler: vi.fn(),
     registerGlobalCleanups: vi.fn(async () => {
@@ -75,6 +94,9 @@ const mocks = vi.hoisted(() => {
     prepareAccountWindows: vi.fn(async () => {
       order.push('prepare-account-windows');
     }),
+    prepareAccountBackend: vi.fn(async () => {
+      order.push('prepare-account-backend');
+    }),
     getAccountWindowManager: vi.fn(() => accountWindowManager),
     createAccountWindow: vi.fn(() => {
       order.push('create-account-0');
@@ -86,9 +108,7 @@ const mocks = vi.hoisted(() => {
     notifyDocumentLoadComplete: vi.fn(() => {
       order.push('notify-document-load-complete');
     }),
-    notifyDocumentLoadFailed: vi.fn(() => {
-      order.push('notify-document-load-failed');
-    }),
+    noteDocumentLoad: vi.fn(),
     warmInitialIcons: vi.fn(() => {
       order.push('warm-initial-icons');
     }),
@@ -103,11 +123,13 @@ const mocks = vi.hoisted(() => {
       order.push(`mark:${name}`);
     }),
     sampleAllRenderers: vi.fn(),
+    showOfflinePage: vi.fn(async () => {}),
   };
 });
 
 vi.mock('electron', () => ({
   app: mocks.app,
+  dialog: { showMessageBox: mocks.showMessageBox },
   session: { fromPartition: mocks.sessionFromPartition },
 }));
 vi.mock('electron-log', () => ({
@@ -123,6 +145,7 @@ vi.mock('../utils/lifecycle/errorHandler.js', () => ({
   initializeErrorHandler: mocks.initializeErrorHandler,
 }));
 vi.mock('../utils/account/accountWindowManager.js', () => ({
+  prepareAccountBackend: mocks.prepareAccountBackend,
   getAccountWindowManager: mocks.getAccountWindowManager,
   createAccountWindow: mocks.createAccountWindow,
   getWindowForAccount: mocks.getWindowForAccount,
@@ -136,9 +159,13 @@ vi.mock('../config.js', () => ({
 vi.mock('../utils/account/accountWindowPersistenceBridge.js', () => ({
   prepareAccountWindows: mocks.prepareAccountWindows,
 }));
+vi.mock('../utils/platform/windowUtils.js', () => ({
+  getWindowDefaults: mocks.getWindowDefaults,
+}));
 vi.mock('../utils/account/retainedAccounts.js', () => ({
   listRetainedAccountIndices: mocks.listRetainedAccountIndices,
 }));
+vi.mock('../features/inOnline.js', () => ({ showOfflinePage: mocks.showOfflinePage }));
 vi.mock('../utils/account/cacheWarmer.js', () => ({
   warmInitialIcons: mocks.warmInitialIcons,
   warmSoonDeferredIcons: mocks.warmSoonDeferredIcons,
@@ -159,11 +186,14 @@ vi.mock('../utils/lifecycle/featureContextStore.js', () => ({
 vi.mock('../utils/lifecycle/performanceFinalizer.js', () => ({
   armPerformanceFinalizer: mocks.armPerformanceFinalizer,
   notifyDocumentLoadComplete: mocks.notifyDocumentLoadComplete,
+  noteDocumentLoad: mocks.noteDocumentLoad,
 }));
 
 import log from 'electron-log';
 import {
   SECRET_AUTH_URL,
+  SENTINELS,
+  collectStrings,
   expectNoSentinels,
   makeSecretError,
   messagesAt,
@@ -171,6 +201,8 @@ import {
 } from '../../../tests/mocks/logCapture';
 let registerAppReady: typeof RegisterAppReady;
 let closeStartupAdmission: typeof CloseStartupAdmission;
+let isFirstWindowPending: typeof IsFirstWindowPending;
+let startupReveal: typeof StartupReveal;
 
 const scheduledImmediates: Array<(...args: unknown[]) => void> = [];
 
@@ -181,7 +213,9 @@ function flushImmediate(): void {
   }
 }
 
-async function runReady(): Promise<void> {
+async function runReady(
+  registerCleanupTask: (name: string, cleanup: () => void) => void = vi.fn()
+): Promise<void> {
   let readyHandler: ReadyHandler | undefined;
   mocks.app.whenReady.mockImplementation(() => ({
     then(handler: ReadyHandler) {
@@ -201,7 +235,7 @@ async function runReady(): Promise<void> {
     windowFactory: { createWindow: vi.fn() },
     setMainWindow: vi.fn(),
     getMainWindow: vi.fn(() => mocks.mainWindow as never),
-    registerCleanupTask: vi.fn(),
+    registerCleanupTask,
   });
 
   await vi.waitFor(() => {
@@ -209,16 +243,24 @@ async function runReady(): Promise<void> {
   });
 }
 
+function emitAccount0(event: string, ...args: unknown[]): void {
+  for (const listener of [...(mocks.wcListeners.get(event) ?? [])]) listener(...args);
+}
+
+function account0ListenerCount(): number {
+  return [...mocks.wcListeners.values()].reduce((sum, listeners) => sum + listeners.size, 0);
+}
 describe('registerAppReady characterization', () => {
   const originalPreconnect = process.env['GOGCHAT_DISABLE_PRECONNECT'];
 
   beforeEach(async () => {
     vi.resetModules();
     ({ registerAppReady } = await import('./registerAppReady.js'));
-    ({ closeStartupAdmission } = await import('../utils/lifecycle/startupAdmission.js'));
+    ({ closeStartupAdmission, isFirstWindowPending } =
+      await import('../utils/lifecycle/startupAdmission.js'));
+    startupReveal = await import('../utils/account/startupReveal.js');
     mocks.order.length = 0;
-    mocks.didFinishLoadListeners.length = 0;
-    mocks.didFailLoadListeners.length = 0;
+    mocks.wcListeners.clear();
     scheduledImmediates.length = 0;
     vi.spyOn(global, 'setImmediate').mockImplementation(((fn: (...args: unknown[]) => void) => {
       scheduledImmediates.push(fn);
@@ -238,6 +280,9 @@ describe('registerAppReady characterization', () => {
     mocks.prepareAccountWindows.mockImplementation(async () => {
       mocks.order.push('prepare-account-windows');
     });
+    mocks.prepareAccountBackend.mockImplementation(async () => {
+      mocks.order.push('prepare-account-backend');
+    });
     mocks.runDeferredPhase.mockImplementation(async () => {
       mocks.order.push('deferred-phase');
     });
@@ -245,6 +290,13 @@ describe('registerAppReady characterization', () => {
     mocks.listRetainedAccountIndices.mockReturnValue([0]);
     mocks.accountWindowManager.getAccountWebContents.mockReturnValue(mocks.account0Wc);
     mocks.app.isPackaged = true;
+    mocks.app.commandLine.hasSwitch.mockImplementation(() => false);
+    mocks.getWindowDefaults.mockReturnValue({ startHidden: false });
+    mocks.accountWindowManager.createAccountWindow.mockReset();
+    mocks.createAccountWindow.mockImplementation(() => {
+      mocks.order.push('create-account-0');
+      return mocks.mainWindow;
+    });
     delete process.env['GOGCHAT_DISABLE_PRECONNECT'];
   });
 
@@ -292,7 +344,7 @@ describe('registerAppReady characterization', () => {
     mocks.listRetainedAccountIndices.mockReturnValue([0, 2, 7]);
     mocks.accountWindowManager.createAccountWindow.mockImplementation(() => {
       expect(mocks.accountWindowManager.markAsBootstrap).toHaveBeenCalledWith(asAccountIndex(0));
-      expect(mocks.didFinishLoadListeners).toHaveLength(1);
+      expect(account0ListenerCount()).toBe(3);
     });
     await runReady();
     await vi.waitFor(() => expect(mocks.runPhase).toHaveBeenCalledWith('ui', expect.anything()));
@@ -310,6 +362,51 @@ describe('registerAppReady characterization', () => {
     expect(mocks.armPerformanceFinalizer).toHaveBeenCalledTimes(1);
   });
 
+  describe('failed account loads', () => {
+    /** Account 0 whose first page is refused before `createAccountWindow` has returned. */
+    const refuseFirstPage = async (): Promise<EventEmitter> => {
+      const { notifyAccountWebContentsCreated } =
+        await import('../utils/account/accountWebContentsHooks.js');
+      const page = Object.assign(new EventEmitter(), { isDestroyed: () => false });
+      mocks.createAccountWindow.mockImplementation(() => {
+        notifyAccountWebContentsCreated({
+          accountIndex: asAccountIndex(0),
+          webContents: asType<Electron.WebContents>(page),
+          backend: 'browser-window',
+        });
+        page.emit('did-fail-load', {}, -102, 'ERR_CONNECTION_REFUSED', 'https://a.test/', true);
+        page.emit('did-stop-loading');
+        return mocks.mainWindow;
+      });
+      return page;
+    };
+
+    it('shows the offline page even when the connection is refused at once', async () => {
+      const page = await refuseFirstPage();
+      const registerCleanupTask = vi.fn<(name: string, cleanup: () => void) => void>();
+      await runReady(registerCleanupTask);
+      await vi.waitFor(() => expect(mocks.showOfflinePage).toHaveBeenCalledTimes(1));
+      expect(mocks.showOfflinePage).toHaveBeenCalledWith(
+        mocks.accountWindowManager,
+        expect.objectContaining({ accountIndex: 0, webContents: page })
+      );
+
+      registerCleanupTask.mock.calls.find(([name]) => name === 'failedLoads')?.[1]();
+      expect(page.eventNames()).toEqual([]);
+    });
+
+    it('logs without details when the offline page cannot be shown', async () => {
+      mocks.showOfflinePage.mockRejectedValueOnce(makeSecretError());
+      await refuseFirstPage();
+      await runReady();
+      await vi.waitFor(() =>
+        expect(messagesAt(spiesOf(log), 'error')).toEqual([
+          '[Main] Failed to show the offline page:',
+        ])
+      );
+      expectNoSentinels(spiesOf(log), 1);
+    });
+  });
   it('keeps primary startup and other retained accounts usable when one restore fails', async () => {
     mocks.listRetainedAccountIndices.mockReturnValue([0, 2, 7]);
     mocks.accountWindowManager.createAccountWindow.mockImplementationOnce(() => {
@@ -342,53 +439,461 @@ describe('registerAppReady characterization', () => {
     expect(mocks.runPhase).not.toHaveBeenCalledWith('ui', expect.anything());
   });
 
-  it('attaches load markers to account WebContents, not a WCV host, and treats hard fail-load as non-terminal', async () => {
-    await runReady();
-    await vi.waitFor(() =>
+  describe('reveal', () => {
+    function retainTwoAccounts(): void {
+      mocks.listRetainedAccountIndices.mockReturnValue([0, 2]);
+      mocks.accountWindowManager.createAccountWindow.mockImplementation((_url, index) => {
+        mocks.order.push(`create-account-${index}`);
+      });
+    }
+
+    async function finishStartup(): Promise<void> {
+      await runReady();
+      await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
+      flushImmediate();
+      await vi.waitFor(() => expect(mocks.runDeferredPhase).toHaveBeenCalled());
+    }
+
+    it('shows retained windows without focus, then account 0, before the UI phase and before any page loads', async () => {
+      retainTwoAccounts();
+      await finishStartup();
+
+      const from = mocks.order.indexOf('create-account-2');
+      expect(mocks.order.slice(from, mocks.order.indexOf('phase:ui') + 1)).toEqual([
+        'create-account-2',
+        'show-inactive:2',
+        'focus-account:0',
+        'phase:ui',
+      ]);
+      expect(mocks.mainWindow.showInactive).not.toHaveBeenCalled();
+      expect(mocks.notifyDocumentLoadComplete).not.toHaveBeenCalled();
+      expect(startupReveal.areWindowsHeld()).toBe(false);
+    });
+
+    it.each(['app.startHidden', '--hidden'])('shows no window with %s', async (cause) => {
+      if (cause === '--hidden') {
+        mocks.app.commandLine.hasSwitch.mockImplementation((name) => name === 'hidden');
+      } else {
+        mocks.getWindowDefaults.mockReturnValue({ startHidden: true });
+      }
+      retainTwoAccounts();
+      mocks.createAccountWindow.mockImplementation(() => {
+        // A saved maximized state is applied on creation, so the hold has to be in place by then.
+        mocks.order.push(`create-account-0:held=${startupReveal.areWindowsHeld()}`);
+        return mocks.mainWindow;
+      });
+      await finishStartup();
+
+      expect(mocks.order).toContain('create-account-0:held=true');
+      expect(mocks.accountWindowManager.focusAccount).not.toHaveBeenCalled();
+      expect(mocks.secondWindow.showInactive).not.toHaveBeenCalled();
+      expect(mocks.mainWindow.showInactive).not.toHaveBeenCalled();
+      const selected = mocks.order.indexOf('select-account:0');
+      expect(selected).toBeGreaterThan(mocks.order.indexOf('create-account-2'));
+      expect(selected).toBeLessThan(mocks.order.indexOf('phase:ui'));
+    });
+
+    it('counts a hidden launch as starting until the UI phase has finished', async () => {
+      mocks.getWindowDefaults.mockReturnValue({ startHidden: true });
+      const held = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      mocks.runPhase.mockImplementation(async (phase: string) => {
+        if (phase !== 'ui') return;
+        entered.resolve();
+        await held.promise;
+      });
+      await runReady();
+      await entered.promise;
+      expect(startupReveal.isHiddenStartup()).toBe(true);
+
+      held.resolve();
+      await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
+      expect(startupReveal.isHiddenStartup()).toBe(false);
+      expect(startupReveal.areWindowsHeld()).toBe(true);
+    });
+
+    it('shows nothing when the app quits while the retained accounts are restored', async () => {
+      retainTwoAccounts();
+      mocks.accountWindowManager.createAccountWindow.mockImplementation(() => {
+        closeStartupAdmission();
+      });
+      await runReady();
+      await vi.waitFor(() =>
+        expect(mocks.accountWindowManager.createAccountWindow).toHaveBeenCalled()
+      );
+      for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+
+      expect(mocks.accountWindowManager.focusAccount).not.toHaveBeenCalled();
+      expect(mocks.secondWindow.showInactive).not.toHaveBeenCalled();
+      expect(mocks.runPhase).not.toHaveBeenCalledWith('ui', expect.anything());
+    });
+  });
+  describe('startup failures', () => {
+    const logFolder = '/Users/example/Library/Logs/GogChat';
+
+    /** What a full disk or a broken file throws: secrets in every field, a code that is safe to show. */
+    function diskError(): Error {
+      return Object.assign(makeSecretError(), { code: 'EACCES' });
+    }
+
+    function failPhase(failing: string): void {
+      mocks.runPhase.mockImplementation(async (phase: string) => {
+        if (phase === failing) throw diskError();
+      });
+    }
+
+    function shownMessages(): Array<{ type: string; message: string; detail: string }> {
+      return mocks.showMessageBox.mock.calls.map(([options]) => options);
+    }
+
+    /** One log entry, equal to the message on screen, with nothing of the original error. */
+    function expectExplained(...parts: string[]): void {
+      const [shown] = shownMessages();
+      expect(shownMessages()).toHaveLength(1);
+      expect(shown?.type).toBe('error');
+      for (const part of parts) expect(shown?.message).toContain(part);
+      expect(shown?.detail).toContain(logFolder);
+      expect(messagesAt(spiesOf(log), 'error')).toEqual([`[Main] ${shown?.message}`]);
+      expectNoSentinels(spiesOf(log));
+      const texts = collectStrings(shownMessages()).join('\n');
+      expect(SENTINELS.filter((sentinel) => texts.includes(sentinel))).toEqual([]);
+    }
+
+    beforeEach(() => {
+      vi.stubEnv('CI', undefined);
+      vi.stubEnv('TESTING', undefined);
+      mocks.app.getPath.mockReturnValue(logFolder);
+      mocks.showMessageBox.mockImplementation(async () => ({ response: 0 }));
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it.each<[string, () => void, string]>([
+      [
+        'the cleanup setup',
+        () => mocks.registerGlobalCleanups.mockRejectedValueOnce(diskError()),
+        'prepare its shutdown',
+      ],
+      ['a required security feature', () => failPhase('security'), 'load its security features'],
+      ['a required critical feature', () => failPhase('critical'), 'load its basic features'],
+      [
+        'the settings store',
+        () => mocks.initializeStore.mockRejectedValueOnce(diskError()),
+        'open its settings',
+      ],
+      [
+        'the account backend',
+        () => mocks.prepareAccountBackend.mockRejectedValueOnce(diskError()),
+        'load its account windows',
+      ],
+      [
+        'the account manager',
+        () =>
+          mocks.getAccountWindowManager.mockImplementationOnce(() => {
+            throw diskError();
+          }),
+        'load its account windows',
+      ],
+      [
+        'the first account window',
+        () =>
+          mocks.createAccountWindow.mockImplementationOnce(() => {
+            throw diskError();
+          }),
+        'open the first account window',
+      ],
+      [
+        'the retained accounts',
+        () =>
+          mocks.listRetainedAccountIndices.mockImplementationOnce(() => {
+            throw diskError();
+          }),
+        'restore the other accounts',
+      ],
+      [
+        'the reveal',
+        () =>
+          mocks.accountWindowManager.focusAccount.mockImplementationOnce(() => {
+            throw diskError();
+          }),
+        'show its windows',
+      ],
+      ['a required interface feature', () => failPhase('ui'), 'load its interface features'],
+    ])('explains a failure of %s, then quits once', async (_name, fail, step) => {
+      const answer = Promise.withResolvers<{ response: number }>();
+      mocks.showMessageBox.mockImplementation(() => answer.promise);
+      fail();
+      await runReady();
+      await vi.waitFor(() => expect(mocks.showMessageBox).toHaveBeenCalled());
+
+      expectExplained(step, 'Error', 'EACCES');
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+      answer.resolve({ response: 0 });
+      await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
+      expect(mocks.runDeferredPhase).not.toHaveBeenCalled();
+    });
+
+    it('names the step that failed first when two parallel steps fail', async () => {
+      const store = Promise.withResolvers<void>();
+      mocks.initializeStore.mockImplementation(() => store.promise);
+      mocks.runPhase.mockImplementation(async (phase: string) => {
+        if (phase !== 'critical') return;
+        void Promise.resolve().then(() => store.reject(new RangeError('second')));
+        throw new TypeError('first');
+      });
+      await runReady();
+      await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
+
+      expectExplained('load its basic features', 'TypeError');
+    });
+
+    it.each<[string, unknown]>([
+      [
+        'a code and a class name that hold free text',
+        Object.assign(makeSecretError(), { name: SECRET_AUTH_URL }),
+      ],
+      ['a thrown string', SECRET_AUTH_URL],
+    ])('leaves out %s', async (_name, thrown) => {
+      mocks.initializeStore.mockRejectedValueOnce(thrown);
+      await runReady();
+      await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
+
+      expectExplained('open its settings', 'unknown error');
+    });
+
+    it.each(['CI', 'TESTING'])('only logs the failure and quits with %s set', async (name) => {
+      vi.stubEnv(name, '1');
+      mocks.initializeStore.mockRejectedValueOnce(diskError());
+      await runReady();
+      await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
+
+      expect(mocks.showMessageBox).not.toHaveBeenCalled();
+      const [entry, ...others] = messagesAt(spiesOf(log), 'error');
+      expect(entry).toContain('open its settings');
+      expect(entry).toContain('EACCES');
+      expect(others).toEqual([]);
+      expectNoSentinels(spiesOf(log));
+    });
+
+    it('logs the failure without a message or a second quit when the user has already quit', async () => {
+      mocks.initializeStore.mockImplementation(async () => {
+        closeStartupAdmission();
+        throw diskError();
+      });
+      await runReady();
+      await vi.waitFor(() => expect(log.error).toHaveBeenCalled());
+      for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+
+      expect(messagesAt(spiesOf(log), 'error')).toEqual([
+        expect.stringContaining('open its settings'),
+      ]);
+      expectNoSentinels(spiesOf(log));
+      expect(mocks.showMessageBox).not.toHaveBeenCalled();
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+    });
+
+    it('does not quit again when the user quits while the message is open', async () => {
+      const answer = Promise.withResolvers<{ response: number }>();
+      mocks.showMessageBox.mockImplementation(() => answer.promise);
+      mocks.initializeStore.mockRejectedValueOnce(diskError());
+      await runReady();
+      await vi.waitFor(() => expect(mocks.showMessageBox).toHaveBeenCalledTimes(1));
+      closeStartupAdmission();
+      answer.resolve({ response: 0 });
+      for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+
+      expectExplained('open its settings');
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+    });
+
+    it('still quits when the message cannot be shown', async () => {
+      mocks.showMessageBox.mockRejectedValueOnce(makeSecretError());
+      mocks.initializeStore.mockRejectedValueOnce(diskError());
+      await runReady();
+      await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
+
+      expect(messagesAt(spiesOf(log), 'error')).toHaveLength(2);
+      expectNoSentinels(spiesOf(log), 2);
+    });
+
+    it('starts with default positions when the saved window position cannot be copied', async () => {
+      mocks.prepareAccountWindows.mockRejectedValueOnce(diskError());
+      await runReady();
+      await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
+
+      expect(mocks.createAccountWindow).toHaveBeenCalledTimes(1);
+      expect(mocks.runPhase).toHaveBeenCalledWith('ui', expect.anything());
+      expect(messagesAt(spiesOf(log), 'error')).toHaveLength(1);
+      expectNoSentinels(spiesOf(log));
+      expect(mocks.showMessageBox).not.toHaveBeenCalled();
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+    });
+
+    it('shows no message when the deferred phase fails', async () => {
+      mocks.runDeferredPhase.mockRejectedValueOnce(diskError());
+      await runReady();
+      await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
+      flushImmediate();
+      await vi.waitFor(() => expect(log.error).toHaveBeenCalled());
+      for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+
+      expect(mocks.showMessageBox).not.toHaveBeenCalled();
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+    });
+
+    it('treats the first window as pending until it has been created', async () => {
+      const pending: boolean[] = [];
+      mocks.createAccountWindow.mockImplementation(() => {
+        pending.push(isFirstWindowPending());
+        return mocks.mainWindow;
+      });
+      await runReady();
+      await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
+
+      expect(pending).toEqual([true]);
+      expect(isFirstWindowPending()).toBe(false);
+    });
+  });
+
+  describe('account-0-content-loaded', () => {
+    const CHAT = 'https://mail.google.com/chat/u/0';
+    const SIGN_IN = 'https://accounts.google.com/v3/signin/identifier';
+
+    const answers = (url: string, status: number): void =>
+      emitAccount0('did-navigate', {}, url, status, '');
+    const finishes = (): void => emitAccount0('did-finish-load');
+    const fails = (code: number, isMainFrame = true): void =>
+      emitAccount0(
+        'did-fail-load',
+        {},
+        code,
+        `failed '${SECRET_AUTH_URL}'`,
+        SECRET_AUTH_URL,
+        isMainFrame
+      );
+    const contentLoadedMarks = (): number =>
+      mocks.order.filter((entry) => entry === 'mark:account-0-content-loaded').length;
+    const outcomes = (): unknown[] => mocks.noteDocumentLoad.mock.calls.map(([outcome]) => outcome);
+
+    beforeEach(async () => {
+      await runReady();
+      await vi.waitFor(() => expect(account0ListenerCount()).toBe(3));
+    });
+
+    it('listens on the account page, not on a WebContentsView host', () => {
       expect(mocks.accountWindowManager.getAccountWebContents).toHaveBeenCalledWith(
         asAccountIndex(0)
-      )
+      );
+      expect(mocks.hostOnlyWc.on).not.toHaveBeenCalled();
+      expect(mocks.hostOnlyWc.once).not.toHaveBeenCalled();
+    });
+
+    it.each([200, 204, 304, 399])(
+      'is set once a document with status %i has finished',
+      (status) => {
+        answers(CHAT, status);
+        expect(contentLoadedMarks()).toBe(0);
+        finishes();
+        expect(contentLoadedMarks()).toBe(1);
+        expect(mocks.notifyDocumentLoadComplete).toHaveBeenCalledTimes(1);
+      }
     );
 
-    expect(mocks.account0Wc.once).toHaveBeenCalledWith('did-finish-load', expect.any(Function));
-    expect(mocks.account0Wc.on).toHaveBeenCalledWith('did-fail-load', expect.any(Function));
-    expect(mocks.hostOnlyWc.once).not.toHaveBeenCalled();
-    expect(mocks.hostOnlyWc.on).not.toHaveBeenCalled();
+    it('is set once and leaves no listener on the page', () => {
+      answers(CHAT, 200);
+      finishes();
+      expect(account0ListenerCount()).toBe(0);
+      answers(CHAT, 200);
+      finishes();
+      expect(contentLoadedMarks()).toBe(1);
+    });
 
-    const finish = mocks.didFinishLoadListeners[0];
-    expect(finish).toBeTypeOf('function');
-    finish?.();
-    expect(mocks.notifyDocumentLoadComplete).toHaveBeenCalledTimes(1);
-    expect(mocks.order).toContain('mark:account-0-content-loaded');
-    expect(mocks.order).toContain('notify-document-load-complete');
+    it('is not set for a refused connection', () => {
+      fails(-102);
+      finishes();
+      expect(contentLoadedMarks()).toBe(0);
+      expect(mocks.notifyDocumentLoadComplete).not.toHaveBeenCalled();
+      expect(outcomes()).toEqual(['network error -102']);
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+    });
 
-    const fail = mocks.didFailLoadListeners[0];
-    expect(fail).toBeTypeOf('function');
-    fail?.(undefined, -2, 'ERR_FAILED', 'https://mail.google.com/chat/u/0', true);
-    expect(mocks.notifyDocumentLoadComplete).toHaveBeenCalledTimes(1);
-    expect(mocks.order).not.toContain('notify-document-load-failed');
-    expect(mocks.app.quit).not.toHaveBeenCalled();
-  });
+    it.each([199, 400, 404, 503])('is not set for an answer with status %i', (status) => {
+      answers(CHAT, status);
+      finishes();
+      expect(contentLoadedMarks()).toBe(0);
+      expect(outcomes()).toEqual([`status ${status}`]);
+    });
 
-  it('logs a hard main-frame load failure without its description or URL', async () => {
-    await runReady();
-    await vi.waitFor(() => expect(mocks.didFailLoadListeners).toHaveLength(1));
-    const fail = mocks.didFailLoadListeners[0];
-
-    fail?.(
-      undefined,
-      -102,
-      `ERR_CONNECTION_REFUSED loading '${SECRET_AUTH_URL}'`,
-      SECRET_AUTH_URL,
-      true
+    it.each(['file:///Applications/GogChat.app/offline.html', 'data:text/html,hi', 'about:blank'])(
+      'is not set for the local page %s, which keeps the earlier outcome',
+      (url) => {
+        fails(-106);
+        answers(url, 200);
+        finishes();
+        expect(contentLoadedMarks()).toBe(0);
+        expect(outcomes()).toEqual(['network error -106']);
+      }
     );
 
-    expect(messagesAt(spiesOf(log), 'warn')).toEqual([
-      '[Main] Account-0 did-fail-load (non-terminal for metrics): code=-102',
-    ]);
-    expectNoSentinels(spiesOf(log));
-  });
+    it('is not set for the error page that follows a good answer', () => {
+      answers(CHAT, 200);
+      fails(-105);
+      finishes();
+      expect(contentLoadedMarks()).toBe(0);
+      expect(outcomes()).toEqual(['status 200', 'network error -105']);
+    });
 
+    it('is set by the sign-in page after a cancelled and a failed load', () => {
+      fails(-3);
+      fails(-102);
+      finishes();
+      answers(SIGN_IN, 200);
+      finishes();
+      expect(contentLoadedMarks()).toBe(1);
+    });
+
+    it('keeps the document in place when a later navigation is cancelled', () => {
+      answers(CHAT, 200);
+      fails(-3);
+      finishes();
+      expect(contentLoadedMarks()).toBe(1);
+      expect(outcomes()).toEqual(['status 200']);
+    });
+
+    it('reports a cancelled load when nothing else is known', () => {
+      fails(-3);
+      expect(outcomes()).toEqual(['network error -3']);
+    });
+
+    it('ignores failures inside a frame of the page', () => {
+      answers(CHAT, 200);
+      fails(-102, false);
+      finishes();
+      expect(contentLoadedMarks()).toBe(1);
+      expect(outcomes()).toEqual(['status 200']);
+    });
+
+    it('does nothing once a quit has started', () => {
+      closeStartupAdmission();
+      answers(CHAT, 200);
+      fails(-102);
+      answers(CHAT, 200);
+      finishes();
+      expect(contentLoadedMarks()).toBe(0);
+      expect(outcomes()).toEqual([]);
+      expect(log.warn).not.toHaveBeenCalled();
+    });
+
+    it('logs a failed load without its description or URL', () => {
+      fails(-102);
+      expect(messagesAt(spiesOf(log), 'warn')).toEqual([
+        '[Main] Account-0 did-fail-load (non-terminal for metrics): code=-102',
+      ]);
+      expectNoSentinels(spiesOf(log));
+    });
+  });
   it('logs an error-handler initialization failure without its Error and keeps starting', async () => {
     mocks.initializeErrorHandler.mockImplementationOnce(() => {
       throw makeSecretError();
@@ -401,18 +906,6 @@ describe('registerAppReady characterization', () => {
     ]);
     expect(mocks.app.quit).not.toHaveBeenCalled();
     expectNoSentinels(spiesOf(log));
-  });
-
-  it('logs a store initialization failure and the fatal startup failure without their Errors', async () => {
-    mocks.initializeStore.mockRejectedValueOnce(makeSecretError());
-    await runReady();
-    await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
-
-    expect(messagesAt(spiesOf(log), 'error')).toEqual([
-      '[Main] Failed to initialize critical phase or store',
-      '[Main] Failed to initialize application',
-    ]);
-    expectNoSentinels(spiesOf(log), 2);
   });
 
   it('logs a deferred-phase failure carrying secrets as the fixed placeholder Error', async () => {
@@ -545,6 +1038,48 @@ describe('registerAppReady characterization', () => {
     expect(mocks.order).not.toContain('mark:store-init-end');
   });
 
+  it('loads the account backend after the store and before the manager and account-0 exist', async () => {
+    const held = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    mocks.prepareAccountBackend.mockImplementation(() => {
+      mocks.order.push('prepare-account-backend');
+      entered.resolve();
+      return held.promise;
+    });
+    await runReady();
+    await entered.promise;
+    for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+    expect(mocks.order).toContain('store-init');
+    expect(mocks.getAccountWindowManager).not.toHaveBeenCalled();
+
+    held.resolve();
+    await vi.waitFor(() => expect(mocks.createAccountWindow).toHaveBeenCalled());
+    const backend = mocks.order.indexOf('prepare-account-backend');
+    expect(mocks.order.indexOf('store-init')).toBeLessThan(backend);
+    expect(backend).toBeLessThan(mocks.order.indexOf('create-account-0'));
+    expect(mocks.prepareAccountBackend).toHaveBeenCalledTimes(1);
+  });
+
+  it('creates no window when the app quits while the account backend loads', async () => {
+    const held = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    mocks.prepareAccountBackend.mockImplementation(() => {
+      entered.resolve();
+      return held.promise;
+    });
+    await runReady();
+    await entered.promise;
+    closeStartupAdmission();
+    held.resolve();
+    for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+
+    expect(mocks.getAccountWindowManager).not.toHaveBeenCalled();
+    expect(mocks.createAccountWindow).not.toHaveBeenCalled();
+    expect(mocks.preconnect).not.toHaveBeenCalled();
+    expect(mocks.runPhase).not.toHaveBeenCalledWith('ui', expect.anything());
+    expect(scheduledImmediates).toHaveLength(0);
+  });
+
   it.each([false, true])(
     'guards detached warming across callback/import boundary (started=%s)',
     async (started) => {
@@ -560,7 +1095,7 @@ describe('registerAppReady characterization', () => {
     }
   );
 
-  it('guards document-load and renderer sampling callbacks after quit', async () => {
+  it('guards the renderer sampling callback after quit', async () => {
     mocks.app.isPackaged = false;
     await runReady();
     await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
@@ -568,9 +1103,7 @@ describe('registerAppReady characterization', () => {
     await vi.waitFor(() => expect(mocks.createTrackedInterval).toHaveBeenCalled());
     const sample = mocks.createTrackedInterval.mock.calls[0]?.[0];
     closeStartupAdmission();
-    mocks.didFinishLoadListeners[0]?.();
     sample();
-    expect(mocks.notifyDocumentLoadComplete).not.toHaveBeenCalled();
     expect(mocks.sampleAllRenderers).not.toHaveBeenCalled();
   });
 

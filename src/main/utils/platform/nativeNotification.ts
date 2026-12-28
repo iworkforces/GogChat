@@ -5,15 +5,14 @@
  *   - handleNotification (Chat web Notification bridge IPC)
  *   - badgeHelpers unread-delta fallback (generic banners when enabled)
  *
- * Owns tag de-dupe, auto-dismiss, click → focus, and per-account bridge cooldown.
+ * Owns tag de-dupe, click → focus, and per-account bridge cooldown.
  * Account identity (subtitle / groupId / namespaced tag) is applied by callers
  * or via buildAccountAwareNotificationPayload.
  *
  * A bridge show may carry a document/instance reference (`lifecycle`). That instance is owned by
- * the IPC event's sender, delivers at most one click, and settles exactly once whether the OS,
- * the page, a tag replacement, the auto-dismiss timer, or a navigation/destruction ends it.
- * Settlement never waits for an OS close callback. Uncorrelated shows (unread-delta) keep the
- * original tag-keyed behaviour.
+ * the IPC event's sender, delivers at most one click, and settles exactly once. Notifications stay
+ * until they are dealt with: no time limit closes them, and they outlive the page that sent them.
+ * `notificationEntry.ts` lists what ends one.
  */
 
 import type { BrowserWindow, IpcMainEvent } from 'electron';
@@ -22,11 +21,11 @@ import log from 'electron-log';
 import { BADGE, TIMING } from '../../../shared/constants.js';
 import type { AccountIndex } from '../../../shared/types/branded.js';
 import type { NotificationInstanceRef } from '../../../shared/types/domain.js';
-import { createTrackedTimeout } from '../lifecycle/resourceCleanup.js';
 import { isStartupAdmissionOpen } from '../lifecycle/startupAdmission.js';
 import {
   announceUnshown,
   createEntry,
+  settleAccountEntries,
   settleAllEntries,
   settleEntry,
   trackEntry,
@@ -39,6 +38,7 @@ import {
   releaseNotificationInstanceFromPage,
   resetNotificationInstances,
 } from './notificationLifecycle.js';
+import type { InstanceRelease } from './notificationLifecycle.js';
 import {
   accountNotificationGroupId,
   formatAccountNotificationLabel,
@@ -75,8 +75,11 @@ export type ShowNativeNotificationOptions = {
 /** Monotonic tracking keys for untagged notifications so cleanup can find them. */
 let trackingIdCounter = 0;
 
-/** Last bridge notification show time per account (null key = unknown account). */
-const lastBridgeNotificationAtByAccount = new Map<string, number>();
+/**
+ * Times of the bridge shows that can still pause unread-delta banners, oldest first, per account
+ * (null key = unknown account). The last one decides; a refused show is taken out again.
+ */
+const recentBridgeShowsByAccount = new Map<string, number[]>();
 
 function accountCooldownKey(accountIndex: AccountIndex | null | undefined): string {
   if (accountIndex === null || accountIndex === undefined) {
@@ -89,21 +92,33 @@ function accountCooldownKey(accountIndex: AccountIndex | null | undefined): stri
  * Reset bridge cooldown (unit tests only).
  */
 export function resetBridgeNotificationCooldownForTests(): void {
-  lastBridgeNotificationAtByAccount.clear();
+  recentBridgeShowsByAccount.clear();
 }
 
 export function markBridgeNotificationShown(
   accountIndex: AccountIndex | null | undefined,
   now = Date.now()
 ): void {
-  lastBridgeNotificationAtByAccount.set(accountCooldownKey(accountIndex), now);
+  const key = accountCooldownKey(accountIndex);
+  const recent = (recentBridgeShowsByAccount.get(key) ?? []).filter(
+    (at) => now - at < TIMING.NOTIFICATION_BRIDGE_COOLDOWN_MS
+  );
+  recentBridgeShowsByAccount.set(key, [...recent, now]);
+}
+
+function forgetBridgeNotification(accountIndex: AccountIndex | null, shownAt: number): void {
+  const shows = recentBridgeShowsByAccount.get(accountCooldownKey(accountIndex));
+  const position = shows?.lastIndexOf(shownAt) ?? -1;
+  if (position !== -1) {
+    shows?.splice(position, 1);
+  }
 }
 
 export function wasBridgeNotificationRecentlyShown(
   accountIndex: AccountIndex | null | undefined,
   now = Date.now()
 ): boolean {
-  const at = lastBridgeNotificationAtByAccount.get(accountCooldownKey(accountIndex));
+  const at = recentBridgeShowsByAccount.get(accountCooldownKey(accountIndex))?.at(-1);
   if (at === undefined) {
     return false;
   }
@@ -205,15 +220,29 @@ export function showNativeNotification(
 
     const trackingKey = payload.tag ?? `__gogchat-notif-${trackingIdCounter++}`;
     const { focusWindow, ipcEvent } = options;
-    const created = createEntry(notification, trackingKey, page, () =>
-      focusNotificationSource(ipcEvent, focusWindow)
-    );
+    const shownAt = Date.now();
+    const created = createEntry({
+      notification,
+      trackingKey,
+      accountIndex,
+      page,
+      focus: () => focusNotificationSource(ipcEvent, focusWindow, accountIndex),
+      onShowFailed: () => {
+        if (source === 'bridge') {
+          forgetBridgeNotification(accountIndex, shownAt);
+        }
+      },
+    });
     entry = created;
 
-    if (
-      page &&
-      !bindNotificationInstance(page.sender, page.ref, (why) => settleEntry(created, why))
-    ) {
+    const release = (why: InstanceRelease): void => {
+      if (why === 'page-close') {
+        settleEntry(created, why);
+      } else {
+        created.page = undefined;
+      }
+    };
+    if (page && !bindNotificationInstance(page.sender, page.ref, release)) {
       created.detachNative();
       log.warn('[NativeNotification] Ignoring show for an instance that is already live');
       return false;
@@ -221,22 +250,11 @@ export function showNativeNotification(
 
     trackEntry(created);
 
-    notification.show();
-
+    // Marked first, so that a refusal reported during show() finds its mark and takes it back.
     if (source === 'bridge') {
-      markBridgeNotificationShown(accountIndex);
+      markBridgeNotificationShown(accountIndex, shownAt);
     }
-
-    if (!created.settled) {
-      created.timeout = createTrackedTimeout(
-        () => {
-          log.debug('[NativeNotification] Notification auto-dismissed after 10s:', payload.title);
-          settleEntry(created, 'auto-dismiss');
-        },
-        TIMING.NOTIFICATION_AUTO_DISMISS,
-        'notification-auto-dismiss'
-      );
-    }
+    notification.show();
 
     return true;
   } catch (error: unknown) {
@@ -265,8 +283,13 @@ export function closeNativeNotificationFromPage(
   return releaseNotificationInstanceFromPage(sender.id, ref);
 }
 
+/** Close the notifications of a removed account; nothing is left that a click could open. */
+export function closeAccountNotifications(accountIndex: AccountIndex): void {
+  settleAccountEntries(accountIndex);
+}
+
 /**
- * Close all tracked notifications and clear timers and listeners (feature cleanup).
+ * Close all tracked notifications and clear their listeners (feature cleanup).
  * Silent: pages get no event after cleanup begins.
  */
 export function cleanupActiveNativeNotifications(): void {

@@ -3,212 +3,190 @@
  * Tests inter-process communication between main and renderer
  */
 
-import { test, expect, sendIPCFromMain } from '../helpers/electron-test';
-import { IPC_CHANNELS } from '../../src/shared/constants';
+import {
+  test,
+  expect,
+  dockBadge,
+  isMainWindowVisible,
+  sendIPCFromMain,
+  waitForAllFeatures,
+} from '../helpers/electron-test';
+import type { getPerformanceMonitor } from '../../src/main/utils/lifecycle/performanceMonitor.js';
+import { IPC_CHANNELS, RATE_LIMITS } from '../../src/shared/constants';
 import {
   isSafeObject,
   sanitizeHTML,
   validateBoolean,
   validateString,
 } from '../../src/shared/dataValidators';
+import type {} from '../../src/shared/types/bridge.js';
+import type { OnlineStatusData } from '../../src/shared/types/domain';
+import type { IAccountWindowManager } from '../../src/shared/types/window';
 import { validateExternalURL } from '../../src/shared/urlValidators';
 
+const FAVICON = 'https://example.com/favicon.ico';
+
+/** How many messages of a channel have reached the handler of the app, past limit and validation. */
+function handledMessages(app, channel: string): Promise<number> {
+  return app.evaluate((_electron, name: string) => {
+    const getMonitor: typeof getPerformanceMonitor = Reflect.get(
+      globalThis,
+      '__gogchatIPCPerformance'
+    );
+    return getMonitor()
+      .getIpcLatencySamples()
+      .filter((sample) => sample.channel === name).length;
+  }, channel);
+}
+
+/** Record what arrives in main on a channel, before the app limits or checks it. */
+async function recordMessages(app, channel: string): Promise<() => Promise<unknown[]>> {
+  await app.evaluate(({ ipcMain }, name: string) => {
+    const payloads: unknown[] = [];
+    Reflect.set(globalThis, '__receivedMessages', payloads);
+    ipcMain.on(name, (_event, payload) => payloads.push(payload));
+  }, channel);
+  return () => app.evaluate(() => Reflect.get(globalThis, '__receivedMessages'));
+}
+
 test.describe('IPC Communication', () => {
+  test.beforeEach(({ electronApp }) => waitForAllFeatures(electronApp));
+
   test('should handle unread count updates', async ({ electronApp, mainWindow }) => {
-    // Send unread count from renderer
-    await mainWindow.evaluate((channels) => {
-      if ((window as any).gogchat) {
-        (window as any).gogchat.sendUnreadCount(5);
-      }
-    }, IPC_CHANNELS);
+    await mainWindow.evaluate(() => window.gogchat.sendUnreadCount(5));
+    await expect.poll(() => dockBadge(electronApp)).toBe('5');
 
-    // Verify badge is updated (simplified check)
-    const badgeCount = await electronApp.evaluate(({ app }) => {
-      return app.getBadgeCount?.() || 0;
-    });
-
-    // Badge should be set (exact value depends on platform)
-    expect(badgeCount).toBeGreaterThanOrEqual(0);
+    await mainWindow.evaluate(() => window.gogchat.sendUnreadCount(0));
+    await expect.poll(() => dockBadge(electronApp)).toBe('');
   });
 
   test('should handle favicon changes', async ({ electronApp, mainWindow }) => {
-    // Send favicon change from renderer
-    await mainWindow.evaluate((channels) => {
-      if ((window as any).gogchat) {
-        (window as any).gogchat.sendFaviconChanged('https://example.com/favicon.ico');
-      }
-    }, IPC_CHANNELS);
+    await mainWindow.evaluate(() => window.gogchat.sendUnreadCount(3));
+    await expect.poll(() => dockBadge(electronApp)).toBe('3');
 
-    const hasBridge = await mainWindow.evaluate(() => {
-      const bridge = (window as unknown as { gogchat?: { sendFaviconChanged?: unknown } }).gogchat;
-      return typeof bridge?.sendFaviconChanged === 'function';
-    });
-    test.skip(!hasBridge, 'page-world bridge is not exposed on this document');
-    const stillAlive = await electronApp.evaluate(({ BrowserWindow }) => {
-      return BrowserWindow.getAllWindows().length > 0;
-    });
-    expect(stillAlive).toBe(true);
+    // The badge got lost. A changed favicon makes the app draw the count again.
+    await electronApp.evaluate(({ app }) => app.dock.setBadge(''));
+    await mainWindow.evaluate((href) => window.gogchat.sendFaviconChanged(href), FAVICON);
+    await expect.poll(() => dockBadge(electronApp)).toBe('3');
   });
 
   test('should handle notification clicks', async ({ electronApp, mainWindow }) => {
-    // Send notification click from renderer
-    await mainWindow.evaluate((channels) => {
-      if ((window as any).gogchat) {
-        (window as any).gogchat.sendNotificationClicked();
-      }
-    }, IPC_CHANNELS);
+    await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].hide());
+    await expect.poll(() => isMainWindowVisible(electronApp)).toBe(false);
 
-    // Window should be focused
-    const isFocused = await mainWindow.evaluate(() => {
-      return document.hasFocus();
-    });
-
-    // May not be focused in test environment, but handler should run
-    expect(isFocused !== undefined).toBe(true);
+    await mainWindow.evaluate(() => window.gogchat.sendNotificationClicked());
+    await expect.poll(() => isMainWindowVisible(electronApp)).toBe(true);
   });
 
   test('should handle online status checks', async ({ electronApp, mainWindow }) => {
-    const result = await mainWindow.evaluate(() => {
-      const bridge = (
-        window as unknown as {
-          gogchat?: {
-            checkIfOnline?: (attemptId: string) => void;
-            onOnlineStatus?: (
-              callback: (status: { attemptId: string; online: boolean }) => void
-            ) => () => void;
-          };
-        }
-      ).gogchat;
-      if (typeof bridge?.checkIfOnline !== 'function' || typeof bridge.onOnlineStatus !== 'function') {
-        return { hasBridge: false as const };
-      }
-      const attemptId = globalThis.crypto.randomUUID();
-      return new Promise<{
-        hasBridge: true;
-        attemptId: string;
-        status?: { attemptId: string; online: boolean };
-      }>((resolve) => {
-        const off = bridge.onOnlineStatus((status) => {
-          off();
-          resolve({ hasBridge: true, attemptId, status });
-        });
-        bridge.checkIfOnline(attemptId);
-        globalThis.setTimeout(() => {
-          off();
-          resolve({ hasBridge: true, attemptId });
-        }, 8_000);
-      });
+    await electronApp.evaluate(({ net }) => {
+      net.fetch = async () => new Response(null, { status: 204 });
     });
 
-    test.skip(!result.hasBridge, 'page-world bridge is not exposed on this document');
-    if (!result.hasBridge) {
-      return;
-    }
-    expect(result.attemptId).toEqual(expect.any(String));
-    if (result.status) {
-      expect(result.status.attemptId).toBe(result.attemptId);
-      expect(typeof result.status.online).toBe('boolean');
-    }
-    const stillAlive = await electronApp.evaluate(({ BrowserWindow }) => {
-      return BrowserWindow.getAllWindows().length > 0;
-    });
-    expect(stillAlive).toBe(true);
+    const status = await mainWindow.evaluate(
+      () =>
+        new Promise<OnlineStatusData>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('No answer to checkIfOnline')), 10_000);
+          const off = window.gogchat.onOnlineStatus((answer) => {
+            clearTimeout(timer);
+            off();
+            resolve(answer);
+          });
+          window.gogchat.checkIfOnline('attempt-1');
+        })
+    );
+    expect(status).toEqual({ attemptId: 'attempt-1', outcome: 'online' });
   });
 
   test('should handle search shortcut', async ({ electronApp, mainWindow }) => {
-    try {
-      await sendIPCFromMain(electronApp, IPC_CHANNELS.SEARCH_SHORTCUT);
-    } catch {
-      test.skip(true, 'main evaluate unavailable (Playwright inspector wedged after Chat load)');
-    }
+    const heard = () => mainWindow.evaluate(() => Reflect.get(window, '__heard'));
+    await mainWindow.evaluate(() => {
+      const calls: string[] = [];
+      Reflect.set(window, '__heard', calls);
+      Reflect.set(
+        window,
+        '__stopFirst',
+        window.gogchat.onSearchShortcut(() => calls.push('first'))
+      );
+      window.gogchat.onSearchShortcut(() => calls.push('second'));
+    });
 
-    await mainWindow.waitForTimeout(100);
+    await sendIPCFromMain(electronApp, IPC_CHANNELS.SEARCH_SHORTCUT);
+    await expect.poll(heard).toEqual(['first', 'second']);
 
-    let hasSearchHandler = false;
-    try {
-      hasSearchHandler = await mainWindow.evaluate(() => {
-        const bridge = (window as unknown as { gogchat?: { onSearchShortcut?: unknown } }).gogchat;
-        return typeof bridge?.onSearchShortcut === 'function' || typeof bridge === 'object';
-      });
-    } catch {
-      test.skip(true, 'page evaluate unavailable on this document');
-    }
-
-    test.skip(!hasSearchHandler, 'page-world bridge is not exposed on this document');
-    expect(hasSearchHandler).toBe(true);
+    // Nothing arrives any more after a page has unsubscribed.
+    await mainWindow.evaluate(() => Reflect.get(window, '__stopFirst')());
+    await sendIPCFromMain(electronApp, IPC_CHANNELS.SEARCH_SHORTCUT);
+    await expect.poll(heard).toEqual(['first', 'second', 'second']);
   });
 
   test('should validate IPC message data', async ({ electronApp, mainWindow }) => {
-    // Try sending invalid unread count
-    const invalidCounts = [-1, 10000, 'invalid', null, undefined, NaN];
+    const received = await recordMessages(electronApp, IPC_CHANNELS.UNREAD_COUNT);
+    await mainWindow.evaluate(() => window.gogchat.sendUnreadCount(3));
+    await expect.poll(() => dockBadge(electronApp)).toBe('3');
 
-    for (const count of invalidCounts) {
-      await mainWindow.evaluate((count) => {
-        if ((window as any).gogchat) {
-          try {
-            (window as any).gogchat.sendUnreadCount(count);
-          } catch {
-            // Expected to fail validation
-          }
-        }
-      }, count);
-    }
+    await mainWindow.evaluate(
+      ({ counts, href }) => {
+        for (const count of counts) window.gogchat.sendUnreadCount(count as number);
+        // Messages arrive in order: once this one is handled, main has seen everything before it.
+        window.gogchat.sendFaviconChanged(href);
+      },
+      { counts: [-1, 10_000, 'invalid', null, undefined, NaN], href: FAVICON }
+    );
+    await expect.poll(() => handledMessages(electronApp, IPC_CHANNELS.FAVICON_CHANGED)).toBe(1);
 
-    // App should still be running (not crashed)
-    const isRunning = await electronApp.evaluate(() => true);
-    expect(isRunning).toBe(true);
+    expect(await received()).toEqual([3]);
+    expect(await dockBadge(electronApp)).toBe('3');
   });
 
-  test('should handle rate limiting', async ({ mainWindow }) => {
-    // Send many messages quickly
-    const promises = [];
-    for (let i = 0; i < 20; i++) {
-      promises.push(
-        mainWindow.evaluate((i) => {
-          if ((window as any).gogchat) {
-            (window as any).gogchat.sendUnreadCount(i);
-          }
-        }, i)
-      );
-    }
+  test('should handle rate limiting', async ({ electronApp, mainWindow }) => {
+    const received = await recordMessages(electronApp, IPC_CHANNELS.UNREAD_COUNT);
+    await mainWindow.evaluate(() => {
+      for (let count = 1; count <= 20; count++) window.gogchat.sendUnreadCount(count);
+    });
+    await expect.poll(async () => (await received()).length).toBe(20);
 
-    await Promise.all(promises);
+    expect(await handledMessages(electronApp, IPC_CHANNELS.UNREAD_COUNT)).toBe(
+      RATE_LIMITS.IPC_UNREAD_COUNT
+    );
+    expect(await dockBadge(electronApp)).toBe(String(RATE_LIMITS.IPC_UNREAD_COUNT));
 
-    // App should handle rate limiting gracefully
-    const isResponsive = await mainWindow.evaluate(() => true);
-    expect(isResponsive).toBe(true);
+    // The limit counts per second, so the badge follows again after a busy moment.
+    await expect
+      .poll(async () => {
+        await mainWindow.evaluate(() => window.gogchat.sendUnreadCount(42));
+        return dockBadge(electronApp);
+      })
+      .toBe('42');
   });
 });
 
 test.describe('IPC Security', () => {
-  test('should enforce rate limiting on IPC channels', async ({ mainWindow }) => {
-    // Send many IPC messages rapidly to verify rate limiting
-    const results = await mainWindow.evaluate(() => {
-      const responses: boolean[] = [];
-      for (let i = 0; i < 50; i++) {
-        try {
-          if ((window as any).gogchat) {
-            (window as any).gogchat.sendUnreadCount(i);
-            responses.push(true);
-          }
-        } catch {
-          responses.push(false);
-        }
-      }
-      return responses;
-    });
+  test('should enforce rate limiting on IPC channels', async ({ electronApp, mainWindow }) => {
+    await waitForAllFeatures(electronApp);
+    await mainWindow.evaluate((href) => {
+      for (let count = 0; count < 50; count++) window.gogchat.sendUnreadCount(count);
+      window.gogchat.sendFaviconChanged(href);
+    }, FAVICON);
 
-    test.skip(results.length === 0, 'page-world bridge is not exposed on this document');
-    expect(results.length).toBe(50);
+    // Each channel has a limit of its own: a flood on one does not hold back the other.
+    await expect.poll(() => handledMessages(electronApp, IPC_CHANNELS.FAVICON_CHANGED)).toBe(1);
+    expect(await handledMessages(electronApp, IPC_CHANNELS.UNREAD_COUNT)).toBe(
+      RATE_LIMITS.IPC_UNREAD_COUNT
+    );
   });
 
   test('should reject invalid payloads without crashing', async ({ electronApp, mainWindow }) => {
-    // Send various invalid payloads
+    await waitForAllFeatures(electronApp);
+    await mainWindow.evaluate(() => window.gogchat.sendUnreadCount(3));
+    await expect.poll(() => dockBadge(electronApp)).toBe('3');
+
     const invalidPayloads = [
       null,
       undefined,
       NaN,
-      '',
+      -1,
+      10_000,
       'string',
       { count: -1 },
       { count: 100000 },
@@ -216,28 +194,33 @@ test.describe('IPC Security', () => {
       [],
       [1, 2, 3],
     ];
-
-    for (const payload of invalidPayloads) {
-      await mainWindow.evaluate((p) => {
-        if ((window as any).gogchat) {
-          try {
-            (window as any).gogchat.sendUnreadCount(p);
-          } catch {
-            // Expected to fail validation
-          }
+    // The preload script would refuse these, so they go to the handlers of main directly, as
+    // messages of a page that got around it. The clock moves on for the rate limit.
+    const badges = await electronApp.evaluate(
+      ({ app, ipcMain }, input: { channel: string; payloads: unknown[] }) => {
+        const getManager: () => IAccountWindowManager = Reflect.get(
+          globalThis,
+          '__gogchatGetAccountWindowManager'
+        );
+        const event = { sender: getManager().getAccountWebContents(0 as never) };
+        const realNow = Date.now;
+        let now = realNow();
+        Date.now = () => now;
+        try {
+          return input.payloads.map((payload) => {
+            now += 1000;
+            ipcMain.emit(input.channel, event, payload);
+            return app.dock.getBadge();
+          });
+        } finally {
+          Date.now = realNow;
         }
-      }, payload);
-    }
+      },
+      { channel: IPC_CHANNELS.UNREAD_COUNT, payloads: invalidPayloads }
+    );
 
-    // App should still be running
-    const isRunning = await electronApp.evaluate(() => true);
-    expect(isRunning).toBe(true);
-
-    // Main window should still be accessible
-    const windowCount = await electronApp.evaluate(({ BrowserWindow }) => {
-      return BrowserWindow.getAllWindows().length;
-    });
-    expect(windowCount).toBeGreaterThan(0);
+    expect(badges).toEqual(invalidPayloads.map(() => '3'));
+    expect(await handledMessages(electronApp, IPC_CHANNELS.UNREAD_COUNT)).toBe(1);
   });
 
   test('should sanitize HTML in string payloads', () => {
@@ -256,51 +239,26 @@ test.describe('IPC Security', () => {
     }
   });
 
-  test('should validate channel existence before handling', async ({ mainWindow }) => {
-    // Try sending to non-existent IPC channels
-    const nonExistentChannels = [
-      'nonExistentChannel',
-      'completelyInvalid',
-      '',
-      'channel.with.dots',
-    ];
+  test('should give the page no channel besides the known messages', async ({ mainWindow }) => {
+    const offered = await mainWindow.evaluate(() => ({
+      messages: Object.keys(window.gogchat).sort(),
+      nodeGlobals: ['require', 'process', 'ipcRenderer', 'electron'].filter(
+        (name) => name in window
+      ),
+    }));
 
-    for (const channel of nonExistentChannels) {
-      await mainWindow.evaluate((ch) => {
-        // This should not crash even if channel doesn't exist
-        try {
-          if ((window as any).gogchat) {
-            // Attempt to access a non-existent handler
-            const handler = (window as any).gogchat[ch];
-            if (handler && typeof handler === 'function') {
-              handler();
-            }
-          }
-        } catch {
-          // Expected to fail silently
-        }
-      }, channel);
-    }
-
-    // App should remain stable
-    const isStable = await mainWindow.evaluate(() => true);
-    expect(isStable).toBe(true);
-  });
-
-  test('should deduplicate rapid identical requests', async ({ electronApp }) => {
-    // Verify deduplication mechanism exists and tracks stats
-    const stillAlive = await electronApp.evaluate(({ BrowserWindow }) => {
-      return BrowserWindow.getAllWindows().length > 0;
+    expect(offered).toEqual({
+      messages: [
+        'checkIfOnline',
+        'onOnlineStatus',
+        'onSearchShortcut',
+        'reportPasskeyFailure',
+        'sendFaviconChanged',
+        'sendNotificationClicked',
+        'sendUnreadCount',
+      ],
+      nodeGlobals: [],
     });
-    expect(stillAlive).toBe(true);
-  });
-
-  test('should handle rate limiter stats', async ({ electronApp }) => {
-    // Verify rate limiter is tracking statistics
-    const stillAlive = await electronApp.evaluate(({ BrowserWindow }) => {
-      return BrowserWindow.getAllWindows().length > 0;
-    });
-    expect(stillAlive).toBe(true);
   });
 
   test('should validate boolean conversion correctly', () => {
@@ -313,8 +271,8 @@ test.describe('IPC Security', () => {
   });
 
   test('should validate string length limits', () => {
-    expect(validateString('hello', 100)).toBe('hello');
-    expect(validateString('', 100)).toBe('');
+    expect(validateString('x'.repeat(100), 100)).toBe('x'.repeat(100));
+    expect(() => validateString('x'.repeat(101), 100)).toThrow('exceeds maximum length');
   });
 
   test('should reject unsafe URLs in external URL validator', () => {

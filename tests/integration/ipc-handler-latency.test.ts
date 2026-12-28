@@ -61,8 +61,8 @@ test('built bridge calls record real defineIPC and fast handler samples in main'
       undefined,
       { timeout: 15_000 }
     );
-    await app.evaluate(() => {
-      globalThis.fetch = async () => new Response(null, { status: 503 });
+    await app.evaluate(({ net }) => {
+      net.fetch = async () => new Response(null, { status: 503 });
     });
     const readSamples = async () =>
       asType<IPCLatencySample[]>(

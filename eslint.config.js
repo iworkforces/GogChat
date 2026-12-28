@@ -335,7 +335,7 @@ export default [
   // typeUtils.ts owns the future asType<T>() helper; branded.ts intentionally creates branded values via internal `as`.
   // Test files (*.test.ts) are exempt as well — see Plan Task 2.
   {
-    files: ['src/shared/typeUtils.ts', 'src/shared/types/branded.ts', 'src/**/*.test.ts', 'src/main/utils/config/configCache.ts'],
+    files: ['src/shared/typeUtils.ts', 'src/shared/types/branded.ts', 'src/**/*.test.ts'],
     rules: {
       'no-restricted-syntax': 'off',
     },

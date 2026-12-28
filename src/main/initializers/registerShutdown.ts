@@ -19,7 +19,10 @@ import {
 import { flushAccountWindowPersistence } from '../utils/account/accountWindowPersistenceBridge.js';
 import type { AccountIndex } from '../../shared/types/branded.js';
 import { destroyAllSingletons } from './singletonDestroyers.js';
-import { closeStartupAdmission } from '../utils/lifecycle/startupAdmission.js';
+import {
+  closeStartupAdmission,
+  isFirstWindowPending,
+} from '../utils/lifecycle/startupAdmission.js';
 
 export const SHUTDOWN_STAGE_TIMEOUT_MS = 2_000;
 export const SHUTDOWN_OVERALL_TIMEOUT_MS = 8_000;
@@ -170,6 +173,7 @@ export function registerShutdownHandler(
   });
 
   app.on('window-all-closed', () => {
+    if (isFirstWindowPending()) return; // registerAppReady explains the failure, then quits.
     app.quit();
   });
 }

@@ -1,98 +1,49 @@
 import type { StoreType, StoreKeyPaths } from '../shared/types/config.js';
 import Store from 'electron-store';
-import type { CachedStore } from './utils/config/configCache.js';
 import log from 'electron-log';
 import { getPackageInfo } from './utils/platform/packageInfo.js';
-import { getOrCreateEncryptionKey } from './utils/security/encryptionKey.js';
-
 import { ConfigError } from './utils/lifecycle/errors.js';
+import { describeError } from '../shared/logSanitizer.js';
 import { asType, asUnsafe } from '../shared/typeUtils.js';
 
 /**
  * Initialize encrypted store
- * All configuration data is encrypted at rest using AES-256-GCM
+ * All configuration data is encrypted at rest using AES-256-CBC
  */
-let storeInstance: Store<StoreType> | CachedStore<StoreType> | null = null;
+let storeInstance: Store<StoreType> | null = null;
+let sessionOnly = false;
 
 /**
- * Initialize the electron-store instance
- * Now uses static import with ESM
+ * Initialize the electron-store instance.
  *
- * Migration strategy:
- * - recoverRekey repairs a crashed rekey before the first store opens.
- * - If SafeStorage is available but the key file is missing while config exists,
- *   migrate from the legacy deterministic key to SafeStorage.
- * - rekeyConfigStore writes the new ciphertext beside the live file, then
- *   swaps it in. The module is loaded on demand.
+ * openSettings picks the key, repairs or starts the migration to SafeStorage,
+ * and falls back to a temporary store. The store is opened without
+ * `clearInvalidConfig`: that option writes defaults over settings whose key
+ * is only unavailable. `cache` keeps the parsed file in memory until the next
+ * write; the values it returns are frozen.
  */
-export async function initializeStore(): Promise<Store<StoreType> | CachedStore<StoreType>> {
+export async function initializeStore(): Promise<Store<StoreType>> {
   if (storeInstance) {
     return storeInstance;
   }
 
   const { schema, CACHE_VERSION } = await import('./utils/config/configSchema.js');
-  const { recoverRekey, rekeyConfigStore } = await import('./utils/config/rekeyConfigStore.js');
-  try {
-    recoverRekey();
-  } catch (error: unknown) {
-    log.error('[Config] Failed to restore legacy config:', error);
-  }
+  const { openSettings } = await import('./utils/config/openSettings.js');
+  const opened = await openSettings(
+    (cwd, encryptionKey) => new Store<StoreType>({ cwd, schema, encryptionKey, cache: true })
+  );
 
-  // Get or create encryption key (SafeStorage-backed or legacy)
-  const { key: encryptionKey, migrationPending } = await getOrCreateEncryptionKey();
+  validateAndUpdateCacheVersion(opened.store, CACHE_VERSION);
 
-  // Create store with encryption
-  let store: Store<StoreType> | CachedStore<StoreType> = new Store<StoreType>({
-    schema,
-    encryptionKey,
-    clearInvalidConfig: true,
-  });
-
-  // Migration: only when getOrCreateEncryptionKey() explicitly signaled it.
-  // Do NOT re-check independently — SafeStorage failures during key retrieval
-  // must NOT trigger migration (the store was opened with the legacy key in that
-  // case and a new random key would corrupt the data).
-  if (migrationPending) {
-    try {
-      const rekeyed = rekeyConfigStore(store);
-      if (rekeyed) {
-        store = rekeyed;
-      }
-    } catch (error: unknown) {
-      log.error('[Config] Migration failed, continuing with legacy key:', error);
-      // Continue with the legacy-key store - data is still accessible
-    }
-  }
-
-  /**
-   * Enable caching layer for improved performance
-   * Adds in-memory cache to reduce encryption/decryption overhead
-   * Cache is automatically invalidated on writes to maintain consistency
-   *
-   * Note: Disabled in test environment to preserve test spies
-   */
-  // Only enable cache layer if not in test environment
-  if (process.env['NODE_ENV'] !== 'test' && process.env['VITEST'] !== 'true') {
-    const { addCacheLayer } = await import('./utils/config/configCache.js');
-    store = addCacheLayer(store);
-  }
-
-  // ⚡ OPTIMIZATION: Check and update cache version
-  await validateAndUpdateCacheVersion(store, CACHE_VERSION);
-
-  storeInstance = store;
-  return store;
+  sessionOnly = opened.sessionOnly;
+  storeInstance = opened.store;
+  return storeInstance;
 }
 
 /**
- * Validate cache version and clear if outdated
- * ⚡ OPTIMIZATION: Prevents stale data after app updates
+ * Record the cache version and app version that last used the settings.
  */
-async function validateAndUpdateCacheVersion(
-  store: Store<StoreType> | CachedStore<StoreType>,
-  cacheVersion: string
-): Promise<void> {
-  const { isCachedStore } = await import('./utils/config/configCache.js');
+function validateAndUpdateCacheVersion(store: Store<StoreType>, cacheVersion: string): void {
   try {
     const meta = store.get('_meta');
     const currentAppVersion = getPackageInfo().version;
@@ -108,12 +59,6 @@ async function validateAndUpdateCacheVersion(
         `[Config] Cache invalidation triggered - Cache version: ${storedCacheVersion} → ${cacheVersion}, App version: ${storedAppVersion} → ${currentAppVersion}`
       );
 
-      // Clear cache if store has caching layer
-      if (isCachedStore(store)) {
-        store.clearCache();
-        log.info('[Config] In-memory cache cleared');
-      }
-
       // Update metadata
       store.set('_meta', {
         cacheVersion,
@@ -128,7 +73,7 @@ async function validateAndUpdateCacheVersion(
       );
     }
   } catch (error: unknown) {
-    log.error('[Config] Failed to validate cache version:', error);
+    log.error('[Config] Failed to validate cache version:', describeError(error));
   }
 }
 
@@ -137,7 +82,7 @@ async function validateAndUpdateCacheVersion(
  * WARNING: Only use this after initializeStore() has been called
  * Throws an error if store hasn't been initialized
  */
-export function getStore(): Store<StoreType> | CachedStore<StoreType> {
+export function getStore(): Store<StoreType> {
   if (!storeInstance) {
     throw new ConfigError(
       'Store not initialized. Call initializeStore() before using the store.',
@@ -147,9 +92,14 @@ export function getStore(): Store<StoreType> | CachedStore<StoreType> {
   return storeInstance;
 }
 
+/** True when the saved settings could not be read. Changes to the store then end with this session. */
+export function isSessionOnlyStore(): boolean {
+  return sessionOnly;
+}
+
 // Create a proxy object that lazy-loads the store
 // This maintains backward compatibility with existing code
-const storeProxy = new Proxy(asType<Store<StoreType> | CachedStore<StoreType>>({}), {
+const storeProxy = new Proxy(asType<Store<StoreType>>({}), {
   get(_target, prop) {
     const store = getStore();
     // Store methods are rebound immediately below; access is intentional.

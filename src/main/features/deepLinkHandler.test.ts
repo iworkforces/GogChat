@@ -32,9 +32,9 @@ vi.mock('electron-log', () => ({
 
 vi.mock('../../shared/urlValidators.js', () => ({
   isGoogleAuthUrl: vi.fn((url: unknown) => url === 'https://accounts.google.com/signin/v2'),
-  isAuthenticatedChatUrl: vi.fn(
-    (url: unknown) =>
-      typeof url === 'string' && url.includes('chat.google.com') && /\/u\/\d+/.test(url)
+  isChatUrl: vi.fn((url: string) => url.startsWith('https://chat.google.com/')),
+  isFinishedSignIn: vi.fn(
+    (url: string, status: unknown) => url.startsWith('https://chat.google.com/') && status === 200
   ),
   validateDeepLinkURL: vi.fn((url: string) => url),
   validateExternalURL: vi.fn((url: string) => url),
@@ -65,6 +65,10 @@ vi.mock('../utils/account/accountNavigation.js', () => ({
   getAccountURL: vi.fn().mockReturnValue('https://chat.google.com/u/0/'),
 }));
 
+vi.mock('../utils/account/bootstrapWatcher.js', () => ({
+  isSignInPending: vi.fn().mockReturnValue(false),
+}));
+
 vi.mock('../utils/lifecycle/resourceCleanup', () => ({
   addTrackedListener: vi.fn(),
 }));
@@ -87,6 +91,7 @@ import {
   getMostRecentWindow,
 } from '../utils/account/accountWindowManager';
 import { loadAccountURL, getAccountURL } from '../utils/account/accountNavigation.js';
+import { isSignInPending } from '../utils/account/bootstrapWatcher.js';
 import {
   validateDeepLinkURL,
   validateExternalURL,
@@ -572,13 +577,50 @@ describe('deepLinkHandler', () => {
       processDeepLink('gogchat://chat.google.com/room/after-auth');
       expect(loadAccountURL).not.toHaveBeenCalled();
 
-      wc.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      wc.emit('did-navigate', {}, 'https://chat.google.com/', 200);
+      wc.emit('did-navigate', {}, 'https://chat.google.com/', 200);
 
-      expect(loadAccountURL).toHaveBeenCalledWith(
+      expect(loadAccountURL).toHaveBeenCalledExactlyOnceWith(
         expect.anything(),
         0,
         'gogchat://chat.google.com/room/after-auth'
       );
+    });
+
+    it.each([
+      ['a company login page', 'https://login.example.com/sso', true, 0],
+      [
+        'the landing page beside a login popup',
+        'https://workspace.google.com/products/chat/',
+        true,
+        0,
+      ],
+      [
+        'such a page while no login is watched',
+        'https://workspace.google.com/products/chat/',
+        false,
+        1,
+      ],
+      ['Chat', 'https://chat.google.com/u/3/', true, 1],
+      ['the offline page', 'file:///app/lib/offline/index.html#1', true, 1],
+    ])('on %s, opens a link at the right time and only once', (_label, page, pending, atOnce) => {
+      vi.mocked(validateDeepLinkURL).mockImplementation((url: string) => url);
+      vi.mocked(isGoogleAuthUrl).mockReturnValue(false);
+      mockHasAccount.mockReturnValue(true);
+      const wc = new EventEmitter() as EventEmitter & { isDestroyed: () => boolean };
+      wc.isDestroyed = () => false;
+      mockGetAccountWebContents.mockReturnValue(wc);
+      vi.mocked(isSignInPending).mockImplementation((index) => index === 3 && pending);
+      vi.mocked(getAccountURL).mockReturnValue(page);
+
+      const room = 'https://chat.google.com/u/3/room/abc';
+      processDeepLink(room);
+      expect(loadAccountURL).toHaveBeenCalledTimes(atOnce);
+
+      vi.mocked(isSignInPending).mockReturnValue(false);
+      vi.mocked(getAccountURL).mockReturnValue('https://chat.google.com/');
+      wc.emit('did-navigate', {}, 'https://chat.google.com/', 200);
+      expect(loadAccountURL).toHaveBeenCalledExactlyOnceWith(expect.anything(), 3, room);
     });
 
     it('ignores further Google auth navigations until a non-auth URL arrives', () => {
@@ -591,8 +633,9 @@ describe('deepLinkHandler', () => {
       vi.mocked(getAccountURL).mockReturnValue('https://accounts.google.com/signin/v2');
 
       processDeepLink('gogchat://chat.google.com/room/after-auth');
-      wc.emit('did-navigate', {}, 'https://accounts.google.com/signin/challenge');
-      wc.emit('did-navigate', {}, 'about:blank');
+      wc.emit('did-navigate', {}, 'https://accounts.google.com/signin/challenge', 200);
+      wc.emit('did-navigate', {}, 'about:blank', 200);
+      wc.emit('did-navigate', {}, 'https://chat.google.com/', 503);
       expect(loadAccountURL).not.toHaveBeenCalled();
     });
 
@@ -629,7 +672,7 @@ describe('deepLinkHandler', () => {
 
       processDeepLink('gogchat://chat.google.com/room/first');
       processDeepLink('gogchat://chat.google.com/room/second');
-      wc.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      wc.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
       expect(loadAccountURL).toHaveBeenCalledTimes(1);
       expect(loadAccountURL).toHaveBeenCalledWith(
@@ -663,7 +706,7 @@ describe('deepLinkHandler', () => {
         'gogchat://chat.google.com/room/fresh'
       );
 
-      wc.emit('did-navigate', {}, 'https://chat.google.com/u/0/room/fresh');
+      wc.emit('did-navigate', {}, 'https://chat.google.com/u/0/room/fresh', 200);
       expect(loadAccountURL).toHaveBeenCalledTimes(1);
     });
 
@@ -694,7 +737,7 @@ describe('deepLinkHandler', () => {
       cleanupDeepLinkHandler();
       vi.mocked(isGoogleAuthUrl).mockReturnValue(false);
       vi.mocked(getAccountURL).mockReturnValue('https://chat.google.com/u/0/');
-      wc.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      wc.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
       expect(loadAccountURL).not.toHaveBeenCalled();
     });
   });

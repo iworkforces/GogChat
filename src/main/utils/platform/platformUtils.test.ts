@@ -13,9 +13,11 @@ import type { StoreType } from '../../../shared/types/config.js';
 // Mock electron first — must come before any imports that use electron
 // ========================================================================
 
-vi.mock('electron', () => ({
+vi.mock('electron', async () => ({
   app: {
     isPackaged: false,
+    isInApplicationsFolder: (await import('../../../../tests/mocks/electron')).createElectronMock()
+      .app.isInApplicationsFolder,
     getAppPath: vi.fn().mockReturnValue('/Applications/GogChat.app/Contents/MacOS'),
     getName: vi.fn().mockReturnValue('GogChat'),
     getVersion: vi.fn().mockReturnValue('1.0.0'),
@@ -618,41 +620,48 @@ describe('PlatformUtils', () => {
   // ========================================================================
 
   describe('enforceMacOSAppLocation()', () => {
-    it('returns early when not packaged', async () => {
+    beforeEach(async () => {
+      const { app } = await import('electron');
+      vi.mocked(app.isInApplicationsFolder).mockReturnValue(true);
+    });
+
+    it('returns before asking for the location when not packaged', async () => {
       const { app } = await import('electron');
       Object.defineProperty(app, 'isPackaged', { value: false, configurable: true });
       const { enforceMacOSAppLocation } = await import('./platformHelpers');
 
       enforceMacOSAppLocation();
 
+      expect(app.isInApplicationsFolder).not.toHaveBeenCalled();
       expect(app.quit).not.toHaveBeenCalled();
     });
 
-    it('returns early when app is in /Applications', async () => {
-      const { app } = await import('electron');
+    it('keeps running from an Applications folder outside /Applications', async () => {
+      const { app, dialog } = await import('electron');
       Object.defineProperty(app, 'isPackaged', { value: true, configurable: true });
-      (app.getAppPath as ReturnType<typeof vi.fn>).mockReturnValue(
-        '/Applications/GogChat.app/Contents/MacOS'
+      vi.mocked(app.getAppPath).mockReturnValue(
+        '/Users/kenny/Applications/GogChat.app/Contents/Resources/app.asar'
       );
       const { enforceMacOSAppLocation } = await import('./platformHelpers');
 
       enforceMacOSAppLocation();
 
+      expect(app.isInApplicationsFolder).toHaveBeenCalledOnce();
       expect(app.quit).not.toHaveBeenCalled();
+      expect(dialog.showMessageBox).not.toHaveBeenCalled();
     });
 
-    it('quits app when not in /Applications (packaged)', async () => {
-      const { app } = await import('electron');
+    it('explains and quits when Electron refuses the location', async () => {
+      const { app, dialog } = await import('electron');
       Object.defineProperty(app, 'isPackaged', { value: true, configurable: true });
-      (app.getAppPath as ReturnType<typeof vi.fn>).mockReturnValue(
-        '/Users/kenny/Development/GogChat'
-      );
+      vi.mocked(app.isInApplicationsFolder).mockReturnValue(false);
       const { enforceMacOSAppLocation } = await import('./platformHelpers');
 
       enforceMacOSAppLocation();
 
       // Async dialog import, but quit should be called synchronously
-      expect(app.quit).toHaveBeenCalled();
+      expect(app.quit).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(dialog.showMessageBox).toHaveBeenCalledOnce());
     });
   });
 

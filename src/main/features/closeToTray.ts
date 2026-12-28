@@ -42,7 +42,8 @@ export default (window: BrowserWindow) => {
 /**
  * Dehydrate every non-primary account so tray-only state holds only
  * account-0 in memory. Uses sparse `listAccountIndices()` (not 0..count-1)
- * so holes like accounts {0, 2} still park account 2.
+ * so holes like accounts {0, 2} still park account 2. The manager itself
+ * refuses an account with a login in progress or with sound.
  * Account-0 is preserved for badges/notifications while hidden.
  */
 function dehydrateBackgroundAccounts(manager: IAccountWindowManager): void {
@@ -50,7 +51,6 @@ function dehydrateBackgroundAccounts(manager: IAccountWindowManager): void {
     if (Number(idx) === 0) continue;
     if (manager.isDehydrated(idx)) continue;
     manager.dehydrateAccount(idx);
-    log.debug(`[CloseToTray] Dehydrated account ${idx} on tray close`);
   }
 }
 

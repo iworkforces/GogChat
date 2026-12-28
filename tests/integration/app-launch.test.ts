@@ -8,88 +8,117 @@ import {
   expect,
   getAppInfo,
   checkSecuritySettings,
-  getMainBounds,
-  isTestDocumentUrl,
-  waitForLoadStateBounded,
-  waitForMainWindowVisible,
+  electronHarnessFileUrl,
+  isMainWindowVisible,
+  waitForAllFeatures,
 } from '../helpers/electron-test';
+import { activeUserDataDir, launchAgain } from '../helpers/profileRestart';
+import packageJson from '../../package.json' with { type: 'json' };
+import { IPC_CHANNELS } from '../../src/shared/constants';
+import type {} from '../../src/shared/types/bridge.js';
 
 test.describe('App Launch', () => {
-  test('should launch the application successfully', async ({ electronApp, mainWindow }) => {
-    // Check that app launched
+  test('should launch the application successfully', async ({ electronApp }) => {
     const appInfo = await getAppInfo(electronApp);
-    expect(appInfo.name.toLowerCase()).toMatch(/gogchat|electron/);
-    expect(appInfo.version).toBeTruthy();
+    expect(appInfo.name).toBe('GogChat');
+    expect(appInfo.version).toBe(packageJson.version);
 
-    // Product windows start hidden; fixture force-shows when Chat never paints.
-    const shown = await waitForMainWindowVisible(electronApp, 5_000);
-    test.skip(!shown, 'window remained hidden after fixture show() (CI Chat paint)');
-    expect(shown).toBe(true);
+    // startup-reveal.test.ts proves that the window appears without the show() of the fixture.
+    await expect.poll(() => isMainWindowVisible(electronApp)).toBe(true);
+  });
 
-    // Check window title
-    const title = await mainWindow.title();
-    expect(title.length).toBeGreaterThan(0);
+  test('should connect the page to main through the built preload script', async ({
+    electronApp,
+    mainWindow,
+  }) => {
+    // The listener is in place before the page sends; the preload observer may send other counts.
+    await electronApp.evaluate(({ ipcMain }, channel) => {
+      const received = new Promise<unknown>((resolve) => {
+        const listener = (_event: unknown, count: unknown) => {
+          if (count !== 7) return;
+          ipcMain.removeListener(channel, listener);
+          resolve(count);
+        };
+        ipcMain.on(channel, listener);
+      });
+      Reflect.set(globalThis, '__testUnreadReceived', received);
+    }, IPC_CHANNELS.UNREAD_COUNT);
+
+    await mainWindow.evaluate(() => {
+      window.gogchat.sendUnreadCount(7);
+    });
+    expect(await electronApp.evaluate(() => Reflect.get(globalThis, '__testUnreadReceived'))).toBe(
+      7
+    );
   });
 
   test('should have correct security settings', async ({ electronApp }) => {
-    const security = await checkSecuritySettings(electronApp);
-
-    // Verify critical security settings
-    expect(security.contextIsolation).toBe(true);
-    expect(security.nodeIntegration).toBe(false);
-    expect(security.sandbox).toBe(true);
-    expect(security.webSecurity).toBe(true); // Matches windowWrapper / product defaults
+    expect(await checkSecuritySettings(electronApp)).toEqual({
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    });
   });
 
-  test('should load GogChat URL', async ({ mainWindow }) => {
-    await waitForLoadStateBounded(mainWindow, 'domcontentloaded', 8_000);
-    const url = await mainWindow.url();
-    // Default Playwright launches use the local harness, not live Chat.
-    expect(isTestDocumentUrl(url)).toBe(true);
+  test('should load the configured page', async ({ mainWindow }) => {
+    // Without options a test launch gets the local page instead of live Chat.
+    await expect.poll(() => mainWindow.url()).toBe(electronHarnessFileUrl());
   });
 
   test('should have application menu', async ({ electronApp }) => {
-    // Menu is installed in the deferred phase; poll instead of snapshotting boot.
-    const deadline = Date.now() + 15_000;
-    let hasMenu = false;
-    while (Date.now() < deadline) {
-      hasMenu = await electronApp.evaluate(({ Menu }) => {
-        return Menu.getApplicationMenu() !== null;
-      });
-      if (hasMenu) {
-        break;
-      }
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 50);
-      });
-    }
-    expect(hasMenu).toBe(true);
+    // Electron starts with a menu of its own, so the labels have to be those of GogChat.
+    await expect
+      .poll(
+        () =>
+          electronApp.evaluate(({ Menu }) =>
+            Menu.getApplicationMenu()?.items.map((item) => item.label)
+          ),
+        { timeout: 15_000 }
+      )
+      .toEqual(['File', 'Edit', 'View', 'History', 'Preferences', 'Help']);
   });
 
-  test('should enforce single instance', async ({ electronApp, appPath }) => {
-    // Try to launch second instance
-    const secondInstance = await electronApp.evaluate(({ app }) => {
-      return app.requestSingleInstanceLock();
-    });
+  test('should enforce single instance', async ({ electronApp }) => {
+    await waitForAllFeatures(electronApp);
+    await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].hide());
+    await expect.poll(() => isMainWindowVisible(electronApp)).toBe(false);
 
-    // First instance should have the lock
-    expect(secondInstance).toBe(true);
+    await launchAgain(await activeUserDataDir(electronApp));
+
+    // The second process has ended by itself, and the first one shows its window again.
+    await expect.poll(() => isMainWindowVisible(electronApp)).toBe(true);
   });
 
-  test('should have proper window dimensions', async ({ electronApp }) => {
-    const bounds = await getMainBounds(electronApp);
-    expect(bounds?.width).toBeGreaterThanOrEqual(480);
-    expect(bounds?.height).toBeGreaterThanOrEqual(570);
-  });
-
-  test('should keep the main window alive after hide', async ({ electronApp }) => {
-    await electronApp.evaluate(({ BrowserWindow }) => {
+  test('should keep the window at its minimum size', async ({ electronApp }) => {
+    const bounds = await electronApp.evaluate(({ BrowserWindow }) => {
       const window = BrowserWindow.getAllWindows()[0];
-      window?.hide();
+      window.setSize(100, 100);
+      return window.getBounds();
     });
-    const windowCount = await electronApp.evaluate(({ BrowserWindow }) => {
-      return BrowserWindow.getAllWindows().length;
+    expect(bounds.width).toBeGreaterThanOrEqual(480);
+    expect(bounds.height).toBeGreaterThanOrEqual(570);
+  });
+
+  test('should keep the main window alive after close', async ({ electronApp }) => {
+    await waitForAllFeatures(electronApp);
+    // A window that really closes is still there for a moment, so the event itself has to tell.
+    const refused = await electronApp.evaluate(({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      return new Promise<boolean>((resolve) => {
+        window.once('close', (event) => resolve(event.defaultPrevented));
+        window.close();
+      });
     });
-    expect(windowCount).toBeGreaterThan(0);
+    expect(refused).toBe(true);
+
+    await expect
+      .poll(() =>
+        electronApp.evaluate(({ app, BrowserWindow }) => ({
+          hidden: app.isHidden(),
+          windows: BrowserWindow.getAllWindows().length,
+        }))
+      )
+      .toEqual({ hidden: true, windows: 1 });
   });
 });

@@ -30,8 +30,8 @@ import { asType } from '../../../shared/typeUtils.js';
 
 let nextWebContentsId = 1000;
 
-function makeTypedWindow(): BrowserWindow {
-  const win = new MockBrowserWindow();
+function makeTypedWindow(focused = true): BrowserWindow {
+  const win = Object.assign(new MockBrowserWindow(), { isFocused: () => focused });
   (win.webContents as unknown as { id: number }).id = nextWebContentsId++;
   return win as unknown as BrowserWindow;
 }
@@ -113,6 +113,19 @@ describe('AccountWindowRegistry — registerWindow', () => {
 
     win1.emit('show');
     expect(registry.getMostRecentWindow()).toBe(win1);
+  });
+
+  it('show event of a window without focus leaves mostRecentAccountIndex alone', () => {
+    const win0 = makeTypedWindow();
+    const win1 = makeTypedWindow(false);
+    registry.registerWindow(win0, 0);
+    registry.registerWindow(win1, 1);
+
+    // macOS reports showInactive() late, and again whenever a covered window comes into view.
+    win0.emit('focus');
+    win1.emit('show');
+    win1.emit('show');
+    expect(registry.getMostRecentWindow()).toBe(win0);
   });
 
   it('closed event triggers unregisterAccount', () => {

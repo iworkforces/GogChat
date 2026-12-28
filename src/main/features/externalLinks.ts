@@ -11,11 +11,9 @@ import {
   cancelTrackedInterval,
   createTrackedInterval,
 } from '../utils/lifecycle/resourceCleanup.js';
-import { watchBootstrapAccount } from '../utils/account/bootstrapWatcher.js';
-import { asAccountIndex } from '../../shared/types/branded.js';
+import { asAccountIndex, type AccountIndex } from '../../shared/types/branded.js';
 import {
   createAccountWindow,
-  getAccountIndex,
   getAccountWindowManager,
 } from '../utils/account/accountWindowManager.js';
 import { loadAccountURL, getAccountURL } from '../utils/account/accountNavigation.js';
@@ -72,13 +70,19 @@ function getAccountIndexFromUrl(input: string) {
   }
 }
 
-function routeAccountUrl(window: BrowserWindow, url: string): boolean {
-  const targetAccountIndex = getAccountIndexFromUrl(url);
-  // Host window association (BW account window or WCV host → most-recent).
-  // Used only to detect same-account opens; navigation always uses WC helpers.
-  const currentAccountIndex = getAccountIndex(window) ?? asAccountIndex(0);
+/**
+ * Send a numbered Chat link from account 0 to the account of that number.
+ * @returns false when the link stays in the account whose page opened it.
+ */
+function routeAccountUrl(sendingAccountIndex: AccountIndex, url: string): boolean {
+  // Every account signs in within its own partition, so the number in a link does not
+  // name an app account. Only account 0 follows it: that is how accounts are added.
+  if (sendingAccountIndex !== 0) {
+    return false;
+  }
 
-  if (targetAccountIndex === currentAccountIndex) {
+  const targetAccountIndex = getAccountIndexFromUrl(url);
+  if (targetAccountIndex === sendingAccountIndex) {
     return false;
   }
 
@@ -100,7 +104,6 @@ function routeAccountUrl(window: BrowserWindow, url: string): boolean {
   if (!accountExists) {
     createAccountWindow(url, targetAccountIndex);
     manager.markAsBootstrap(targetAccountIndex);
-    watchBootstrapAccount(targetAccountIndex);
     log.debug(`[ExternalLinks] Marked new account ${targetAccountIndex} window as bootstrap`);
   } else {
     // Hydrate first — dehydrated BW accounts have hasAccount=true but no live
@@ -116,7 +119,7 @@ function routeAccountUrl(window: BrowserWindow, url: string): boolean {
   manager.focusAccount(targetAccountIndex);
 
   log.info(
-    `[ExternalLinks] Routed account URL to isolated account: ${currentAccountIndex} -> ${targetAccountIndex}`
+    `[ExternalLinks] Routed account URL to isolated account: ${sendingAccountIndex} -> ${targetAccountIndex}`
   );
 
   return true;
@@ -150,10 +153,12 @@ function shouldOpenExternally(url: string, currentHost: string): boolean {
 
 /**
  * Install open-handler + will-navigate guards on one account WebContents.
- * `hostWindow` is used for account routing / show-focus (BW account or WCV host).
+ * `accountIndex` is the account that owns `webContents`: its Chat links stay there.
+ * `hostWindow` only supplies the current host when the page's own URL is unavailable.
  */
 export function installExternalLinkGuards(
   webContents: Electron.WebContents,
+  accountIndex: AccountIndex,
   hostWindow: BrowserWindow
 ): () => void {
   const handleRedirect = (
@@ -179,7 +184,7 @@ export function installExternalLinkGuards(
         currentHost = extractHostname(hostWindow.webContents.getURL());
       }
 
-      if (extractHostname(url) === 'chat.google.com' && routeAccountUrl(hostWindow, url)) {
+      if (extractHostname(url) === 'chat.google.com' && routeAccountUrl(accountIndex, url)) {
         return ACTION_DENIED;
       }
 
@@ -219,7 +224,7 @@ export function installExternalLinkGuards(
       currentHost = extractHostname(hostWindow.webContents.getURL());
     }
 
-    if (extractHostname(url) === 'chat.google.com' && routeAccountUrl(hostWindow, url)) {
+    if (extractHostname(url) === 'chat.google.com' && routeAccountUrl(accountIndex, url)) {
       event.preventDefault();
       return;
     }
@@ -269,7 +274,7 @@ export default (window: BrowserWindow) => {
     if (!host || host.isDestroyed()) {
       return;
     }
-    return installExternalLinkGuards(webContents, host);
+    return installExternalLinkGuards(webContents, accountIndex, host);
   });
 };
 

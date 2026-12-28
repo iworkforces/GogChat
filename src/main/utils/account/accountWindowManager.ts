@@ -10,7 +10,7 @@
  * @module accountWindowManager
  */
 
-import type { BrowserWindow } from 'electron';
+import type { BrowserWindow, WebContents } from 'electron';
 import log from 'electron-log';
 import { configGet } from '../../config.js';
 import type {
@@ -23,6 +23,7 @@ import type {
 import type { AccountIndex, WebContentsId } from '../../../shared/types/branded.js';
 import { asWebContentsId, toPartition } from '../../../shared/types/branded.js';
 import { asType } from '../../../shared/typeUtils.js';
+import { isChatUrl } from '../../../shared/urlValidators.js';
 import { AccountForgetter, retainAccount } from './retainedAccounts.js';
 import { markAsBootstrap as _markAsBootstrap, clearAllBootstrap } from './bootstrapTracker.js';
 import { bootstrapDelegates } from './accountLifecycleHelpers.js';
@@ -36,6 +37,7 @@ import {
 import {
   applyAccountWindowState,
   captureAccountWindowSnapshot,
+  enterFullScreenOnFocus,
   flushAccountWindowPersistence,
   readAccountWindowState,
   submitAccountWindowState,
@@ -43,7 +45,7 @@ import {
   watchAccountWindow,
 } from './accountWindowPersistenceBridge.js';
 import { cancelTrackedTimeout, createTrackedTimeout } from '../lifecycle/resourceCleanup.js';
-import { getAccountViewManager, resetAccountViewManagerSingleton } from './accountViewManager.js';
+import type * as AccountViewBackend from './accountViewManager.js';
 import {
   notifyAccountWebContentsCreated,
   notifyAccountWebContentsDestroyed,
@@ -52,7 +54,7 @@ import {
 } from './accountWebContentsHooks.js';
 
 /**
- * Idle threshold after which a blurred or hidden non-primary
+ * Idle threshold after which a hidden non-primary
  * account window is dehydrated — the BrowserWindow is destroyed while its
  * `persist:account-N` partition (cookies/localStorage/IDB) survives.
  * Account-0 is permanently exempt to keep badges/notifications alive.
@@ -127,7 +129,7 @@ export class AccountWindowManager implements IAccountWindowManager {
   private readonly dehydratedAccounts = new Map<AccountIndex, DehydratedSnapshot>();
   /**
    * T12/M3 — Pending dehydration timers per account. A timer is started by
-   * blur/hide and cancelled by focus/show, hydrate, register, and destroy.
+   * hide and cancelled by focus/show, hydrate, register, and destroy.
    * Tracked via {@link createTrackedTimeout} so app shutdown clears them.
    */
   private readonly dehydrateTimers = new Map<AccountIndex, NodeJS.Timeout>();
@@ -238,12 +240,9 @@ export class AccountWindowManager implements IAccountWindowManager {
     const onClosed = (): void => {
       this.detachActivityListeners(window);
     };
-    // T12/M3 — idle dehydration timer. Bootstrap accounts are excluded:
-    // dehydrating mid-auth would destroy the in-flight Google sign-in flow.
+    // T12/M3 — idle dehydration timer. Only a hidden window starts it: losing focus
+    // says nothing about whether the user still looks at the window.
     const onIdleStart = (): void => {
-      if (this.isBootstrap(accountIndex)) {
-        return;
-      }
       this.scheduleDehydrate(accountIndex);
     };
     const onIdleCancel = (): void => {
@@ -275,7 +274,6 @@ export class AccountWindowManager implements IAccountWindowManager {
     window.on('blur', record);
     window.on('show', record);
     window.on('hide', record);
-    window.on('blur', onIdleStart);
     window.on('hide', onIdleStart);
     window.on('focus', onIdleCancel);
     window.on('show', onIdleCancel);
@@ -304,7 +302,6 @@ export class AccountWindowManager implements IAccountWindowManager {
       window.removeListener('blur', handle.record);
       window.removeListener('show', handle.record);
       window.removeListener('hide', handle.record);
-      window.removeListener('blur', handle.onIdleStart);
       window.removeListener('hide', handle.onIdleStart);
       window.removeListener('focus', handle.onIdleCancel);
       window.removeListener('show', handle.onIdleCancel);
@@ -338,6 +335,12 @@ export class AccountWindowManager implements IAccountWindowManager {
     return this.registry.getAccountForWebContents(webContentsId);
   }
 
+  selectAccount(accountIndex: AccountIndex): void {
+    if (this.registry.hasAccount(accountIndex)) {
+      this.registry.setMostRecentAccountIndex(accountIndex);
+    }
+  }
+
   /**
    * Show and focus the BrowserWindow for `accountIndex` (hydrate if dehydrated).
    */
@@ -357,6 +360,7 @@ export class AccountWindowManager implements IAccountWindowManager {
     if (window.isMinimized()) {
       window.restore();
     }
+    this.registry.setMostRecentAccountIndex(accountIndex);
     window.show();
     window.focus();
   }
@@ -512,7 +516,7 @@ export class AccountWindowManager implements IAccountWindowManager {
   private registerNewlyCreatedWindow(window: BrowserWindow, accountIndex: AccountIndex): void {
     try {
       this.registerWindow(window, accountIndex);
-      // Saved bounds before ready-to-show. Hydrate does not use this path.
+      // Saved bounds before the first show. Hydrate does not use this path.
       applyAccountWindowState(window, accountIndex);
       retainAccount(accountIndex);
       if (
@@ -617,11 +621,23 @@ export class AccountWindowManager implements IAccountWindowManager {
       log.debug(
         `[AccountWindowManager] dehydrateAccount: skipped bootstrap account ${accountIndex}`
       );
+      this.scheduleDehydrate(accountIndex);
       return;
     }
     const window = this.registry.getAccountWindow(accountIndex);
     if (!window || window.isDestroyed()) {
       return;
+    }
+    if (isPageInUse(window.webContents)) {
+      log.debug(
+        `[AccountWindowManager] dehydrateAccount: kept account ${accountIndex} (login or sound)`
+      );
+      this.scheduleDehydrate(accountIndex);
+      return;
+    }
+    if (!this.isolated && window.isVisible()) {
+      // Destroying a window sends no `hide`, but the account leaves the screen here.
+      getAccountActivityTracker().recordActivity(accountIndex);
     }
     // Capture normal bounds BEFORE destroy. getBounds() is the maximized
     // screen rect while maximized, which would become the restored size.
@@ -675,12 +691,10 @@ export class AccountWindowManager implements IAccountWindowManager {
       this.registerWindow(window, accountIndex);
       // Restore presentation state. setBounds first, then maximize, so that the
       // pre-maximize bounds are remembered for later unmaximize.
+      const isFullScreen = snapshot.isFullScreen === true;
+      if (isFullScreen) enterFullScreenOnFocus(window, presentationState(snapshot));
       window.setBounds(snapshot.bounds);
-      if (snapshot.isFullScreen === true && typeof window.setFullScreen === 'function') {
-        window.setFullScreen(true);
-      } else if (snapshot.isMaximized) {
-        window.maximize();
-      }
+      if (snapshot.isMaximized && !isFullScreen) window.maximize();
       // Navigation is owned solely by the factory (windowWrapper calls loadURL
       // on create). A second loadURL here would double-navigate restored accounts.
       // Snapshot URL is factory input only — do not re-dispatch navigation.
@@ -705,27 +719,28 @@ export class AccountWindowManager implements IAccountWindowManager {
   }
 
   /**
-   * Schedule a dehydration after {@link AccountWindowManager#dehydrateThresholdMs}. Idempotent:
-   * a pending timer for the same account is left in place so the original
-   * blur/hide moment continues to drive the deadline (resetting on every
-   * blur/hide would let frequent re-blurs delay dehydration indefinitely).
+   * Park the account after {@link AccountWindowManager#dehydrateThresholdMs}, counted from this
+   * call. The window is checked again at that moment, because macOS also reports a window as hidden
+   * when another one covers it, and a minimized window is only reachable through its Dock tile.
+   * Every refusal schedules the next check: hiding the app sends no second `hide` for a window that
+   * was already covered.
    */
   private scheduleDehydrate(accountIndex: AccountIndex): void {
     // Never dehydrate account-0 (keeps notifications/badges alive).
-    // Bootstrap accounts are already guarded in attachActivityListeners.onIdleStart.
     if (accountIndex === 0) {
       return;
     }
-    if (this.dehydrateTimers.has(accountIndex)) {
-      return;
-    }
-    if (this.dehydratedAccounts.has(accountIndex)) {
-      return;
-    }
+    this.cancelDehydrate(accountIndex);
     const timer = createTrackedTimeout(
       () => {
         this.dehydrateTimers.delete(accountIndex);
-        this.dehydrateAccount(accountIndex);
+        const window = this.registry.getAccountWindow(accountIndex);
+        if (!window || window.isDestroyed()) return;
+        if (window.isVisible() || window.isMinimized()) {
+          this.scheduleDehydrate(accountIndex);
+        } else {
+          this.dehydrateAccount(accountIndex);
+        }
       },
       this.dehydrateThresholdMs,
       `dehydrate-account-${accountIndex}`
@@ -743,6 +758,12 @@ export class AccountWindowManager implements IAccountWindowManager {
   }
 }
 
+/** A login (any HTTPS page outside Chat) or a page playing sound, such as a call, must survive. */
+function isPageInUse(page: WebContents): boolean {
+  const url = page.getURL();
+  return page.isCurrentlyAudible() || (url.startsWith('https:') && !isChatUrl(url));
+}
+
 // Singleton instance — typed as the abstract interface so the BrowserWindow
 // path and the WebContentsView path are interchangeable behind the same
 // module-level helpers. Selection happens once on first access via the
@@ -750,15 +771,31 @@ export class AccountWindowManager implements IAccountWindowManager {
 
 let accountManagerSingleton: IAccountWindowManager | null = null;
 
+/** The WebContentsView module. Stays null unless {@link loadViewBackend} ran. */
+let viewBackend: typeof AccountViewBackend | null = null;
+
+function isViewBackendEnabled(): boolean {
+  try {
+    return configGet('app')?.useWebContentsView === true;
+  } catch {
+    // Store not yet initialized — leave default (false).
+    return false;
+  }
+}
+
+async function loadViewBackend(): Promise<void> {
+  viewBackend = await import('./accountViewManager.js');
+}
+
 /**
- * Get the global account window manager instance.
- *
- * Reads `app.useWebContentsView` from the config store (when initialized)
- * to decide whether to construct the legacy {@link AccountWindowManager}
- * (BrowserWindow per account) or the experimental WebContentsView-backed
- * manager. Both satisfy {@link IAccountWindowManager}, so all consumers are
- * agnostic to the choice.
+ * Load the WebContentsView module when `app.useWebContentsView` is on. Startup
+ * awaits this between store init and the first {@link getAccountWindowManager}
+ * call, which stays synchronous. With the default setting nothing is loaded.
  */
+export async function prepareAccountBackend(): Promise<void> {
+  if (isViewBackendEnabled()) await loadViewBackend();
+}
+
 /**
  * Return the live singleton without constructing one. Shutdown diagnostics
  * must use this after accounts are torn down — {@link getAccountWindowManager}
@@ -768,22 +805,29 @@ export function peekAccountWindowManager(): IAccountWindowManager | null {
   return accountManagerSingleton;
 }
 
+/**
+ * Get the global account window manager instance.
+ *
+ * Reads `app.useWebContentsView` from the config store (when initialized)
+ * to decide whether to construct the legacy {@link AccountWindowManager}
+ * (BrowserWindow per account) or the experimental WebContentsView-backed
+ * manager. Both satisfy {@link IAccountWindowManager}, so all consumers are
+ * agnostic to the choice. Throws when the setting is on but
+ * {@link prepareAccountBackend} has not loaded the module.
+ */
 export function getAccountWindowManager(factory?: WindowFactory): IAccountWindowManager {
   if (!accountManagerSingleton) {
-    let useViews = false;
-    try {
-      const appCfg = configGet('app');
-      useViews = appCfg?.useWebContentsView === true;
-    } catch {
-      // Store not yet initialized — leave default (false).
-    }
-    const next: IAccountWindowManager = useViews
-      ? getAccountViewManager(factory)
-      : new AccountWindowManager(factory);
-    if (useViews) {
+    let next: IAccountWindowManager;
+    if (isViewBackendEnabled()) {
+      if (!viewBackend) {
+        throw new Error('[AccountWindowManager] WebContentsView backend not loaded');
+      }
+      next = viewBackend.getAccountViewManager(factory);
       log.info(
         '[AccountWindowManager] Using WebContentsView backend (app.useWebContentsView=true)'
       );
+    } else {
+      next = new AccountWindowManager(factory);
     }
     accountManagerSingleton = next;
     setAccountWebContentsHooksManager(next);
@@ -806,8 +850,9 @@ export function destroyAccountWindowManager(): void {
     log.info('[AccountWindowManager] Manager destroyed');
   }
   setAccountWebContentsHooksManager(null);
-  // Clear WCV module pointer whether or not it was the active facade instance.
-  resetAccountViewManagerSingleton();
+  // Clear the WCV module pointer whether or not it was the active facade instance.
+  // Without the module there is no pointer, and shutdown must not load it.
+  viewBackend?.resetAccountViewManagerSingleton();
 }
 
 /**
@@ -829,11 +874,6 @@ export function getWindowForAccount(accountIndex: AccountIndex): BrowserWindow |
   return accountManagerSingleton.getAccountWindow(accountIndex);
 }
 
-export function getAccountIndex(window: BrowserWindow): AccountIndex | null {
-  if (!accountManagerSingleton) return null;
-  return accountManagerSingleton.getAccountIndex(window);
-}
-
 /**
  * Convenience function: Create a new account window with isolated session partition
  * Shorthand for getAccountWindowManager().createAccountWindow(url, accountIndex)
@@ -853,10 +893,12 @@ if (process.env['TESTING'] === 'true') {
       __gogchatGetAccountWindowManager?: typeof getAccountWindowManager;
       __gogchatPeekAccountWindowManager?: typeof peekAccountWindowManager;
       __gogchatCreateAccountWindowManager?: (factory?: WindowFactory) => IAccountWindowManager;
+      __gogchatLoadAccountViewBackend?: typeof loadViewBackend;
     }
   >(globalThis);
   testGlobal.__gogchatGetAccountWindowManager = getAccountWindowManager;
   testGlobal.__gogchatPeekAccountWindowManager = peekAccountWindowManager;
   testGlobal.__gogchatCreateAccountWindowManager = (factory?: WindowFactory) =>
     new AccountWindowManager(factory, { isolated: true });
+  testGlobal.__gogchatLoadAccountViewBackend = loadViewBackend;
 }

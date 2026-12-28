@@ -142,7 +142,7 @@ export function installOffline(): void {
     }
   });
 
-  window.addEventListener('beforeunload', () => {
+  window.addEventListener('pagehide', () => {
     window.removeEventListener('app:checkIfOnline', handleCheckOnline);
     window.removeEventListener('app:cancelOnlineCheck', cancelOnlineCheck);
     clearOfflineCheck();

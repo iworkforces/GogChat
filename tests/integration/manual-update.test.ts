@@ -1,12 +1,12 @@
 /**
  * Built-app manual update surface.
  *
- * Owns its Electron launch so main-process fetch can be replaced with a local
+ * Owns its Electron launch so main-process net.fetch can be replaced with a local
  * fixture, a temp userData directory can be removed, and no public GitHub
  * network access is required.
  */
 
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -14,6 +14,7 @@ import { expect, test } from '@playwright/test';
 import {
   closeElectronApp,
   launchElectronAppWithWindow,
+  removeLaunchProfiles,
   wrapEvaluateWithGcRetry,
   type LaunchedElectronApp,
 } from '../helpers/electron-test';
@@ -36,7 +37,9 @@ import {
   openedUrls,
   releaseFetches,
   restoreUpdateProbe,
+  settleBackgroundCheck,
   snoozeState,
+  startBackgroundCheck,
   updateHooksInstalled,
   updateMenuInstalled,
   updateWindow,
@@ -72,7 +75,7 @@ async function probeManualUpdate(
   kind: FixtureKind
 ): Promise<ManualUpdateProbe> {
   return app.evaluate(
-    async ({ BrowserWindow, Menu, shell }, args) => {
+    async ({ BrowserWindow, Menu, net, shell }, args) => {
       const findUpdateItem = (
         items: Array<{ label?: string; click?: () => void; submenu?: { items: unknown[] } }>
       ): { click: () => void } | undefined => {
@@ -95,13 +98,13 @@ async function probeManualUpdate(
         return undefined;
       };
 
-      const originalFetch = globalThis.fetch;
+      const originalFetch = net.fetch;
       const originalOpenExternal = shell.openExternal.bind(shell);
       const fetchUrls: string[] = [];
       const openedUrls: string[] = [];
       let fetchHadAbortSignal = false;
 
-      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      net.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         fetchUrls.push(url);
         fetchHadAbortSignal = init?.signal instanceof AbortSignal;
@@ -272,7 +275,7 @@ async function probeManualUpdate(
           fetchHadAbortSignal,
         };
       } finally {
-        globalThis.fetch = originalFetch;
+        net.fetch = originalFetch;
         shell.openExternal = originalOpenExternal;
         const leftover = BrowserWindow.getAllWindows().find((candidate) => {
           return !candidate.isDestroyed() && candidate.getTitle() === 'GogChat Updates';
@@ -397,7 +400,7 @@ test.describe('manual update liveness', () => {
         await closeElectronApp(app);
         teardown.push('electron-app-closed');
       }
-      await rm(userData, { recursive: true, force: true });
+      await removeLaunchProfiles(userData);
       teardown.push(`userData-removed:${userData}`);
       console.log(JSON.stringify({ teardown }));
     }
@@ -408,7 +411,7 @@ const CHECK_ITEM = ['Help', 'Check For Updates'] as const;
 const RESUME_ITEM = ['Preferences', 'Resume Update Prompts'] as const;
 
 test.describe('manual update during a snooze', () => {
-  test('stays available, leaves the snooze alone, and still waits for a background session', async () => {
+  test('stays available, leaves the snooze alone, and takes the prompt of a background session as its answer', async () => {
     test.setTimeout(180_000);
     const userData = await realpath(await mkdtemp(path.join(tmpdir(), 'gogchat-manual-snooze-')));
     const seededDeadline = Date.now() + 86_400_000;
@@ -460,7 +463,7 @@ test.describe('manual update during a snooze', () => {
       expect(await menuState(app)).toMatchObject({ autoCheckChecked: true, resumeEnabled: true });
 
       // Resume starts a held background session; a manual click waits behind it without
-      // opening any dialog, then runs once the background prompt is dismissed.
+      // opening any dialog, and the prompt of that session answers it.
       await holdFetches(app);
       await armNextFetch(app);
       await clickMenu(app, RESUME_ITEM);
@@ -469,20 +472,14 @@ test.describe('manual update during a snooze', () => {
       expect(await updateWindow(app)).toBeNull();
       expect(await fetchCount(app)).toBe(2);
 
-      await armNextFetch(app);
       await releaseFetches(app);
       await expect.poll(() => message(app!), { timeout: 15_000 }).toBe('New release available');
-      expect(await fetchCount(app)).toBe(2);
-      await closeUpdateWindow(app);
-
-      await awaitArmedFetch(app);
-      await expect.poll(() => message(app!), { timeout: 15_000 }).toBe('New release available');
-      expect(await fetchCount(app)).toBe(3);
       await clickUpdateButton(app, 0);
       await expect
         .poll(() => openedUrls(app!), { timeout: 15_000 })
         .toEqual([STABLE_URL, STABLE_URL]);
-      await closeUpdateWindow(app);
+      await expect.poll(() => updateWindow(app!)).toBeNull();
+      expect(await fetchCount(app)).toBe(2);
       expect(await snoozeState(app)).toEqual({ deadline: 0, active: false, timerArmed: false });
       expect(await menuState(app)).toMatchObject({ autoCheckChecked: true });
       await restoreUpdateProbe(app);
@@ -491,11 +488,60 @@ test.describe('manual update during a snooze', () => {
         await closeElectronApp(app);
         teardown.push('electron-app-closed');
       }
-      await rm(userData, { recursive: true, force: true });
-      await rm(`${userData}-a1`, { recursive: true, force: true });
-      await rm(`${userData}-a2`, { recursive: true, force: true });
+      await removeLaunchProfiles(userData);
       teardown.push(`userData-removed:${userData}`);
       console.log(JSON.stringify({ teardown }));
     }
   });
+});
+
+test('Check For Updates focuses the prompt of an automatic check that the Chat window covers', async () => {
+  const userData = await realpath(await mkdtemp(path.join(tmpdir(), 'gogchat-covered-prompt-')));
+  let app: LaunchedElectronApp | undefined;
+  const focusedTitle = (): Promise<string | undefined> =>
+    app!.evaluate(({ BrowserWindow }) => BrowserWindow.getFocusedWindow()?.getTitle());
+
+  try {
+    seedStoredApp(userData, { autoLaunchAtLogin: false, notificationPermissionRequested: true });
+    app = (
+      await launchElectronAppWithWindow({
+        appPath: APP_PATH,
+        cwd: PROJECT_ROOT,
+        userDataDir: userData,
+        env: launchEnv(),
+      })
+    ).app;
+    wrapEvaluateWithGcRetry(app);
+    await expect.poll(() => updateHooksInstalled(app!), { timeout: 30_000 }).toBe(true);
+    await expect.poll(() => updateMenuInstalled(app!), { timeout: 30_000 }).toBe(true);
+    await installUpdateProbe(app, githubUpdateFixture('stable', STABLE_URL));
+
+    await startBackgroundCheck(app);
+    const prompt = { phase: 'result', message: 'New release available' };
+    await expect.poll(() => updateWindow(app!), { timeout: 15_000 }).toEqual(prompt);
+    await expect.poll(focusedTitle).toBe('GogChat Updates');
+
+    await app.evaluate(({ BrowserWindow }) => {
+      BrowserWindow.getAllWindows()
+        .find((candidate) => candidate.getTitle() !== 'GogChat Updates')
+        ?.focus();
+    });
+    await expect.poll(focusedTitle).not.toBe('GogChat Updates');
+
+    await clickMenu(app, CHECK_ITEM);
+    await expect.poll(focusedTitle).toBe('GogChat Updates');
+    expect(await updateWindow(app)).toEqual(prompt);
+    expect(await fetchCount(app)).toBe(1);
+
+    // The buttons still belong to the automatic check, and nothing else opens after them.
+    await clickUpdateButton(app, 0);
+    await settleBackgroundCheck(app);
+    expect(await openedUrls(app)).toEqual([STABLE_URL]);
+    expect(await updateWindow(app)).toBeNull();
+    expect(await fetchCount(app)).toBe(1);
+    await restoreUpdateProbe(app);
+  } finally {
+    if (app) await closeElectronApp(app);
+    await removeLaunchProfiles(userData);
+  }
 });

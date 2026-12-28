@@ -6,8 +6,8 @@ import type { WindowState, AccountWindowsMap } from './window.js';
 
 /**
  * Periodic account-session maintenance policy. `conservative` skips only the
- * periodic HTTP-cache and service-worker clearing; code-cache trimming and
- * memory-pressure dehydration are unchanged.
+ * periodic HTTP-cache and service-worker clearing; code-cache trimming is
+ * unchanged.
  */
 export type SessionMaintenanceMode = 'default' | 'conservative';
 

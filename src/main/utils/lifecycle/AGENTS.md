@@ -16,8 +16,9 @@ This directory owns runtime lifecycle mechanics: feature execution, shared featu
 - `performanceExport.ts` - versioned JSON export with capture completeness metadata.
 - `performanceFinalizer.ts` - one-shot final export after deferred + document load + renderer sample. Import it by path.
 - `configProfiler.ts` - optional store-read profiling used by `cacheWarmer.runDevPostDeferred`; rides the cacheWarmer async chunk (not in `lib/main/index.js`). Must not write metrics JSON. Tests use a mocked monotonic `performance.now` (100_000-iteration case asserts exact call count and elapsed).
-- `cdpMetrics.ts` - local per-account FIFO JSON (`userData/cdp-metrics-account-N.json`, `MAX_RECORDS_PER_ACCOUNT = 1000`, no network). Consumed by `features/cdpTelemetry`. Best-effort; do not treat as load-bearing. Measure-first before any product edit.
+- `cdpMetrics.ts` - local per-account FIFO JSON (`userData/cdp-metrics-account-N.json`, `MAX_RECORDS_PER_ACCOUNT = 1000`, no network). Written only by `features/cdpTelemetry`, which is opt-in (`GOGCHAT_CDP_TELEMETRY=1`); a normal launch neither reads nor changes the file. Best-effort; do not treat as load-bearing. Measure-first before any product edit.
 - `errorHandler.ts` / `errorUtils.ts` / `logger.ts` / `errors.ts` - process error handler, pure error helpers, electron-log wrapper, typed app errors.
+- `errorHandler.ts` is the only module that listens to `unhandledRejection` (one redacted log entry, the app keeps running) and `uncaughtException` (log, then `app.quit()` once). `features/reportExceptions.ts` hands it the dialog through `setExceptionDialog`; the quit waits for the answer, at most 60 s. Without a dialog (no visible window, unpackaged, or before that feature ran) it quits after 1 s. After `before-quit` an exception is only logged.
 - `cleanupTypes.ts` exists to break import cycles; keep it lightweight.
 
 ## Performance contract
@@ -27,13 +28,15 @@ This directory owns runtime lifecycle mechanics: feature execution, shared featu
 - Memory is always **MB**; time is always **ms**. Embed `units` on every export.
 - `PERF_EXPORT_SCHEMA_VERSION` must stay in lockstep with `scripts/headless-startup.js` and `scripts/check-perf-budget.js`. Packaging arch (arm64 vs x64) does not change the schema.
 - Required unauthenticated markers include `app-start`, `app-ready`, `account-0-ready`, `account-0-content-loaded`, `features-loaded`, `all-features-loaded`.
-- `account-0-ready` is native window readiness only. `account-0-content-loaded` is account-0 **document** load (`did-finish-load` on `getAccountWebContents(0)`, not WCV host-only). Neither is first paint nor first interaction.
+- `account-0-ready` is native window readiness only. `account-0-content-loaded` is account-0 **document** load on `getAccountWebContents(0)`, not WCV host-only: the first finished document that came over HTTP with a status from 200 to 399. Neither is first paint nor first interaction.
 
 ### Final export ownership
 
 - Development/CI export is owned by `performanceFinalizer.ts`, armed from `registerAppReady.ts`.
-- Export runs exactly once when deferred phase has signaled complete **and** account-0 document load has completed (or failed/timed out), after an immediate `sampleAllRenderers`.
-- Production path: account-0 WC `did-finish-load` → `notifyDocumentLoadComplete()`. Hard `did-fail-load` is logged in `registerAppReady` and is **not** treated as terminal (auth redirects). `notifyDocumentLoadFailed(reason)` remains available for tests/explicit callers and still forces an invalid export when used.
+- Export runs exactly once when deferred phase has signaled complete **and** a good account-0 document has finished, after an immediate `sampleAllRenderers`.
+- Production path: `registerAppReady` pairs `did-finish-load` with the status from `did-navigate` before it calls `notifyDocumentLoadComplete()`, because `did-finish-load` fires for error pages too. A refused connection, a 4xx or 5xx answer and local pages never count.
+- A failed or cancelled load does **not** end the capture (the way to the sign-in page can cancel one). `noteDocumentLoad(outcome)` remembers the last status or network error code, and the capture timeout adds it to its reason. Never pass an address or error text.
+- An outage of Google Chat therefore fails the startup gate on purpose: a run that never showed Chat has no load time. Do not retry runs to hide it.
 - Capture timeout or missing required markers produces `capture.complete=false` / `valid=false`, not a silent incomplete median.
 - `cacheWarmer.runDevPostDeferred()` may profile config; it must **not** write metrics JSON.
 - Use `getPerformanceMonitor()` inside the finalizer (not a stale module-level singleton after destroy).
@@ -59,7 +62,7 @@ This directory owns runtime lifecycle mechanics: feature execution, shared featu
 
 - Consume `src/main/generated/featurePlan.ts`; do not infer ordering at runtime.
 - Preserve phase boundaries and dependency-batch semantics.
-- Required-phase failures rethrow the original reason; do not invent a `{ cause }` wrapper here.
+- Required-phase failures rethrow the original reason; do not invent a `{ cause }` wrapper here. Log only the feature name: `initializers/startupFailure.ts` logs the error class and code.
 
 ## Anti-patterns
 

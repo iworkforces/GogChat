@@ -407,6 +407,16 @@ describe('registerShutdownHandler', () => {
     }
   );
 
+  it('does not take the closing of a failed first window for a quit', () => {
+    registerShutdownHandler();
+    admission.setFirstWindowPending(true);
+    getWindowAllClosedListener()();
+    expect(mocks.app.quit).not.toHaveBeenCalled();
+
+    admission.setFirstWindowPending(false);
+    getWindowAllClosedListener()();
+    expect(mocks.app.quit).toHaveBeenCalledOnce();
+  });
   it('routes window-all-closed through orderly shutdown', async () => {
     const order: string[] = [];
     recordShutdownOrder(order);

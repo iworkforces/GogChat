@@ -2,7 +2,7 @@
  * Main-process probe for the built-app update-snooze cases.
  *
  * `installUpdateProbe` defines one closure in the ESM main process: a GitHub
- * releases fetch stub that can be held and released, a recording
+ * releases `net.fetch` stub that can be held and released, a recording
  * `shell.openExternal`, and native-menu access. The exported functions only
  * call into it, so every wait is a fetch, window, or promise signal.
  */
@@ -53,9 +53,9 @@ export async function installUpdateProbe(
   fixture: GithubUpdateFixture
 ): Promise<void> {
   await app.evaluate(
-    ({ BrowserWindow, Menu, shell }, args) => {
+    ({ BrowserWindow, Menu, net, shell }, args) => {
       const key = args.key;
-      const originalFetch = globalThis.fetch;
+      const originalFetch = net.fetch;
       const originalOpenExternal = shell.openExternal.bind(shell);
       const hooks = globalThis as typeof globalThis & {
         __gogchatRunBackgroundUpdateCheck?: () => Promise<void>;
@@ -145,12 +145,12 @@ export async function installUpdateProbe(
           findUpdateWindow()?.close();
         },
         restore: () => {
-          globalThis.fetch = originalFetch;
+          net.fetch = originalFetch;
           shell.openExternal = originalOpenExternal;
         },
       };
 
-      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      net.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (!(url.includes('api.github.com/repos/') && url.includes('/releases'))) {
           return originalFetch(input, init);

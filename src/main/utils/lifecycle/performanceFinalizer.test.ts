@@ -53,7 +53,7 @@ import {
   armPerformanceFinalizer,
   notifyDeferredPhaseComplete,
   notifyDocumentLoadComplete,
-  notifyDocumentLoadFailed,
+  noteDocumentLoad,
   resetPerformanceFinalizerForTests,
   hasFinalizedPerformanceExport,
 } from './performanceFinalizer.js';
@@ -124,18 +124,6 @@ describe('performanceFinalizer', () => {
     expect(written.capture.rendererSampleCount).toBeGreaterThanOrEqual(1);
   });
 
-  it('exports invalid capture on document load failure', () => {
-    armPerformanceFinalizer({ outputPath: '/fake/path/userData/performance-metrics.json' });
-    markAllRequired();
-    notifyDocumentLoadFailed('network error');
-
-    expect(hasFinalizedPerformanceExport()).toBe(true);
-    const written = JSON.parse(writeFileSyncMock.mock.calls[0]![1] as string);
-    expect(written.capture.complete).toBe(false);
-    expect(written.capture.valid).toBe(false);
-    expect(written.capture.reason).toMatch(/network error/);
-  });
-
   it('includes recorded IPC handler samples in the final one-shot JSON', () => {
     armPerformanceFinalizer({ outputPath: '/fake/path/userData/performance-metrics.json' });
     markAllRequired();
@@ -197,7 +185,37 @@ describe('performanceFinalizer', () => {
     const written = JSON.parse(writeFileSyncMock.mock.calls[0]![1] as string);
     expect(written.capture.complete).toBe(false);
     expect(written.capture.valid).toBe(false);
-    expect(written.capture.reason).toMatch(/timeout/i);
+    expect(written.capture.reason).toBe(
+      'capture timeout waiting for document load / deferred phase'
+    );
+  });
+
+  it('keeps measuring after a failed load and names the last outcome on timeout', () => {
+    armPerformanceFinalizer({ outputPath: '/fake/path/userData/performance-metrics.json' });
+    markAllRequired();
+    notifyDeferredPhaseComplete();
+    noteDocumentLoad('status 503');
+    noteDocumentLoad('network error -102');
+    expect(hasFinalizedPerformanceExport()).toBe(false);
+
+    trackedTimeouts[0]!.cb();
+    const written = JSON.parse(writeFileSyncMock.mock.calls[0]![1] as string);
+    expect(written.capture.complete).toBe(false);
+    expect(written.capture.valid).toBe(false);
+    expect(written.capture.reason).toBe(
+      'capture timeout waiting for document load / deferred phase (last document: network error -102)'
+    );
+  });
+
+  it('exports a complete capture when a good document follows a failed load', () => {
+    armPerformanceFinalizer({ outputPath: '/fake/path/userData/performance-metrics.json' });
+    markAllRequired();
+    notifyDeferredPhaseComplete();
+    noteDocumentLoad('network error -102');
+    notifyDocumentLoadComplete();
+    const written = JSON.parse(writeFileSyncMock.mock.calls[0]![1] as string);
+    expect(written.capture).toMatchObject({ complete: true, valid: true });
+    expect(written.capture.reason).toBeUndefined();
   });
 
   it('does not double-export after complete finalization', () => {

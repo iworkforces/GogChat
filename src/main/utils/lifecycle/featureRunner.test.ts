@@ -60,9 +60,8 @@ vi.mock('electron', () => ({
   shell: { openExternal: vi.fn() },
   nativeImage: { createFromPath: vi.fn(() => ({ isEmpty: () => true })) },
   safeStorage: {
-    isEncryptionAvailable: vi.fn(() => false),
-    encryptString: vi.fn(),
-    decryptString: vi.fn(),
+    encryptStringAsync: vi.fn(),
+    decryptStringAsync: vi.fn(),
   },
 }));
 

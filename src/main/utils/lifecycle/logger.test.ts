@@ -3,6 +3,8 @@
  * Tests scoped loggers and logging configuration
  */
 
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ScopedLogger, LogLevel, logger, configureLogging, getLogPath } from './logger';
 
@@ -250,6 +252,13 @@ describe('configureLogging', () => {
 
     expect(electronLog.transports.console.level).toBe('warn');
     expect(electronLog.transports.file.level).toBe('info');
+  });
+
+  it('runs in the main entry before the single-instance check, by whether the app is packaged', () => {
+    const source = readFileSync(path.join(process.cwd(), 'src/main/index.ts'), 'utf8');
+    const call = source.indexOf('configureLogging(!app.isPackaged);');
+    expect(call).toBeGreaterThan(-1);
+    expect(call).toBeLessThan(source.indexOf('enforceSingleInstance()'));
   });
 
   it('should log configuration message', () => {

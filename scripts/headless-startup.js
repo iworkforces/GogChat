@@ -13,10 +13,12 @@
  * Polls the temp userData dir for `performance-metrics.json`. Once it appears
  * AND is stable for one tick, validates the versioned schema, then writes the
  * aggregate (or single run) to `./performance-metrics.json` in the repo root.
+ * Each app has exited, and its profile is deleted, before the next run starts.
  *
  * Exit codes:
  *   0 — every requested run produced a complete+valid artifact; aggregate written
- *   1 — crash, timeout, schema invalid, incomplete run, or partial success
+ *   1 — crash, timeout, schema invalid, incomplete run, partial success, or an
+ *       app that survives SIGKILL
  */
 
 import { spawn } from 'node:child_process';
@@ -25,6 +27,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { createProfileHome } from './profile-home.js';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '..');
@@ -32,6 +36,9 @@ const repoRoot = path.resolve(__dirname, '..');
 const TIMEOUT_MS = Number(process.env.HEADLESS_TIMEOUT_MS || 60_000);
 const AUTO_QUIT_MS = Number(process.env.GOGCHAT_AUTO_QUIT_AFTER_MS || 12_000);
 const POLL_INTERVAL_MS = 250;
+// How long an app may take to exit after each signal before the next step.
+const SIGTERM_GRACE_MS = 3_000;
+const SIGKILL_GRACE_MS = 5_000;
 
 // N-run median support. Defaults to 1 (existing single-run behavior preserved).
 // Set GOGCHAT_PERF_RUNS=5 (etc.) for CI-style median aggregation.
@@ -144,6 +151,25 @@ export function validateRunArtifact(metrics) {
 }
 
 /**
+ * Environment of a measured app. Electron runs without its sandbox as soon as
+ * ELECTRON_DISABLE_SANDBOX exists, even when it is empty or `0`. Users run with the
+ * sandbox, so the variable is only there when the caller has given it a value.
+ */
+export function buildRunEnv(callerEnv) {
+  const env = {
+    ...callerEnv,
+    NODE_ENV: 'development',
+    GOGCHAT_EXPORT_METRICS: '1',
+    GOGCHAT_AUTO_QUIT_AFTER_MS: String(AUTO_QUIT_MS),
+    // Forward the preconnect kill switch verbatim (default unset = enabled).
+    GOGCHAT_DISABLE_PRECONNECT: callerEnv.GOGCHAT_DISABLE_PRECONNECT || '',
+    CI: callerEnv.CI || '1',
+  };
+  if (!env.ELECTRON_DISABLE_SANDBOX) delete env.ELECTRON_DISABLE_SANDBOX;
+  return env;
+}
+
+/**
  * Run a single Electron startup, capture performance-metrics.json from a fresh
  * temp userData dir, and return `{ metrics, valid, reasons }` on parse success.
  *
@@ -155,7 +181,9 @@ async function runOnce(runIndex, totalRuns) {
   const metricsPathInUserData = path.join(userDataDir, 'performance-metrics.json');
 
   const electron = resolveElectronBinary();
-  const args = ['.', `--user-data-dir=${userDataDir}`];
+  // The last two keep macOS from asking, before `ready`, whether to reopen the windows of an app
+  // that quit unexpectedly. Nobody answers here, so the run would time out.
+  const args = ['.', `--user-data-dir=${userDataDir}`, '-ApplePersistenceIgnoreState', 'YES'];
 
   log(`Run ${runIndex}/${totalRuns}: Spawning Electron: ${electron} ${args.join(' ')}`);
   log(`Run ${runIndex}/${totalRuns}: User data dir: ${userDataDir}`);
@@ -163,34 +191,21 @@ async function runOnce(runIndex, totalRuns) {
 
   const child = spawn(electron, args, {
     cwd: repoRoot,
-    env: {
-      ...process.env,
-      NODE_ENV: 'development',
-      GOGCHAT_EXPORT_METRICS: '1',
-      GOGCHAT_AUTO_QUIT_AFTER_MS: String(AUTO_QUIT_MS),
-      // Forward the preconnect kill switch verbatim (default unset = enabled).
-      GOGCHAT_DISABLE_PRECONNECT: process.env.GOGCHAT_DISABLE_PRECONNECT || '',
-      // Headless hints (most of these are no-ops on macOS but harmless)
-      ELECTRON_DISABLE_SANDBOX: process.env.ELECTRON_DISABLE_SANDBOX || '',
-      CI: process.env.CI || '1',
-    },
+    env: { ...buildRunEnv(process.env), HOME: createProfileHome(userDataDir) },
     stdio: ['ignore', 'inherit', 'inherit'],
   });
 
   let resolved = false;
   let timedOut = false;
-  let lastChildExit = null;
 
   child.on('exit', (code, signal) => {
-    lastChildExit = { code, signal };
     log(`Run ${runIndex}/${totalRuns}: Electron exited (code=${code}, signal=${signal})`);
   });
 
   // Hard timeout
   const overallTimer = setTimeout(() => {
     timedOut = true;
-    log(`Run ${runIndex}/${totalRuns}: Overall timeout (${TIMEOUT_MS}ms) — killing Electron.`);
-    safeKill(child);
+    log(`Run ${runIndex}/${totalRuns}: Overall timeout (${TIMEOUT_MS}ms) — ending Electron.`);
   }, TIMEOUT_MS);
 
   const stableNeeded = 2; // poll-cycles file size must be stable
@@ -198,7 +213,7 @@ async function runOnce(runIndex, totalRuns) {
   let stableCount = 0;
   let lastSize = -1;
 
-  while (!resolved && !timedOut && lastChildExit == null) {
+  while (!resolved && !timedOut && !hasEnded(child)) {
     if (fs.existsSync(metricsPathInUserData)) {
       try {
         const { size } = fs.statSync(metricsPathInUserData);
@@ -237,13 +252,9 @@ async function runOnce(runIndex, totalRuns) {
     }
   }
 
-  // Always terminate the child if still alive.
-  if (lastChildExit == null) {
-    safeKill(child);
-    await waitExit(child);
-  }
+  await endApp(child);
 
-  // Cleanup temp userData (best-effort)
+  // Cleanup temp userData (best-effort), now that no app uses it any more
   try {
     fs.rmSync(userDataDir, { recursive: true, force: true });
   } catch {
@@ -256,11 +267,11 @@ async function runOnce(runIndex, totalRuns) {
       validation = { valid: false, reasons: ['timeout waiting for metrics file'] };
     } else {
       log(
-        `Run ${runIndex}/${totalRuns}: FAILURE: Electron exited before producing metrics (code=${lastChildExit?.code})`
+        `Run ${runIndex}/${totalRuns}: FAILURE: Electron exited before producing metrics (code=${child.exitCode})`
       );
       validation = {
         valid: false,
-        reasons: [`electron exited before metrics (code=${lastChildExit?.code})`],
+        reasons: [`electron exited before metrics (code=${child.exitCode})`],
       };
     }
   }
@@ -465,6 +476,12 @@ async function main() {
   if (PRECONNECT_DISABLED) {
     log('GOGCHAT_DISABLE_PRECONNECT=1 — child Electron will skip session.preconnect()');
   }
+  if (process.env.ELECTRON_DISABLE_SANDBOX) {
+    log(
+      `ELECTRON_DISABLE_SANDBOX=${process.env.ELECTRON_DISABLE_SANDBOX} — ` +
+        'this measurement runs without the sandbox'
+    );
+  }
 
   const validRuns = [];
   const invalidReceipts = [];
@@ -517,30 +534,40 @@ async function main() {
   process.exit(0);
 }
 
-function safeKill(child) {
-  if (!child || child.killed) return;
-  try {
-    child.kill('SIGTERM');
-  } catch {
-    /* ignore */
-  }
-  // Force kill after grace period
-  setTimeout(() => {
-    if (child && !child.killed) {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        /* ignore */
-      }
-    }
-  }, 3000).unref();
+/** An app has ended once its exit was observed, not once a signal was sent. */
+function hasEnded(child) {
+  return child.exitCode !== null || child.signalCode !== null;
 }
 
-function waitExit(child) {
+/**
+ * End a measured app and return once it has exited, so that the next run has the
+ * machine to itself. Escalates to SIGKILL when the app ignores SIGTERM and throws
+ * when it survives even that. Returns at once when the app has already ended.
+ */
+export async function endApp(child) {
+  if (hasEnded(child)) return;
+  child.kill('SIGTERM');
+  if (await exitsWithin(child, SIGTERM_GRACE_MS)) return;
+  child.kill('SIGKILL');
+  if (await exitsWithin(child, SIGKILL_GRACE_MS)) return;
+  throw new Error(
+    `Electron (pid ${child.pid}) is still running ${SIGKILL_GRACE_MS}ms after SIGKILL; ` +
+      'no further run is started beside it'
+  );
+}
+
+/** Resolves with true on the `exit` event, or with false when it does not come in time. */
+function exitsWithin(child, timeoutMs) {
   return new Promise((resolve) => {
-    if (!child || child.exitCode != null || child.killed) return resolve();
-    child.once('exit', () => resolve());
-    setTimeout(resolve, 5000).unref();
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      child.off('exit', onExit);
+      resolve(false);
+    }, timeoutMs);
+    child.once('exit', onExit);
   });
 }
 

@@ -1,21 +1,18 @@
 /**
- * Account Session Maintenance — periodic clearCodeCaches on idle accounts (T11)
+ * Account Session Maintenance — cleans the caches of accounts that have been put away
  *
- * Tracks per-account activity (focus/blur/show/hide) and periodically clears V8
- * code caches for accounts that have been idle beyond a threshold. This frees
- * memory tied to compiled JS without touching cookies, localStorage, or IDB.
- *
- * The {@link AccountActivityTracker} is a general-purpose timestamp registry —
- * T12 will reuse it with a different threshold (5 min) for window dehydration.
+ * An account is active while it is on screen. After that it is cleaned in steps: compiled code,
+ * the HTTP cache, service workers. Each step runs once per idle period and never touches cookies,
+ * localStorage or IndexedDB.
  *
  * @module accountSessionMaintenance
  */
 
-import { app, session } from 'electron';
+import { session, type Session } from 'electron';
 import log from 'electron-log';
 import { configGet } from '../../config.js';
 import { cancelTrackedInterval, createTrackedInterval } from '../lifecycle/resourceCleanup.js';
-import { toErrorMessage } from '../lifecycle/errorUtils.js';
+import { sanitizeLogError } from '../../../shared/logSanitizer.js';
 import { asType } from '../../../shared/typeUtils.js';
 import type { IAccountWindowManager } from '../../../shared/types/window.js';
 import type { AccountIndex } from '../../../shared/types/branded.js';
@@ -24,114 +21,79 @@ import { toPartition } from '../../../shared/types/branded.js';
 /** Tick interval for the maintenance scheduler (5 minutes). */
 const MAINTENANCE_INTERVAL_MS = 5 * 60 * 1000;
 
-/** Idle threshold for clearCodeCaches (30 minutes). */
-const IDLE_THRESHOLD_MS = 30 * 60 * 1000;
+type StepName = 'code cache' | 'HTTP cache' | 'service workers';
 
-/** Idle threshold for full HTTP cache clearing (2 hours). */
-const HTTP_CACHE_IDLE_THRESHOLD_MS = 2 * 60 * 60 * 1000;
+interface MaintenanceStep {
+  readonly name: StepName;
+  readonly idleAfterMs: number;
+  /** Conservative mode keeps the HTTP cache and service workers. */
+  readonly skippedWhenConservative: boolean;
+  /** Removing the service worker of an open page would break that page. */
+  readonly needsClosedPage: boolean;
+  readonly clear: (target: Session) => Promise<void>;
+}
 
-/** Idle threshold for service worker storage clearing (6 hours). */
-const SERVICE_WORKER_IDLE_THRESHOLD_MS = 6 * 60 * 60 * 1000;
+const MAINTENANCE_STEPS: readonly MaintenanceStep[] = [
+  {
+    name: 'code cache',
+    idleAfterMs: 30 * 60 * 1000,
+    skippedWhenConservative: false,
+    needsClosedPage: false,
+    clear: (target) => target.clearCodeCaches({ urls: [] }),
+  },
+  {
+    name: 'HTTP cache',
+    idleAfterMs: 2 * 60 * 60 * 1000,
+    skippedWhenConservative: true,
+    needsClosedPage: false,
+    clear: (target) => target.clearCache(),
+  },
+  {
+    name: 'service workers',
+    idleAfterMs: 6 * 60 * 60 * 1000,
+    skippedWhenConservative: true,
+    needsClosedPage: true,
+    clear: (target) => target.clearStorageData({ storages: ['serviceworkers'] }),
+  },
+];
 
-/** Idle threshold for memory-pressure-triggered dehydration (30 seconds). */
-const PRESSURE_IDLE_THRESHOLD_MS = 30 * 1000;
+/** The time since an account was last active, with the steps that have cleaned it since then. */
+interface IdlePeriod {
+  readonly since: number;
+  readonly cleared: Set<StepName>;
+}
 
 /**
- * Per-account activity timestamp registry.
+ * Per-account idle period registry.
  *
- * Records the last "activity" tick for each account index. Activity is signaled
- * externally (focus, blur, show, hide events from the BrowserWindow). The
- * tracker is purely passive — it stores millisecond timestamps and answers
- * idle-detection queries.
+ * Activity is signaled externally (focus, blur, show and hide of a window, an account leaving the
+ * screen) and by each maintenance tick for the accounts on screen. Every signal starts a new idle
+ * period, so a step that has run in an earlier period is due again.
  */
 export class AccountActivityTracker {
-  private readonly lastActivity = new Map<AccountIndex, number>();
+  private readonly idlePeriods = new Map<AccountIndex, IdlePeriod>();
 
-  /**
-   * Stamp `Date.now()` as the most recent activity time for an account.
-   */
+  /** Start a new idle period for an account, now. */
   recordActivity(accountIndex: AccountIndex): void {
-    this.lastActivity.set(accountIndex, Date.now());
+    this.idlePeriods.set(accountIndex, { since: Date.now(), cleared: new Set() });
   }
 
-  /**
-   * Get the most recent activity timestamp for an account, or undefined if
-   * no activity has been recorded.
-   */
-  getLastActivity(accountIndex: AccountIndex): number | undefined {
-    return this.lastActivity.get(accountIndex);
-  }
-
-  /**
-   * Return account indices whose last activity is older than `thresholdMs`.
-   *
-   * Accounts in `excludeIndices` (e.g. accounts being interacted with right now)
-   * are filtered out. Accounts with no recorded activity are NOT considered idle —
-   * they have never been seen, so we have no signal to act on.
-   */
-  getIdleAccounts(thresholdMs: number, excludeIndices?: Set<AccountIndex>): AccountIndex[] {
-    const now = Date.now();
-    const idle: AccountIndex[] = [];
-    for (const [accountIndex, lastTime] of this.lastActivity) {
-      if (excludeIndices?.has(accountIndex)) {
-        continue;
-      }
-      if (now - lastTime >= thresholdMs) {
-        idle.push(accountIndex);
-      }
-    }
-    return idle;
-  }
-
-  /**
-   * Classify all tracked accounts by idle-tier in a single pass.
-   *
-   * Returns three index lists: indices idle past each provided threshold.
-   * An account idle past `t3` is also reported in `t1` and `t2` lists.
-   * Accounts in `excludeIndices` are filtered out from all tiers.
-   *
-   * This is a logic-efficiency helper for callers that need to evaluate the
-   * same activity map against several thresholds on the same tick — it avoids
-   * walking the map once per threshold.
-   */
-  classifyIdleAccounts(
-    thresholds: { t1: number; t2: number; t3: number },
-    excludeIndices?: Set<AccountIndex>
-  ): { tier1: AccountIndex[]; tier2: AccountIndex[]; tier3: AccountIndex[] } {
-    const now = Date.now();
-    const tier1: AccountIndex[] = [];
-    const tier2: AccountIndex[] = [];
-    const tier3: AccountIndex[] = [];
-    for (const [accountIndex, lastTime] of this.lastActivity) {
-      if (excludeIndices?.has(accountIndex)) {
-        continue;
-      }
-      const idleFor = now - lastTime;
-      if (idleFor >= thresholds.t1) {
-        tier1.push(accountIndex);
-      }
-      if (idleFor >= thresholds.t2) {
-        tier2.push(accountIndex);
-      }
-      if (idleFor >= thresholds.t3) {
-        tier3.push(accountIndex);
-      }
-    }
-    return { tier1, tier2, tier3 };
+  /** The current idle period, or undefined when no activity has been recorded. */
+  getIdlePeriod(accountIndex: AccountIndex): IdlePeriod | undefined {
+    return this.idlePeriods.get(accountIndex);
   }
 
   /**
    * Drop all recorded activity. Used by the singleton destroyer.
    */
   clear(): void {
-    this.lastActivity.clear();
+    this.idlePeriods.clear();
   }
 }
 
 // ─── Maintenance scheduler ───────────────────────────────────────────────────
 
 let maintenanceInterval: NodeJS.Timeout | null = null;
-let pressureHandler: (() => void) | null = null;
 let maintenanceOwner: IAccountWindowManager | null = null;
 
 /** Read on every tick so a Preferences change applies without restarting the scheduler. */
@@ -139,109 +101,66 @@ function isConservativeMode(): boolean {
   try {
     return configGet('app.sessionMaintenanceMode') === 'conservative';
   } catch (error: unknown) {
-    log.debug(
-      `[AccountSessionMaintenance] maintenance mode unreadable, using default: ${toErrorMessage(error)}`
+    log.warn(
+      '[AccountSessionMaintenance] Maintenance mode unreadable, using default:',
+      sanitizeLogError(error)
     );
     return false;
   }
 }
 
+async function runStep(
+  step: MaintenanceStep,
+  accountIndex: AccountIndex,
+  period: IdlePeriod
+): Promise<void> {
+  try {
+    await step.clear(session.fromPartition(toPartition(accountIndex)));
+    // Marks the period this step was started for. Activity in the meantime has begun a new one.
+    period.cleared.add(step.name);
+    log.debug(`[AccountSessionMaintenance] Cleared ${step.name} for idle account ${accountIndex}`);
+  } catch (error: unknown) {
+    log.warn(
+      `[AccountSessionMaintenance] Clearing ${step.name} failed for account ${accountIndex}:`,
+      sanitizeLogError(error)
+    );
+  }
+}
+
 function runMaintenanceTick(tracker: AccountActivityTracker, manager: IAccountWindowManager): void {
-  // Build the active-accounts exclusion set once per tick. Bootstrap
-  // accounts must never have their caches touched mid-auth.
-  const bootstrapAccounts = new Set<AccountIndex>(manager.getBootstrapAccounts());
-
-  // Single-pass classification of all idle accounts across the three tiers.
-  // Bootstrap accounts are excluded by the set, so per-tier `isBootstrap`
-  // re-checks are unnecessary inside the loops below.
-  const {
-    tier1: idleAccounts,
-    tier2: twoHourIdle,
-    tier3: sixHourIdle,
-  } = tracker.classifyIdleAccounts(
-    {
-      t1: IDLE_THRESHOLD_MS,
-      t2: HTTP_CACHE_IDLE_THRESHOLD_MS,
-      t3: SERVICE_WORKER_IDLE_THRESHOLD_MS,
-    },
-    bootstrapAccounts
-  );
-
-  // Conservative mode skips only the periodic HTTP-cache and service-worker
-  // tiers; the code-cache tier and the pressure path are unaffected.
   const conservative = isConservativeMode();
-  const httpCacheIdle = conservative ? [] : twoHourIdle;
-  const serviceWorkerIdle = conservative ? [] : sixHourIdle;
+  const signingIn = new Set(manager.getBootstrapAccounts());
 
-  // ── Tier 1 — V8 code cache (idle >= 30 min) ─────────────────────
-  for (const accountIndex of idleAccounts) {
-    try {
-      const partition = toPartition(accountIndex);
-      void session.fromPartition(partition).clearCodeCaches({ urls: [] });
-      log.debug(`[AccountSessionMaintenance] Cleared code cache for idle account ${accountIndex}`);
-    } catch (error: unknown) {
-      log.debug(
-        `[AccountSessionMaintenance] clearCodeCaches failed for account ${accountIndex}: ${toErrorMessage(error)}`,
-        error
-      );
+  for (const accountIndex of manager.listAccountIndices()) {
+    // Account 0 has to keep receiving messages, and a first sign-in must not lose its page.
+    if (accountIndex === 0 || signingIn.has(accountIndex)) continue;
+
+    const period = tracker.getIdlePeriod(accountIndex);
+    if (period === undefined || manager.isAccountVisible(accountIndex)) {
+      tracker.recordActivity(accountIndex);
+      continue;
+    }
+
+    const idleFor = Date.now() - period.since;
+    for (const step of MAINTENANCE_STEPS) {
+      if (idleFor < step.idleAfterMs || period.cleared.has(step.name)) continue;
+      if (conservative && step.skippedWhenConservative) continue;
+      if (step.needsClosedPage && hasLivePage(manager, accountIndex)) continue;
+      void runStep(step, accountIndex, period);
     }
   }
+}
 
-  // ── Tier 2 — Full HTTP cache (idle >= 2 hours) ────────
-  for (const accountIndex of httpCacheIdle) {
-    try {
-      const partition = toPartition(accountIndex);
-      void session
-        .fromPartition(partition)
-        .clearCache()
-        .then(() => {
-          log.debug(
-            `[AccountSessionMaintenance] Cleared HTTP cache for idle account ${accountIndex}`
-          );
-        })
-        .catch((err: unknown) => {
-          log.warn(
-            `[AccountSessionMaintenance] clearCache failed for account ${accountIndex}: ${toErrorMessage(err)}`
-          );
-        });
-    } catch (error: unknown) {
-      log.warn(
-        `[AccountSessionMaintenance] clearCache failed for account ${accountIndex}: ${toErrorMessage(error)}`
-      );
-    }
-  }
-
-  // ── Tier 3 — Service worker storage (idle >= 6 hours) ─
-  for (const accountIndex of serviceWorkerIdle) {
-    try {
-      const partition = toPartition(accountIndex);
-      void session
-        .fromPartition(partition)
-        .clearStorageData({ storages: ['serviceworkers'] })
-        .then(() => {
-          log.info(
-            `[AccountSessionMaintenance] Cleared service workers for idle account ${accountIndex}`
-          );
-        })
-        .catch((err: unknown) => {
-          log.warn(
-            `[AccountSessionMaintenance] clearStorageData(serviceworkers) failed for account ${accountIndex}: ${toErrorMessage(err)}`
-          );
-        });
-    } catch (error: unknown) {
-      log.warn(
-        `[AccountSessionMaintenance] clearStorageData(serviceworkers) failed for account ${accountIndex}: ${toErrorMessage(error)}`
-      );
-    }
-  }
+function hasLivePage(manager: IAccountWindowManager, accountIndex: AccountIndex): boolean {
+  const page = manager.getAccountWebContents(accountIndex);
+  return page !== null && !page.isDestroyed();
 }
 
 /**
  * Start the periodic maintenance scheduler.
  *
- * Every 5 minutes, every account that has been idle for >= 30 minutes (and is
- * NOT reported as a bootstrap account by `manager.getBootstrapAccounts()`) has its V8 code cache
- * cleared via `session.fromPartition('persist:account-N').clearCodeCaches()`.
+ * Every 5 minutes, each account other than account 0 and the ones in their first sign-in is
+ * checked against {@link MAINTENANCE_STEPS}.
  *
  * Calling this while a scheduler is already running is a no-op.
  */
@@ -261,46 +180,8 @@ export function startSessionMaintenance(
     'accountSessionMaintenance'
   );
 
-  // Register memory pressure handler to shed idle renderers.
-  // macOS sends 'memory-pressure' when the system is low on RAM. We dehydrate
-  // idle non-primary accounts only — account-0 stays live for badge/notification
-  // reliability (Open Q2 / KD3).
-  pressureHandler = () => {
-    const pressureIdle = tracker.getIdleAccounts(PRESSURE_IDLE_THRESHOLD_MS);
-    let dehydratedCount = 0;
-    for (const idx of pressureIdle) {
-      // Never dehydrate account-0 under pressure (aligns with blur timer + WCV).
-      if (Number(idx) === 0) {
-        continue;
-      }
-      // Bootstrap accounts must never be dehydrated — they are mid-auth.
-      if (manager.isBootstrap(idx)) {
-        continue;
-      }
-      // Only dehydrate if the account is not already dehydrated.
-      if (!manager.isDehydrated(idx)) {
-        manager.dehydrateAccount(idx);
-        dehydratedCount++;
-      }
-    }
-    if (dehydratedCount > 0) {
-      log.info(
-        `[AccountSessionMaintenance] Memory pressure: dehydrated ${dehydratedCount} idle account(s)`
-      );
-    }
-  };
-  // Guard: in unit-test environments where `electron` is partially mocked,
-  // `app` may be missing. Wrap registration so a missing export does not throw.
-  try {
-    asType<NodeJS.EventEmitter>(app).on('memory-pressure', pressureHandler);
-  } catch (error: unknown) {
-    log.debug(
-      `[AccountSessionMaintenance] memory-pressure handler not registered: ${toErrorMessage(error)}`
-    );
-  }
-
   log.info(
-    '[AccountSessionMaintenance] Scheduler started (5-min tick; thresholds: 30-min code cache, 2-hr HTTP cache, 6-hr service workers; memory-pressure handler armed)'
+    '[AccountSessionMaintenance] Scheduler started (5-min tick; thresholds: 30-min code cache, 2-hr HTTP cache, 6-hr service workers)'
   );
 }
 
@@ -319,14 +200,6 @@ export function stopSessionMaintenance(owner?: IAccountWindowManager): void {
     cancelTrackedInterval(maintenanceInterval);
     maintenanceInterval = null;
     log.info('[AccountSessionMaintenance] Scheduler stopped');
-  }
-  if (pressureHandler) {
-    try {
-      asType<NodeJS.EventEmitter>(app).removeListener('memory-pressure', pressureHandler);
-    } catch {
-      // app missing in test environments — ignore
-    }
-    pressureHandler = null;
   }
   maintenanceOwner = null;
 }

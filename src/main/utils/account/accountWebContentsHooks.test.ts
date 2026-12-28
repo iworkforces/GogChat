@@ -20,7 +20,9 @@ import {
   notifyAccountWebContentsCreated,
   notifyAccountWebContentsDestroyed,
   notifyAccountRemoved,
+  notifyAccountResourceStateChanged,
   onAccountRemoved,
+  onAccountResourceStateChanged,
   onAccountWebContentsCreated,
   setAccountWebContentsHooksManager,
 } from './accountWebContentsHooks.js';
@@ -213,6 +215,28 @@ describe('accountWebContentsHooks — log redaction', () => {
     expect(next).toHaveBeenCalledExactlyOnceWith(asAccountIndex(4));
     expect(messagesAt(spies, 'error')).toEqual([
       '[AccountWebContentsHooks] Removal listener failed',
+    ]);
+    expectNoSentinels(spies);
+  });
+
+  it('tells listeners about the resource state of an account until they unsubscribe', () => {
+    const failing = vi.fn(() => {
+      throw makeSecretError();
+    });
+    const listener = vi.fn();
+    onAccountResourceStateChanged(failing);
+    const unsubscribe = onAccountResourceStateChanged(listener);
+
+    notifyAccountResourceStateChanged(asAccountIndex(2), 'hidden-live');
+    expect(listener).toHaveBeenCalledExactlyOnceWith(asAccountIndex(2), 'hidden-live');
+
+    unsubscribe();
+    notifyAccountResourceStateChanged(asAccountIndex(2), 'visible');
+    expect(failing).toHaveBeenCalledTimes(2);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(messagesAt(spies, 'error')).toEqual([
+      '[AccountWebContentsHooks] Resource state listener failed',
+      '[AccountWebContentsHooks] Resource state listener failed',
     ]);
     expectNoSentinels(spies);
   });

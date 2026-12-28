@@ -19,8 +19,9 @@ import {
   validateAppleSystemPreferencesURL,
   isWhitelistedHost,
   validateDeepLinkURL,
-  isAuthenticatedChatUrl,
+  isFinishedSignIn,
   isGoogleAuthUrl,
+  validateNotificationIconURL,
 } from './urlValidators';
 describe('validateUnreadCount', () => {
   it('should accept valid counts within range', () => {
@@ -525,55 +526,21 @@ describe('validateDeepLinkURL', () => {
   });
 });
 
-describe('isAuthenticatedChatUrl', () => {
-  // --- Authenticated URLs (should return true) ---
-
-  it('should return true for chat.google.com with /u/0/', () => {
-    expect(isAuthenticatedChatUrl('https://chat.google.com/u/0/')).toBe(true);
+describe('isFinishedSignIn', () => {
+  it('should accept Chat at its plain address, where a login ends', () => {
+    expect(isFinishedSignIn('https://chat.google.com/', 200)).toBe(true);
+    expect(isFinishedSignIn('https://mail.google.com/chat', 200)).toBe(true);
   });
 
-  it('should return true for chat.google.com with /u/1 (no trailing slash)', () => {
-    expect(isAuthenticatedChatUrl('https://chat.google.com/u/1')).toBe(true);
+  it('should reject a login page, other Gmail pages and plain HTTP', () => {
+    expect(isFinishedSignIn('https://accounts.google.com/o/oauth2/auth', 200)).toBe(false);
+    expect(isFinishedSignIn('https://mail.google.com/mail/u/0/', 200)).toBe(false);
+    expect(isFinishedSignIn('http://chat.google.com/u/0/', 200)).toBe(false);
   });
 
-  it('should return true for chat.google.com with /u/0 and a deeper path', () => {
-    expect(isAuthenticatedChatUrl('https://chat.google.com/u/0/room/AAAA9BixgjY')).toBe(true);
-  });
-
-  it('should return true for mail.google.com with /chat/u/0/', () => {
-    expect(isAuthenticatedChatUrl('https://mail.google.com/chat/u/0/')).toBe(true);
-  });
-
-  it('should return true for mail.google.com with /chat/u/1/r/abc', () => {
-    expect(isAuthenticatedChatUrl('https://mail.google.com/chat/u/1/r/abc')).toBe(true);
-  });
-
-  // --- Unauthenticated / non-Chat URLs (should return false) ---
-
-  it('should return false for chat.google.com bare landing page (no /u/N)', () => {
-    expect(isAuthenticatedChatUrl('https://chat.google.com/')).toBe(false);
-    expect(isAuthenticatedChatUrl('https://chat.google.com')).toBe(false);
-  });
-
-  it('should return false for accounts.google.com login URL', () => {
-    expect(isAuthenticatedChatUrl('https://accounts.google.com/signin/v2/identifier')).toBe(false);
-    expect(isAuthenticatedChatUrl('https://accounts.google.com/o/oauth2/auth')).toBe(false);
-  });
-
-  it('should return false for mail.google.com non-chat path', () => {
-    expect(isAuthenticatedChatUrl('https://mail.google.com/mail/u/0/')).toBe(false);
-  });
-
-  it('should return false for invalid or non-string inputs', () => {
-    expect(isAuthenticatedChatUrl('')).toBe(false);
-    expect(isAuthenticatedChatUrl('not a url')).toBe(false);
-    expect(isAuthenticatedChatUrl(null)).toBe(false);
-    expect(isAuthenticatedChatUrl(undefined)).toBe(false);
-    expect(isAuthenticatedChatUrl(42)).toBe(false);
-  });
-
-  it('should return false for http (non-https) authenticated-looking URLs', () => {
-    expect(isAuthenticatedChatUrl('http://chat.google.com/u/0/')).toBe(false);
+  it('should reject an error status and a missing one', () => {
+    expect(isFinishedSignIn('https://chat.google.com/', 503)).toBe(false);
+    expect(isFinishedSignIn('https://chat.google.com/', undefined)).toBe(false);
   });
 });
 
@@ -749,8 +716,7 @@ describe('validateNotificationData', () => {
     expect(validateNotificationData({ title: 'T', body: maxBody }).body).toBe(maxBody);
   });
 
-  it('should validate icon as a favicon URL', () => {
-    expect(() => validateNotificationData({ title: 'T', icon: 'javascript:alert(1)' })).toThrow();
+  it('should pass an embedded image through', () => {
     const dataUrl = 'data:image/png;base64,iVBORw0KGgo=';
     expect(validateNotificationData({ title: 'T', icon: dataUrl }).icon).toBe(dataUrl);
   });
@@ -821,8 +787,18 @@ describe('validateNotificationData', () => {
     );
   });
 
-  it('should throw when icon is a non-string truthy value', () => {
-    expect(() => validateNotificationData({ title: 'T', icon: 42 })).toThrow();
+  it.each([
+    ['a foreign host', 'https://evil.example/track.png'],
+    ['plain HTTP', 'http://ssl.gstatic.com/icon.png'],
+    ['a malformed address', 'https://'],
+    ['a script address', 'javascript:alert(1)'],
+    ['embedded data that is not an image', 'data:text/html;base64,PGI+'],
+    ['an address that is too long', `https://ssl.gstatic.com/${'a'.repeat(2048)}`],
+    ['a number', 42],
+    ['an object', { href: 'https://ssl.gstatic.com/icon.png' }],
+  ])('should drop %s as icon and keep the notification', (_kind, icon) => {
+    const result = validateNotificationData({ title: 'T', body: 'B', tag: 'room', icon });
+    expect(result).toEqual({ title: 'T', body: 'B', tag: 'room', timestamp: expect.any(Number) });
   });
 
   it('should accept data URL icons', () => {
@@ -837,9 +813,9 @@ describe('validateNotificationData', () => {
     expect(result.icon).toBe(icon);
   });
 
-  it('should reject arbitrary remote notification icons', () => {
-    expect(() =>
-      validateNotificationData({ title: 'T', icon: 'https://evil.example/track.png' })
-    ).toThrow(/Notification icon must be/);
+  it('should leave validateNotificationIconURL strict for direct callers', () => {
+    expect(() => validateNotificationIconURL('https://evil.example/track.png')).toThrow(
+      /Notification icon must be/
+    );
   });
 });

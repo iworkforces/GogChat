@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
@@ -142,6 +143,21 @@ describe('Windows package scaffold scripts', () => {
     expect(config).toContain('Supported packaging arches: arm64');
   });
 
+  it('leaves the minimum macOS version to the Electron bundle in every builder config', () => {
+    const configs = fs
+      .readdirSync(PROJECT_ROOT)
+      .filter((name) => /^electron-builder.*\.yml$/.test(name));
+    expect(configs).toEqual(
+      expect.arrayContaining(['electron-builder.yml', 'electron-builder.sign.yml'])
+    );
+
+    // Electron raises this value in its own bundle; a number typed here would overwrite it.
+    for (const name of configs) {
+      const config = fs.readFileSync(path.join(PROJECT_ROOT, name), 'utf-8');
+      expect(config, name).not.toMatch(/minimumSystemVersion/i);
+    }
+  });
+
   it('keeps the base mac protocol registration unchanged', () => {
     const config = readElectronBuilderConfig();
 
@@ -159,6 +175,117 @@ describe('Windows package scaffold scripts', () => {
   });
 });
 
+describe('unsigned macOS packages', () => {
+  const adhocBuild = 'electron-builder --config electron-builder.adhoc.yml';
+  const sealCheck = 'bash scripts/verify-mac-adhoc-seal.sh "${ARCH}"';
+
+  it('uses an ad-hoc overlay without hardened runtime and leaves the base config alone', () => {
+    const config = fs.readFileSync(path.join(PROJECT_ROOT, 'electron-builder.adhoc.yml'), 'utf-8');
+
+    expect(config).toContain('extends: electron-builder.yml');
+    expect(config).toMatch(/^ {2}identity: '-'$/m);
+    expect(config).toMatch(/^ {2}hardenedRuntime: false$/m);
+    // electron-builder counts the ad-hoc signature as signed and would start its own notarization.
+    expect(config).toMatch(/^ {2}notarize: false$/m);
+    // The signing overlay extends the base file and could not undo these.
+    expect(readElectronBuilderConfig()).not.toMatch(/^\s*(identity|hardenedRuntime):/m);
+    for (const overlay of [config, readElectronBuilderConfig()]) {
+      expect(overlay).not.toMatch(/^\s*requirements:/m);
+    }
+  });
+
+  it('seals and checks the release package only without MAC_CSC_LINK', () => {
+    const helper = fs.readFileSync(path.join(PROJECT_ROOT, 'scripts/package-mac-arch.sh'), 'utf-8');
+    const [, signed, unsigned] = helper.match(
+      /if \[\[ -n "\$\{MAC_CSC_LINK:-\}" \]\]; then\n([\s\S]*?)\nelse\n([\s\S]*?)\nfi\n/
+    );
+
+    expect(signed).toContain('electron-builder.sign.yml');
+    expect(signed).not.toContain('adhoc');
+    expect(unsigned).toContain(`${adhocBuild} --mac --"\${ARCH}" --publish never\n`);
+    expect(unsigned).not.toContain('electron-builder.sign.yml');
+    expect(unsigned.indexOf(sealCheck)).toBeGreaterThan(unsigned.indexOf(adhocBuild));
+    for (const name of ['CSC_LINK', 'CSC_KEY_PASSWORD', 'APPLE_ID', 'APPLE_APP_PASSWORD']) {
+      expect(unsigned).toContain(`-u ${name}`);
+    }
+  });
+
+  it('seals and checks the local DMG only without --enable-code-sign', () => {
+    const script = fs.readFileSync(path.join(PROJECT_ROOT, 'build-macOS-dmg.sh'), 'utf-8');
+    const [, signed, unsigned] = script.match(
+      /\n( +print_success "Code signing: enabled"\n[\s\S]*?)\nelse\n([\s\S]*?)\nfi\n/
+    );
+
+    expect(signed).toContain('electron-builder.sign.yml');
+    expect(signed).not.toContain('adhoc');
+    expect(unsigned).toContain('electron-builder.adhoc.yml');
+    expect(unsigned).not.toContain('electron-builder.sign.yml');
+    expect(script.indexOf(sealCheck)).toBeGreaterThan(
+      script.indexOf('bunx electron-builder --mac')
+    );
+    expect(script).toMatch(
+      /if \[ "\$\{ENABLE_CODE_SIGN\}" != "true" \]; then\n\s+bash scripts\/verify-mac-adhoc-seal\.sh "\$\{ARCH\}"\nfi\n/
+    );
+  });
+});
+
+describe('signed macOS packages', () => {
+  it('requires a signature and leaves every submission to scripts/notarize.cjs', () => {
+    const config = readElectronBuilderSigningConfig();
+    const mac = config.match(/^mac:\n((?: {2}.*\n)+)/m)[1];
+    const dmg = config.match(/^dmg:\n((?: {2}.*\n)+)/m)[1];
+
+    expect(config).toMatch(/^forceCodeSigning: true$/m);
+    expect(config).toMatch(/^artifactBuildCompleted: scripts\/notarize\.cjs$/m);
+    expect(mac).toMatch(/^ {2}notarize: false$/m);
+    expect(dmg).toMatch(/^ {2}sign: true$/m);
+    expect(dmg).toMatch(/^ {2}writeUpdateInfo: false$/m);
+    expect(readElectronBuilderConfig()).toMatch(/^afterSign: scripts\/notarize\.cjs$/m);
+    expect(readElectronBuilderConfig()).not.toContain('forceCodeSigning');
+  });
+
+  it('passes one config file to electron-builder in the local script', () => {
+    const script = fs.readFileSync(path.join(PROJECT_ROOT, 'build-macOS-dmg.sh'), 'utf-8');
+
+    expect(script).toContain('    CONFIG_FILE="electron-builder.sign.yml"\n');
+    expect(script).toContain('    CONFIG_FILE="electron-builder.adhoc.yml"\n');
+    expect(script).toContain(
+      'bunx electron-builder --mac --"${ARCH}" --config "${CONFIG_FILE}" --publish never\n'
+    );
+    expect(script.match(/--config /g)).toHaveLength(1);
+  });
+
+  it.each(['APPLE_ID', 'APPLE_TEAM_ID', 'APPLE_APP_PASSWORD'])(
+    'stops the local signed build without %s before it touches the output folders',
+    (missing) => {
+      const credentials = {
+        APPLE_ID: 'fixture-apple-id',
+        APPLE_TEAM_ID: 'fixture-team-id',
+        APPLE_APP_PASSWORD: 'fixture-app-password',
+      };
+      delete credentials[missing];
+      // Without node_modules here, the script cannot get as far as cleaning or building.
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'gogchat-local-sign-'));
+      const result = spawnSync(
+        'bash',
+        [
+          path.join(PROJECT_ROOT, 'build-macOS-dmg.sh'),
+          '--environment',
+          'production',
+          '--enable-code-sign',
+        ],
+        { cwd, env: { PATH: process.env.PATH, ...credentials }, encoding: 'utf-8' }
+      );
+      fs.rmSync(cwd, { recursive: true, force: true });
+
+      expect(result.status).toBe(1);
+      const output = `${result.stdout}${result.stderr}`;
+      expect(output).toContain(missing);
+      for (const value of Object.values(credentials)) expect(output).not.toContain(value);
+    }
+  );
+});
+
 describe('install-electron-binary platform handling', () => {
   it('skips the macOS-only installer on non-Darwin package targets', () => {
     const result = spawnSync(process.execPath, ['scripts/install-electron-binary.js'], {
@@ -173,5 +300,25 @@ describe('install-electron-binary platform handling', () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain('Skipping macOS-only Electron binary installer for win32');
     expect(result.stdout).toContain('upstream Electron install behavior');
+  });
+});
+
+describe('production dependencies', () => {
+  // electron-builder refuses to package an app that lists one of these as a runtime dependency.
+  it.each(['electron', 'electron-builder', 'electron-prebuilt', 'electron-rebuild'])(
+    'keeps %s out of dependencies',
+    (name) => {
+      expect(
+        readPackageJson().dependencies,
+        `package.json lists "${name}" under dependencies. It belongs in devDependencies.`
+      ).not.toHaveProperty([name]);
+    }
+  );
+
+  it.each(['electron', 'electron-builder'])('declares %s in devDependencies', (name) => {
+    expect(
+      readPackageJson().devDependencies,
+      `package.json must list "${name}" in devDependencies.`
+    ).toHaveProperty([name]);
   });
 });

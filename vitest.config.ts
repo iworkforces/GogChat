@@ -46,7 +46,6 @@ export default defineConfig({
         'src/main/features/userAgent.ts',
         'src/main/features/closeToTray.ts',
         'src/main/features/singleInstance.ts',
-        'src/main/features/reportExceptions.ts',
         'src/main/features/cdpTelemetry.ts',
         // Files with 0% coverage due to V8 instrumentation limitations or pure types
         'src/environment.ts',

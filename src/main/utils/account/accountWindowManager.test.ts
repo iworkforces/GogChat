@@ -44,6 +44,7 @@ const h = vi.hoisted(() => {
     public loadURL: ReturnType<typeof vi.fn>;
     public setBackgroundThrottling: ReturnType<typeof vi.fn>;
     public getURL: ReturnType<typeof vi.fn>;
+    public isCurrentlyAudible: ReturnType<typeof vi.fn>;
     public isDestroyed: ReturnType<typeof vi.fn>;
     public removeAllListeners: ReturnType<typeof vi.fn>;
 
@@ -56,6 +57,7 @@ const h = vi.hoisted(() => {
       });
       this.setBackgroundThrottling = vi.fn();
       this.getURL = vi.fn((): string => this.url);
+      this.isCurrentlyAudible = vi.fn(() => false);
       this.isDestroyed = vi.fn((): boolean => this.destroyed);
       this.removeAllListeners = vi.fn((): MockWC => {
         EE.prototype.removeAllListeners.call(this);
@@ -97,6 +99,7 @@ const h = vi.hoisted(() => {
     public loadURL: ReturnType<typeof vi.fn>;
     public destroy: ReturnType<typeof vi.fn>;
     public isVisible: ReturnType<typeof vi.fn>;
+    public isFocused = vi.fn((): boolean => false);
     public removeListener: (event: string, listener: (...a: unknown[]) => void) => MockBW;
 
     constructor(options?: unknown) {
@@ -293,15 +296,16 @@ vi.mock('./accountViewManager.js', () => ({
 // ---------------------------------------------------------------------------
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import type * as AccountWindowManagerModule from './accountWindowManager.js';
 import {
   AccountWindowManager,
+  prepareAccountBackend,
   getAccountWindowManager,
   peekAccountWindowManager,
   destroyAccountWindowManager,
   flushAccountWindowsWrites,
   getMostRecentWindow as moduleGetMostRecentWindow,
   getWindowForAccount,
-  getAccountIndex as moduleGetAccountIndex,
   createAccountWindow as moduleCreateAccountWindow,
   getAccountForWebContents as moduleGetAccountForWebContents,
 } from './accountWindowManager';
@@ -543,8 +547,7 @@ describe('AccountWindowManager — construction', () => {
     const m = new AccountWindowManager(makeFactory());
     const w = new h.MockBW() as unknown as Electron.BrowserWindow;
     m.registerWindow(w, asAccountIndex(1));
-    // Trigger blur → onIdleStart → scheduleDehydrate
-    (w as unknown as MockBWInstance).emit('blur');
+    (w as unknown as MockBWInstance).emit('hide');
     expect(h.trackedTimers.length).toBeGreaterThanOrEqual(1);
     const last = h.trackedTimers[h.trackedTimers.length - 1];
     expect(last?.delay).toBe(120000);
@@ -554,7 +557,7 @@ describe('AccountWindowManager — construction', () => {
     const m = new AccountWindowManager(makeFactory());
     const w = new h.MockBW() as unknown as Electron.BrowserWindow;
     m.registerWindow(w, asAccountIndex(2));
-    (w as unknown as MockBWInstance).emit('blur');
+    (w as unknown as MockBWInstance).emit('hide');
     const last = h.trackedTimers[h.trackedTimers.length - 1];
     expect(last?.delay).toBe(90 * 1000);
   });
@@ -564,7 +567,7 @@ describe('AccountWindowManager — construction', () => {
     const m = new AccountWindowManager(makeFactory());
     const w = new h.MockBW() as unknown as Electron.BrowserWindow;
     m.registerWindow(w, asAccountIndex(2));
-    (w as unknown as MockBWInstance).emit('blur');
+    (w as unknown as MockBWInstance).emit('hide');
     const last = h.trackedTimers[h.trackedTimers.length - 1];
     expect(last?.delay).toBe(90 * 1000);
   });
@@ -649,6 +652,31 @@ describe('AccountWindowManager — registry queries', () => {
     expect(m.getMostRecentWindow()).toBe(b);
   });
 
+  it('focusAccount makes its window the Dock-click target before macOS reports the focus', () => {
+    const m = new AccountWindowManager(makeFactory());
+    m.createAccountWindow('https://a/', asAccountIndex(0));
+    const second = m.createAccountWindow('https://b/', asAccountIndex(2));
+    for (const window of h.createdWindows) window.focus.mockImplementation(() => undefined);
+
+    m.focusAccount(asAccountIndex(2));
+    expect(m.getMostRecentWindow()).toBe(second);
+  });
+
+  it('selectAccount picks the window a Dock click brings forward without showing it', () => {
+    const m = new AccountWindowManager(makeFactory());
+    const primary = m.createAccountWindow('https://a/', asAccountIndex(0));
+    m.createAccountWindow('https://b/', asAccountIndex(2));
+    expect(m.getMostRecentWindow()).toBeNull();
+
+    m.selectAccount(asAccountIndex(0));
+    m.selectAccount(asAccountIndex(9));
+
+    expect(m.getMostRecentWindow()).toBe(primary);
+    for (const window of h.createdWindows) {
+      expect(window.show).not.toHaveBeenCalled();
+      expect(window.focus).not.toHaveBeenCalled();
+    }
+  });
   it('re-registering the same window with a new index detaches old listeners', () => {
     const m = new AccountWindowManager();
     const w = new h.MockBW() as unknown as Electron.BrowserWindow;
@@ -675,7 +703,7 @@ describe('AccountWindowManager — activity listeners', () => {
       const account = asAccountIndex(1);
       manager.registerWindow(asType<Electron.BrowserWindow>(window), account);
       const signal = getCleanupManager()['timerAborter'].signal;
-      window.emit('blur');
+      window.emit('hide');
       expect(h.trackedTimers).toHaveLength(1);
       expect(getEventListeners(signal, 'abort')).toHaveLength(1);
 
@@ -720,46 +748,124 @@ describe('AccountWindowManager — activity listeners', () => {
     expect(wc.setBackgroundThrottling).toHaveBeenLastCalledWith(true);
   });
 
-  it('does not schedule dehydrate for account 0 on blur', () => {
+  it('starts no timer on blur', () => {
     const m = new AccountWindowManager();
-    const w = new h.MockBW() as unknown as Electron.BrowserWindow;
-    m.registerWindow(w, asAccountIndex(0));
-    h.trackedTimers.length = 0;
-    (w as unknown as MockBWInstance).emit('blur');
-    expect(h.trackedTimers.filter((t) => t.name?.startsWith('dehydrate-account-'))).toHaveLength(0);
+    const w = new h.MockBW();
+    m.registerWindow(asType<Electron.BrowserWindow>(w), asAccountIndex(1));
+    w.emit('blur');
+    expect(h.trackedTimers).toHaveLength(0);
   });
 
-  it('schedules a dehydrate timer for account 1+ on blur', () => {
-    const m = new AccountWindowManager();
-    const w = new h.MockBW() as unknown as Electron.BrowserWindow;
-    m.registerWindow(w, asAccountIndex(1));
-    h.trackedTimers.length = 0;
-    (w as unknown as MockBWInstance).emit('blur');
-    const dehydrateTimers = h.trackedTimers.filter((t) => t.name?.startsWith('dehydrate-account-'));
-    expect(dehydrateTimers).toHaveLength(1);
-    expect(dehydrateTimers[0]?.name).toBe('dehydrate-account-1');
-  });
+  describe('idle timer', () => {
+    const DELAY_MS = 90_000;
+    const CHAT = 'https://chat.google.com/room/abc';
+    const account = asAccountIndex(1);
 
-  it('does not re-schedule a dehydrate when one is already pending', () => {
-    const m = new AccountWindowManager();
-    const w = new h.MockBW() as unknown as Electron.BrowserWindow;
-    m.registerWindow(w, asAccountIndex(1));
-    h.trackedTimers.length = 0;
-    (w as unknown as MockBWInstance).emit('blur');
-    (w as unknown as MockBWInstance).emit('blur');
-    const dehydrateTimers = h.trackedTimers.filter((t) => t.name?.startsWith('dehydrate-account-'));
-    expect(dehydrateTimers).toHaveLength(1);
-  });
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
 
-  it('does not schedule a dehydrate for a bootstrap account on blur', () => {
-    const m = new AccountWindowManager();
-    const w = new h.MockBW() as unknown as Electron.BrowserWindow;
-    m.registerWindow(w, asAccountIndex(1));
-    m.markAsBootstrap(asAccountIndex(1));
-    h.trackedTimers.length = 0;
-    (w as unknown as MockBWInstance).emit('blur');
-    const dehydrateTimers = h.trackedTimers.filter((t) => t.name?.startsWith('dehydrate-account-'));
-    expect(dehydrateTimers).toHaveLength(0);
+    function openAccount(url: string, index = account) {
+      const manager = new AccountWindowManager(makeFactory());
+      const window = asType<MockBWInstance>(manager.createAccountWindow(url, index));
+      return { manager, window };
+    }
+
+    it('parks a hidden account after the full delay', () => {
+      const { manager, window } = openAccount(CHAT);
+      window.hide();
+      vi.advanceTimersByTime(DELAY_MS - 1);
+      expect(manager.isDehydrated(account)).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(manager.isDehydrated(account)).toBe(true);
+      expect(window.destroyed).toBe(true);
+    });
+
+    it('starts the full delay again with each hide', () => {
+      const { manager, window } = openAccount(CHAT);
+      window.hide();
+      vi.advanceTimersByTime(DELAY_MS - 1);
+      window.hide();
+      vi.advanceTimersByTime(DELAY_MS - 1);
+      expect(manager.isDehydrated(account)).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(manager.isDehydrated(account)).toBe(true);
+    });
+
+    it('keeps account 0', () => {
+      const { manager, window } = openAccount(CHAT, asAccountIndex(0));
+      window.hide();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(manager.isDehydrated(asAccountIndex(0))).toBe(false);
+    });
+
+    it.each([
+      [
+        'is only covered by another window',
+        (w: MockBWInstance) => (w.visible = true),
+        (w: MockBWInstance) => (w.visible = false),
+      ],
+      [
+        'is minimized',
+        (w: MockBWInstance) => (w.minimized = true),
+        (w: MockBWInstance) => (w.minimized = false),
+      ],
+      [
+        'shows a Google sign-in page',
+        (w: MockBWInstance) => (w.webContents.url = 'https://accounts.google.com/v3/signin'),
+        (w: MockBWInstance) => (w.webContents.url = CHAT),
+      ],
+      [
+        'shows a company sign-in page',
+        (w: MockBWInstance) => (w.webContents.url = 'https://login.example.com/saml'),
+        (w: MockBWInstance) => (w.webContents.url = 'https://mail.google.com/chat/u/0/'),
+      ],
+      [
+        'plays sound',
+        (w: MockBWInstance) => w.webContents.isCurrentlyAudible.mockReturnValue(true),
+        (w: MockBWInstance) => w.webContents.isCurrentlyAudible.mockReturnValue(false),
+      ],
+    ])('keeps an account that %s, and checks it again', (_label, begin, end) => {
+      const { manager, window } = openAccount(CHAT);
+      window.hide();
+      begin(window);
+      vi.advanceTimersByTime(DELAY_MS * 3);
+      expect(window.destroyed).toBe(false);
+
+      end(window);
+      vi.advanceTimersByTime(DELAY_MS - 1);
+      expect(window.destroyed).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(manager.isDehydrated(account)).toBe(true);
+    });
+
+    it('keeps an account in its first sign-in and parks it one delay after the login', () => {
+      const { manager, window } = openAccount(CHAT);
+      manager.markAsBootstrap(account);
+      window.hide();
+      vi.advanceTimersByTime(DELAY_MS * 2);
+      expect(window.destroyed).toBe(false);
+      manager.promoteBootstrap(account);
+      vi.advanceTimersByTime(DELAY_MS);
+      expect(manager.isDehydrated(account)).toBe(true);
+    });
+
+    it('starts after a refused dehydrateAccount, because a covered window sends no second hide', () => {
+      const { manager, window } = openAccount('https://accounts.google.com/v3/signin');
+      manager.dehydrateAccount(account);
+      expect(window.destroyed).toBe(false);
+      window.visible = false;
+      window.webContents.url = CHAT;
+      vi.advanceTimersByTime(DELAY_MS);
+      expect(manager.isDehydrated(account)).toBe(true);
+    });
+
+    it('is not needed to park a visible account when the main window closes', () => {
+      const { manager, window } = openAccount(CHAT);
+      expect(window.isVisible()).toBe(true);
+      manager.dehydrateAccount(account);
+      expect(manager.isDehydrated(account)).toBe(true);
+    });
   });
 });
 
@@ -778,10 +884,10 @@ describe('AccountWindowManager — createAccountWindow', () => {
   it('invokes the factory with the persist:account-N partition', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    m.createAccountWindow('https://hello/', asAccountIndex(2));
+    m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(2));
     expect(factory.createWindow).toHaveBeenCalledTimes(1);
     expect(factory.createWindow).toHaveBeenCalledWith(
-      'https://hello/',
+      'https://chat.google.com/hello',
       toPartition(asAccountIndex(2))
     );
     expect(factory.createWindow.mock.calls[0]?.[1]).toBe('persist:account-2');
@@ -790,7 +896,7 @@ describe('AccountWindowManager — createAccountWindow', () => {
   it('registers the new window in the registry', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const w = m.createAccountWindow('https://hello/', asAccountIndex(0));
+    const w = m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(0));
     expect(m.getAccountWindow(asAccountIndex(0))).toBe(w);
     expect(m.getAccountIndex(w)).toBe(0);
   });
@@ -798,19 +904,19 @@ describe('AccountWindowManager — createAccountWindow', () => {
   it('reuses an existing window: shows, focuses and loads the new URL', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const w1 = m.createAccountWindow('https://first/', asAccountIndex(0));
+    const w1 = m.createAccountWindow('https://chat.google.com/first', asAccountIndex(0));
     const w1Mock = w1 as unknown as MockBWInstance;
     w1Mock.show.mockClear();
     w1Mock.focus.mockClear();
     w1Mock.loadURL.mockClear();
     factory.createWindow.mockClear();
 
-    const w2 = m.createAccountWindow('https://second/', asAccountIndex(0));
+    const w2 = m.createAccountWindow('https://chat.google.com/second', asAccountIndex(0));
     expect(w2).toBe(w1);
     expect(factory.createWindow).not.toHaveBeenCalled();
     expect(w1Mock.show).toHaveBeenCalled();
     expect(w1Mock.focus).toHaveBeenCalled();
-    expect(w1Mock.loadURL).toHaveBeenCalledWith('https://second/');
+    expect(w1Mock.loadURL).toHaveBeenCalledWith('https://chat.google.com/second');
   });
 
   it('restores a minimized window when reusing it', () => {
@@ -841,23 +947,25 @@ describe('AccountWindowManager — createAccountWindow', () => {
   it('hydrates a dehydrated account instead of going through the factory path', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const w1 = m.createAccountWindow('https://first/', asAccountIndex(1));
+    const w1 = m.createAccountWindow('https://chat.google.com/first', asAccountIndex(1));
     // Capture factory call count, then dehydrate
     const callsBeforeDehydrate = factory.createWindow.mock.calls.length;
     m.dehydrateAccount(asAccountIndex(1));
     expect(m.isDehydrated(asAccountIndex(1))).toBe(true);
 
-    const w2 = m.createAccountWindow('https://second/', asAccountIndex(1));
+    const w2 = m.createAccountWindow('https://chat.google.com/second', asAccountIndex(1));
     // Factory was called again — by hydrate, not by router fall-through
     expect(factory.createWindow.mock.calls.length).toBe(callsBeforeDehydrate + 1);
     expect(factory.createWindow).toHaveBeenLastCalledWith(
-      'https://first/',
+      'https://chat.google.com/first',
       toPartition(asAccountIndex(1))
     );
     expect(w2).not.toBe(w1);
     expect(m.isDehydrated(asAccountIndex(1))).toBe(false);
     // Router applies the requested URL after snapshot restore.
-    expect((w2 as unknown as MockBWInstance).loadURL).toHaveBeenCalledWith('https://second/');
+    expect((w2 as unknown as MockBWInstance).loadURL).toHaveBeenCalledWith(
+      'https://chat.google.com/second'
+    );
   });
 
   it('starts account 1 throttled and wires activity, dehydrate, and throttle listeners once', async () => {
@@ -869,7 +977,7 @@ describe('AccountWindowManager — createAccountWindow', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
     h.recordActivity.mockClear();
-    const w = m.createAccountWindow('https://chat/', asAccountIndex(1));
+    const w = m.createAccountWindow('https://chat.google.com/', asAccountIndex(1));
     const wMock = w as unknown as MockBWInstance;
     const wc = wMock.webContents;
 
@@ -889,14 +997,13 @@ describe('AccountWindowManager — createAccountWindow', () => {
     wMock.emit('blur');
     expect(wc.setBackgroundThrottling).toHaveBeenLastCalledWith(true);
     expect(h.recordActivity.mock.calls.length).toBe(activityCallsAfterCreate + 2);
+    expect(h.trackedTimers).toHaveLength(0);
+
+    wMock.emit('hide');
     expect(h.trackedTimers.filter((t) => t.name === 'dehydrate-account-1')).toHaveLength(1);
 
-    wMock.emit('focus');
-    wMock.emit('blur');
-    expect(h.trackedTimers.filter((t) => t.name === 'dehydrate-account-1')).toHaveLength(2);
-
     wMock.emit('show');
-    expect(h.recordActivity.mock.calls.length).toBe(activityCallsAfterCreate + 5);
+    expect(h.recordActivity.mock.calls.length).toBe(activityCallsAfterCreate + 4);
 
     const reused = m.createAccountWindow('https://chat/again', asAccountIndex(1));
     expect(reused).toBe(w);
@@ -915,11 +1022,11 @@ describe('AccountWindowManager — createAccountWindow', () => {
 
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const first = m.createAccountWindow('https://first/', asAccountIndex(1));
+    const first = m.createAccountWindow('https://chat.google.com/first', asAccountIndex(1));
     expect(created).toHaveBeenCalledTimes(1);
     m.dehydrateAccount(asAccountIndex(1));
 
-    const restored = m.createAccountWindow('https://second/', asAccountIndex(1));
+    const restored = m.createAccountWindow('https://chat.google.com/second', asAccountIndex(1));
     expect(restored).not.toBe(first);
     expect(created).toHaveBeenCalledTimes(2);
     expect(m.isDehydrated(asAccountIndex(1))).toBe(false);
@@ -960,7 +1067,7 @@ describe('AccountWindowManager — createAccountWindow', () => {
   it('focusAccount shows the window and isAccountVisible tracks live vs dehydrated', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const w = m.createAccountWindow('https://chat/', asAccountIndex(1));
+    const w = m.createAccountWindow('https://chat.google.com/', asAccountIndex(1));
     const wMock = w as unknown as MockBWInstance;
     wMock.show.mockClear();
     wMock.focus.mockClear();
@@ -994,7 +1101,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
   it('dehydrateAccount destroys the window and marks the account dehydrated', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const w = m.createAccountWindow('https://hello/', asAccountIndex(1));
+    const w = m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(1));
     const wMock = w as unknown as MockBWInstance;
 
     m.dehydrateAccount(asAccountIndex(1));
@@ -1008,10 +1115,24 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
     expect(m.listAccountIndices()).toContain(asAccountIndex(1));
   });
 
+  it.each([
+    ['starts the idle period of an account that was on screen', true, 1],
+    ['keeps the idle period of an account that was already hidden', false, 0],
+  ])('dehydrateAccount %s', (_label, isVisible, stamps) => {
+    const m = new AccountWindowManager(makeFactory());
+    const w = asType<MockBWInstance>(
+      m.createAccountWindow('https://chat.google.com/', asAccountIndex(1))
+    );
+    w.isVisible.mockReturnValue(isVisible);
+    h.recordActivity.mockClear();
+    m.dehydrateAccount(asAccountIndex(1));
+    expect(h.recordActivity.mock.calls).toEqual(Array.from({ length: stamps }, () => [1]));
+  });
+
   it('dehydrateAccount is a no-op for a bootstrap account', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const w = m.createAccountWindow('https://hello/', asAccountIndex(1));
+    const w = m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(1));
     const wMock = w as unknown as MockBWInstance;
     m.markAsBootstrap(asAccountIndex(1));
     m.dehydrateAccount(asAccountIndex(1));
@@ -1028,7 +1149,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
   it('dehydrateAccount is idempotent: second call does nothing', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const w = m.createAccountWindow('https://hello/', asAccountIndex(1));
+    const w = m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(1));
     const wMock = w as unknown as MockBWInstance;
     m.dehydrateAccount(asAccountIndex(1));
     wMock.destroy.mockClear();
@@ -1044,7 +1165,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
   it('hydrateAccount returns the live window when not dehydrated', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const w = m.createAccountWindow('https://hello/', asAccountIndex(0));
+    const w = m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(0));
     expect(m.hydrateAccount(asAccountIndex(0))).toBe(w);
   });
 
@@ -1064,7 +1185,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
   it('hydrateAccount recreates the window with the same partition + saved bounds', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const w = m.createAccountWindow('https://hello/', asAccountIndex(1));
+    const w = m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(1));
     const wMock = w as unknown as MockBWInstance;
     wMock.bounds = { x: 100, y: 200, width: 1024, height: 768 };
     wMock.maximized = true;
@@ -1077,7 +1198,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
     const w2 = m.hydrateAccount(asAccountIndex(1));
     expect(w2).not.toBeNull();
     expect(factory.createWindow).toHaveBeenCalledWith(
-      'https://hello/',
+      'https://chat.google.com/hello',
       toPartition(asAccountIndex(1))
     );
     expect(m.isDehydrated(asAccountIndex(1))).toBe(false);
@@ -1092,7 +1213,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
     expect(w2Mock.maximize).toHaveBeenCalled();
     // Factory owns the sole loadURL; manager must not re-dispatch navigation.
     expect(w2Mock.loadURL).toHaveBeenCalledTimes(1);
-    expect(w2Mock.loadURL).toHaveBeenCalledWith('https://hello/');
+    expect(w2Mock.loadURL).toHaveBeenCalledWith('https://chat.google.com/hello');
   });
 
   it('dehydrate then hydrate re-fires WebContents hooks for externalLinks reinstall', async () => {
@@ -1104,7 +1225,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
 
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    m.createAccountWindow('https://hello/', asAccountIndex(1));
+    m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(1));
     expect(listener).toHaveBeenCalled();
     const createsAfterCreate = listener.mock.calls.length;
 
@@ -1120,7 +1241,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
   it('rolls back hydrate when post-create restore fails and keeps the snapshot', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    m.createAccountWindow('https://hello/', asAccountIndex(1));
+    m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(1));
     m.dehydrateAccount(asAccountIndex(1));
     expect(m.isDehydrated(asAccountIndex(1))).toBe(true);
 
@@ -1147,7 +1268,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
     expect(recovered).not.toBeNull();
     expect(m.isDehydrated(asAccountIndex(1))).toBe(false);
     expect(factory.createWindow).toHaveBeenLastCalledWith(
-      'https://hello/',
+      'https://chat.google.com/hello',
       toPartition(asAccountIndex(1))
     );
   });
@@ -1155,7 +1276,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
   it('hydrateAccount dispatches exactly one loadURL via the factory (no manager re-nav)', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    m.createAccountWindow('https://chat.example/', asAccountIndex(1));
+    m.createAccountWindow('https://chat.google.com/example', asAccountIndex(1));
     m.dehydrateAccount(asAccountIndex(1));
 
     factory.createWindow.mockClear();
@@ -1165,14 +1286,14 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
     // One factory creation → one factory loadURL; manager never calls loadURL.
     expect(factory.createWindow).toHaveBeenCalledTimes(1);
     expect(w2Mock.loadURL).toHaveBeenCalledTimes(1);
-    expect(w2Mock.loadURL).toHaveBeenCalledWith('https://chat.example/');
+    expect(w2Mock.loadURL).toHaveBeenCalledWith('https://chat.google.com/example');
   });
 
   it('enumerateAccountWebContents returns each live account and skips dehydrated', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
     m.createAccountWindow('https://a/', asAccountIndex(0));
-    m.createAccountWindow('https://b/', asAccountIndex(1));
+    m.createAccountWindow('https://chat.google.com/b', asAccountIndex(1));
     m.dehydrateAccount(asAccountIndex(1));
 
     const listed = m.enumerateAccountWebContents();
@@ -1185,7 +1306,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
   it('hydrateAccount does not call maximize when snapshot is non-maximized', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const w = m.createAccountWindow('https://hello/', asAccountIndex(1));
+    const w = m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(1));
     const wMock = w as unknown as MockBWInstance;
     wMock.maximized = false;
 
@@ -1196,10 +1317,10 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
     expect(w2Mock.setFullScreen).not.toHaveBeenCalled();
   });
 
-  it('hydrateAccount restores fullscreen and does not also maximize', () => {
+  it('hydrateAccount leaves full screen to the first focus and does not also maximize', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    const w = m.createAccountWindow('https://hello/', asAccountIndex(1));
+    const w = m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(1));
     const wMock = w as unknown as MockBWInstance;
     wMock.fullScreen = true;
     wMock.maximized = false;
@@ -1207,8 +1328,16 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
     m.dehydrateAccount(asAccountIndex(1));
     const w2 = m.hydrateAccount(asAccountIndex(1));
     const w2Mock = w2 as unknown as MockBWInstance;
-    expect(w2Mock.setFullScreen).toHaveBeenCalledWith(true);
-    expect(w2Mock.maximize).not.toHaveBeenCalled();
+    // Entering full screen takes the focus. The account may come back behind another window.
+    expect(w2Mock.setFullScreen).not.toHaveBeenCalled();
+
+    // Parked again before the user went to it: the state is not lost.
+    m.dehydrateAccount(asAccountIndex(1));
+    const w3Mock = m.hydrateAccount(asAccountIndex(1)) as unknown as MockBWInstance;
+    expect(w3Mock.setFullScreen).not.toHaveBeenCalled();
+    w3Mock.emit('focus');
+    expect(w3Mock.setFullScreen).toHaveBeenCalledExactlyOnceWith(true);
+    expect(w3Mock.maximize).not.toHaveBeenCalled();
   });
 });
 
@@ -1236,7 +1365,7 @@ describe('AccountWindowManager — unregister / destroyAll', () => {
     const m = new AccountWindowManager();
     const w = new h.MockBW() as unknown as Electron.BrowserWindow;
     m.registerWindow(w, asAccountIndex(1));
-    (w as unknown as MockBWInstance).emit('blur');
+    (w as unknown as MockBWInstance).emit('hide');
     expect(h.trackedTimers.filter((t) => t.name === 'dehydrate-account-1')).toHaveLength(1);
     m.unregisterAccount(asAccountIndex(1));
     // After unregister, hasAccount returns false and the internal map for that
@@ -1259,7 +1388,7 @@ describe('AccountWindowManager — unregister / destroyAll', () => {
   it('destroyAll clears the dehydrated sidecar', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    m.createAccountWindow('https://a/', asAccountIndex(1));
+    m.createAccountWindow('https://chat.google.com/a', asAccountIndex(1));
     m.dehydrateAccount(asAccountIndex(1));
     expect(m.isDehydrated(asAccountIndex(1))).toBe(true);
     m.destroyAll();
@@ -1391,7 +1520,7 @@ describe('AccountWindowManager — state persistence', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
     const window = m.createAccountWindow(
-      'https://hello/',
+      'https://chat.google.com/hello',
       asAccountIndex(1)
     ) as unknown as MockBWInstance;
     window.getBounds.mockReturnValue({ x: 0, y: 0, width: 1440, height: 900 });
@@ -1562,8 +1691,9 @@ describe('AccountWindowManager — singleton', () => {
     expect(getAccountViewManager).not.toHaveBeenCalled();
   });
 
-  it('routes to the WebContentsView backend when app.useWebContentsView=true', () => {
+  it('routes to the WebContentsView backend when app.useWebContentsView=true', async () => {
     h.mockStore['app'] = { useWebContentsView: true };
+    await prepareAccountBackend();
     const m = getAccountWindowManager();
     expect(m).not.toBeInstanceOf(AccountWindowManager);
     expect(getAccountViewManager).toHaveBeenCalled();
@@ -1583,7 +1713,7 @@ describe('AccountWindowManager — singleton', () => {
     expect(() => destroyAccountWindowManager()).not.toThrow();
   });
 
-  it('WCV path: destroyAll once then clears view singleton (KD15)', () => {
+  it('WCV path: destroyAll once then clears view singleton (KD15)', async () => {
     const destroyAll = vi.fn();
     const viewStub = {
       createAccountWindow: vi.fn(),
@@ -1617,6 +1747,7 @@ describe('AccountWindowManager — singleton', () => {
       viewStub as unknown as ReturnType<typeof getAccountViewManager>
     );
     h.mockStore['app'] = { useWebContentsView: true };
+    await prepareAccountBackend();
 
     const m = getAccountWindowManager();
     expect(m).toBe(viewStub);
@@ -1627,6 +1758,75 @@ describe('AccountWindowManager — singleton', () => {
   });
 });
 
+describe('AccountWindowManager — on-demand WebContentsView module', () => {
+  const viewModuleLoaded = vi.fn();
+  let facade: typeof AccountWindowManagerModule;
+
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.doMock('./accountViewManager.js', () => {
+      viewModuleLoaded();
+      return { getAccountViewManager, resetAccountViewManagerSingleton };
+    });
+    facade = await import('./accountWindowManager.js');
+  });
+
+  afterEach(() => {
+    facade.destroyAccountWindowManager();
+  });
+
+  it.each([undefined, { useWebContentsView: false }])(
+    'never loads the module from startup to shutdown when app=%j',
+    async (app) => {
+      h.mockStore['app'] = app;
+      await facade.prepareAccountBackend();
+      expect(facade.getAccountWindowManager()).toBeInstanceOf(facade.AccountWindowManager);
+      facade.destroyAccountWindowManager();
+
+      expect(facade.peekAccountWindowManager()).toBeNull();
+      expect(viewModuleLoaded).not.toHaveBeenCalled();
+      expect(resetAccountViewManagerSingleton).not.toHaveBeenCalled();
+    }
+  );
+
+  it('loads the module once during preparation and constructs nothing until the getter runs', async () => {
+    h.mockStore['app'] = { useWebContentsView: true };
+    await facade.prepareAccountBackend();
+    expect(viewModuleLoaded).toHaveBeenCalledTimes(1);
+    expect(getAccountViewManager).not.toHaveBeenCalled();
+    expect(facade.peekAccountWindowManager()).toBeNull();
+
+    const factory = makeFactory();
+    const manager = facade.getAccountWindowManager(factory);
+    expect(getAccountViewManager).toHaveBeenCalledExactlyOnceWith(factory);
+    expect(facade.peekAccountWindowManager()).toBe(manager);
+  });
+
+  it('throws instead of using the default backend when the setting is on without preparation', () => {
+    h.mockStore['app'] = { useWebContentsView: true };
+    expect(() => facade.getAccountWindowManager(makeFactory())).toThrow(
+      '[AccountWindowManager] WebContentsView backend not loaded'
+    );
+    expect(facade.peekAccountWindowManager()).toBeNull();
+    expect(viewModuleLoaded).not.toHaveBeenCalled();
+  });
+
+  it('shuts down without the module when the setting is on but preparation never ran', () => {
+    h.mockStore['app'] = { useWebContentsView: true };
+    expect(() => facade.destroyAccountWindowManager()).not.toThrow();
+    expect(viewModuleLoaded).not.toHaveBeenCalled();
+    expect(resetAccountViewManagerSingleton).not.toHaveBeenCalled();
+  });
+
+  it('rejects the preparation when the module cannot be loaded', async () => {
+    h.mockStore['app'] = { useWebContentsView: true };
+    viewModuleLoaded.mockImplementationOnce(() => {
+      throw new Error('chunk missing');
+    });
+    await expect(facade.prepareAccountBackend()).rejects.toThrow();
+    expect(() => facade.getAccountWindowManager()).toThrow('WebContentsView backend not loaded');
+  });
+});
 // ---------------------------------------------------------------------------
 // Module-level convenience helpers
 // ---------------------------------------------------------------------------
@@ -1636,8 +1836,6 @@ describe('AccountWindowManager — module helpers', () => {
     destroyAccountWindowManager();
     expect(moduleGetMostRecentWindow()).toBeNull();
     expect(getWindowForAccount(asAccountIndex(0))).toBeNull();
-    const w = new h.MockBW() as unknown as Electron.BrowserWindow;
-    expect(moduleGetAccountIndex(w)).toBeNull();
     expect(moduleGetAccountForWebContents(asWebContentsId(1))).toBeNull();
   });
 
@@ -1654,7 +1852,6 @@ describe('AccountWindowManager — module helpers', () => {
 
     expect(moduleGetMostRecentWindow()).toBe(w);
     expect(getWindowForAccount(asAccountIndex(0))).toBe(w);
-    expect(moduleGetAccountIndex(w)).toBe(0);
     const wcId = (w as unknown as MockBWInstance).webContents.id;
     expect(moduleGetAccountForWebContents(asWebContentsId(wcId))).toBe(0);
   });
@@ -1725,7 +1922,7 @@ describe('AccountWindowManager permanent removal hooks', () => {
       return disposed;
     });
     const index = asAccountIndex(2);
-    const original = manager.createAccountWindow('https://example.com/two', index);
+    const original = manager.createAccountWindow('https://chat.google.com/two', index);
 
     manager.dehydrateAccount(index);
     const replacement = manager.hydrateAccount(index);
@@ -1739,7 +1936,7 @@ describe('AccountWindowManager permanent removal hooks', () => {
 
   it('reports explicit removal of a retained dehydrated sparse account only once', () => {
     const index = asAccountIndex(7);
-    manager.createAccountWindow('https://example.com/seven', index);
+    manager.createAccountWindow('https://chat.google.com/seven', index);
     manager.dehydrateAccount(index);
 
     manager.unregisterAccount(index);
@@ -1751,7 +1948,7 @@ describe('AccountWindowManager permanent removal hooks', () => {
 
   it('reports every sparse live or retained account once during full teardown', () => {
     for (const index of [0, 2, 7]) {
-      manager.createAccountWindow(`https://example.com/${index}`, asAccountIndex(index));
+      manager.createAccountWindow(`https://chat.google.com/${index}`, asAccountIndex(index));
     }
     manager.dehydrateAccount(asAccountIndex(7));
 
@@ -1765,7 +1962,7 @@ describe('AccountWindowManager permanent removal hooks', () => {
     const disposed = vi.fn();
     accountHooks.onAccountWebContentsCreated(() => disposed);
     const index = asAccountIndex(2);
-    const window = manager.createAccountWindow('https://example.com/two', index);
+    const window = manager.createAccountWindow('https://chat.google.com/two', index);
     const senderId = asWebContentsId(window.webContents.id);
 
     window.destroy();
@@ -1778,7 +1975,7 @@ describe('AccountWindowManager permanent removal hooks', () => {
 
   it('keeps a failed hydration rollback retained instead of reporting permanent removal', () => {
     const index = asAccountIndex(2);
-    manager.createAccountWindow('https://example.com/two', index);
+    manager.createAccountWindow('https://chat.google.com/two', index);
     manager.dehydrateAccount(index);
     factory.createWindow.mockImplementation((url: string, partition: string) => {
       const window = new h.MockBW({ webPreferences: { partition }, url });
@@ -1798,7 +1995,7 @@ describe('AccountWindowManager permanent removal hooks', () => {
 
   it('does not emit shared removal hooks from an isolated manager', () => {
     const isolated = new AccountWindowManager(makeFactory(), { isolated: true });
-    isolated.createAccountWindow('https://example.com/two', asAccountIndex(2));
+    isolated.createAccountWindow('https://chat.google.com/two', asAccountIndex(2));
 
     isolated.destroyAll();
 
@@ -1817,7 +2014,7 @@ describe('AccountWindowManager — log redaction', () => {
   it('logs dehydrate and hydrate without the snapshot URL while the factory still receives it', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
-    m.createAccountWindow(SECRET_AUTH_URL, asAccountIndex(1));
+    m.createAccountWindow(SECRET_CHAT_URL, asAccountIndex(1));
 
     m.dehydrateAccount(asAccountIndex(1));
     factory.createWindow.mockClear();
@@ -1825,7 +2022,7 @@ describe('AccountWindowManager — log redaction', () => {
 
     expect(restored).not.toBeNull();
     expect(factory.createWindow).toHaveBeenCalledExactlyOnceWith(
-      SECRET_AUTH_URL,
+      SECRET_CHAT_URL,
       toPartition(asAccountIndex(1))
     );
     expect(messagesAt(spies, 'info', PREFIX)).toEqual([
@@ -1882,8 +2079,9 @@ describe('AccountWindowManager — log redaction', () => {
     expectNoSentinels(spies, 4);
   });
 
-  it('logs the WebContentsView backend selection without URLs', () => {
+  it('logs the WebContentsView backend selection without URLs', async () => {
     h.mockStore['app'] = { useWebContentsView: true };
+    await prepareAccountBackend();
     getAccountWindowManager(makeFactory());
     expect(messagesAt(spies, 'info', PREFIX)).toEqual([
       '[AccountWindowManager] Using WebContentsView backend (app.useWebContentsView=true)',

@@ -2,37 +2,80 @@ import type { BrowserWindow, MenuItemConstructorOptions } from 'electron';
 import { app, shell, dialog } from 'electron';
 import path from 'path';
 import log from 'electron-log';
-import store from '../../config.js';
+import store, { isSessionOnlyStore } from '../../config.js';
 import environment from '../../../environment.js';
+import { sanitizeLogError } from '../../../shared/logSanitizer.js';
 import { openNewGitHubIssue, debugInfo } from './platformHelpers.js';
 import { getPackageInfo } from './packageInfo.js';
 import { getMenuAction } from '../../features/menuActionRegistry.js';
+import { detachAccountWindowListeners } from '../account/accountWindowPersistenceBridge.js';
+import { getAccountWindowManager } from '../account/accountWindowManager.js';
 import { persistAccountWindowsBeforeExit } from '../account/exitAfterAccountWindows.js';
+import { listRetainedAccountIndices } from '../account/retainedAccounts.js';
 
 /**
  * Relaunch the application without the --hidden flag (filters out auto-launch hidden start).
  */
-export const relaunchApp = async (): Promise<void> => {
-  await persistAccountWindowsBeforeExit();
+function startAgain(): void {
   app.relaunch({
     // auto-launch adds the --hidden flag to the command during OS start
     // This will launch the app without hidden flag
     args: process.argv.filter((flag) => flag !== '--hidden'),
   });
   app.exit();
+}
+
+export const relaunchApp = async (): Promise<void> => {
+  await persistAccountWindowsBeforeExit();
+  startAgain();
 };
 
 /**
- * Clear all app data (storage, cache, config) and relaunch the app.
+ * Clear every account that is remembered or known to the window manager, then the settings. The
+ * remembered accounts are one of the settings, so the settings go last and only when no account
+ * failed. Returns what to tell the user when the reset did not work.
+ */
+async function clearAppData(): Promise<string | null> {
+  if (isSessionOnlyStore()) {
+    log.error('[HelpMenu] Reset refused: the saved settings are not open');
+    return 'GogChat could not open its saved settings. Nothing was changed. Restart GogChat and try again.';
+  }
+  try {
+    const { clearAccountSession } = await import('../account/forgetAccountData.js');
+    const indices = new Set([
+      ...listRetainedAccountIndices(),
+      ...getAccountWindowManager().listAccountIndices(),
+    ]);
+    const results = await Promise.allSettled([...indices].map(clearAccountSession));
+    const failed = results.find((result) => result.status === 'rejected');
+    if (failed) throw failed.reason;
+    store.clear();
+    return null;
+  } catch (error: unknown) {
+    log.error('[HelpMenu] Reset failed:', sanitizeLogError(error));
+    return 'Some accounts may already be signed out. Your settings were not changed. You can try again.';
+  }
+}
+
+/**
+ * Clear all app data (every account, then the settings) and relaunch the app, or say on the window
+ * that it did not work and stay open.
  */
 export const resetAppAndRestart = async (window: BrowserWindow): Promise<void> => {
   log.log('clearing app data');
-  store.clear();
-  const { session } = window.webContents;
-  await session.clearStorageData();
-  await session.clearCache();
+  const problem = await clearAppData();
+  if (problem !== null) {
+    await dialog.showMessageBox(window, {
+      type: 'error',
+      message: 'Could not reset GogChat',
+      detail: problem,
+    });
+    return;
+  }
   log.log('cleared app data');
-  await relaunchApp();
+  // A window that moves until the exit must not put its position into the new settings.
+  detachAccountWindowListeners();
+  startAgain();
 };
 
 /**
@@ -107,10 +150,9 @@ export const buildHelpSubMenu = (window: BrowserWindow): MenuItemConstructorOpti
                   cancelId: 1,
                   defaultId: 1,
                 })
-                .then(({ response }) => {
-                  if (response === 0) {
-                    void resetAppAndRestart(window);
-                  }
+                .then(({ response }) => (response === 0 ? resetAppAndRestart(window) : undefined))
+                .catch((error: unknown) => {
+                  log.error('[HelpMenu] Reset and Relaunch App failed:', sanitizeLogError(error));
                 });
             },
           },

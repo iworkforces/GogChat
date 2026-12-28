@@ -6,6 +6,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
+import { asAccountIndex } from '../../shared/types/branded.js';
 import {
   SECRET_AUTH_URL,
   expectNoSentinels,
@@ -40,7 +41,6 @@ const mocks = vi.hoisted(() => ({
   createAccountWindow: vi.fn(),
   loadAccountURL: vi.fn(),
   getAccountURL: vi.fn(),
-  watchBootstrapAccount: vi.fn(),
   setHooksManager: vi.fn(),
 }));
 
@@ -63,7 +63,6 @@ vi.mock('../utils/account/accountWindowManager.js', () => ({
     getAccountWindow: vi.fn().mockReturnValue(null),
   }),
   createAccountWindow: mocks.createAccountWindow,
-  getAccountIndex: vi.fn().mockReturnValue(0),
 }));
 vi.mock('../utils/account/accountNavigation.js', () => ({
   loadAccountURL: mocks.loadAccountURL,
@@ -72,9 +71,6 @@ vi.mock('../utils/account/accountNavigation.js', () => ({
 vi.mock('../utils/account/accountWebContentsHooks.js', () => ({
   setAccountWebContentsHooksManager: mocks.setHooksManager,
   onAccountWebContentsCreated: vi.fn(() => () => {}),
-}));
-vi.mock('../utils/account/bootstrapWatcher.js', () => ({
-  watchBootstrapAccount: mocks.watchBootstrapAccount,
 }));
 vi.mock('../utils/lifecycle/resourceCleanup.js', () => ({
   cancelTrackedInterval: (handle: NodeJS.Timeout) => clearInterval(handle),
@@ -99,7 +95,11 @@ async function install(currentUrl?: string | (() => string), hostUrl?: string | 
   const feature = await import('./externalLinks.js');
   const { win, wc, getURL } = makeWindow(currentUrl);
   const host = hostUrl === undefined ? win : makeWindow(hostUrl).win;
-  const dispose = feature.installExternalLinkGuards(wc as unknown as Electron.WebContents, host);
+  const dispose = feature.installExternalLinkGuards(
+    wc as unknown as Electron.WebContents,
+    asAccountIndex(0),
+    host
+  );
   const setHandler = wc.setWindowOpenHandler as ReturnType<typeof vi.fn>;
   const openHandler = setHandler.mock.calls[0]?.[0] as OpenHandler;
   const willNavigate = (url: string) => {
@@ -265,7 +265,6 @@ describe('externalLinks — log redaction', () => {
 
       expect(mocks.createAccountWindow).toHaveBeenCalledExactlyOnceWith(ACCOUNT_2_URL, 2);
       expect(mocks.markAsBootstrap).toHaveBeenCalledExactlyOnceWith(2);
-      expect(mocks.watchBootstrapAccount).toHaveBeenCalledExactlyOnceWith(2);
       expect(messagesAt(spies, 'debug')).toEqual([
         '[ExternalLinks] Marked new account 2 window as bootstrap',
       ]);

@@ -281,8 +281,44 @@ describe('windowWrapper', () => {
       });
 
       const onceTypes = lastCreatedWindow!.once.mock.calls.map((c: [string]) => c[0]);
-      expect(onceTypes).toContain('ready-to-show');
+      expect([...eventTypes, ...onceTypes]).not.toContain('ready-to-show');
     });
+
+    it.each([true, false])(
+      'creates a hidden window that never shows itself (startHidden=%s)',
+      async (startHidden) => {
+        const { getWindowDefaults } = await import('./utils/platform/windowUtils');
+        vi.mocked(getWindowDefaults).mockReturnValue({
+          hideMenuBar: false,
+          startHidden,
+          disableSpellChecker: false,
+        });
+        createWindow('https://chat.google.com', 'persist:account-0');
+
+        expect(lastCreatedWindow!.__options).toMatchObject({
+          show: false,
+          paintWhenInitiallyHidden: false,
+          backgroundColor: '#E8EAED',
+        });
+        for (const [, listener] of lastCreatedWindow!.once.mock.calls) listener();
+        expect(lastCreatedWindow!.show).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([true, false])(
+      'applies the spell-checker preference on creation (disabled=%s)',
+      async (disableSpellChecker) => {
+        const { getWindowDefaults } = await import('./utils/platform/windowUtils');
+        vi.mocked(getWindowDefaults).mockReturnValue({
+          hideMenuBar: false,
+          startHidden: false,
+          disableSpellChecker,
+        });
+        createWindow('https://chat.google.com', 'persist:account-2');
+
+        expect(wc().setSpellCheckerEnabled.mock.calls).toEqual([[!disableSpellChecker]]);
+      }
+    );
 
     it('registers webContents event listeners for console and navigation', () => {
       createWindow('https://chat.google.com');
@@ -435,32 +471,24 @@ describe('windowWrapper', () => {
   });
 
   describe('notification permission gating', () => {
-    it('calls ensureNotificationPermission on ready-to-show with parentWindow', async () => {
+    it('asks when the window of account 0 is first shown and never for another account', async () => {
       const { ensureNotificationPermission } = await import('./utils/security/notificationAccess');
-      vi.mocked(ensureNotificationPermission).mockClear();
+      const showListeners = (): Array<() => void> =>
+        lastCreatedWindow!.once.mock.calls
+          .filter((call: unknown[]) => call[0] === 'show')
+          .map((call: unknown[]) => call[1] as () => void);
 
       createWindow('https://chat.google.com', 'persist:account-0');
-      const win0 = lastCreatedWindow as {
-        once: ReturnType<typeof vi.fn>;
-      };
       expect(ensureNotificationPermission).not.toHaveBeenCalled();
-
-      const ready0 = win0.once.mock.calls.find((call) => call[0] === 'ready-to-show')?.[1] as
-        (() => void) | undefined;
-      expect(ready0).toBeDefined();
-      ready0?.();
+      expect(showListeners()).toHaveLength(1);
+      showListeners()[0]?.();
       expect(ensureNotificationPermission).toHaveBeenCalledTimes(1);
-      expect(ensureNotificationPermission).toHaveBeenCalledWith({ parentWindow: win0 });
+      expect(ensureNotificationPermission).toHaveBeenCalledWith({
+        parentWindow: lastCreatedWindow,
+      });
 
       createWindow('https://chat.google.com', 'persist:account-1');
-      const win1 = lastCreatedWindow as {
-        once: ReturnType<typeof vi.fn>;
-      };
-      const ready1 = win1.once.mock.calls.find((call) => call[0] === 'ready-to-show')?.[1] as
-        (() => void) | undefined;
-      ready1?.();
-      expect(ensureNotificationPermission).toHaveBeenCalledTimes(2);
-      expect(ensureNotificationPermission).toHaveBeenLastCalledWith({ parentWindow: win1 });
+      expect(showListeners()).toEqual([]);
     });
   });
 });

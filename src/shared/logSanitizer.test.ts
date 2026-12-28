@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { sanitizeLogError, sanitizeLogUrl } from './logSanitizer.js';
+import { describeError, sanitizeLogError, sanitizeLogUrl } from './logSanitizer.js';
 
 const REDACTED = '[redacted]';
 
@@ -139,4 +139,17 @@ describe('sanitizeLogError', () => {
       expectClosed(sanitizeLogError(value));
     }
   );
+});
+
+describe('describeError', () => {
+  it.each([
+    [Object.assign(new Error('open /Users/P2_PATH'), { code: 'EACCES' }), 'Error, EACCES'],
+    [new SyntaxError('P2_QUERY'), 'SyntaxError'],
+    [Object.assign(new Error('x'), { code: '/Users/P2_PATH' }), 'Error'],
+    [Object.assign(new Error('x'), { name: 'P2 PATH' }), 'unknown error'],
+    ['https://chat.google.com/P2_PATH', 'unknown error'],
+    [undefined, 'unknown error'],
+  ])('keeps only the class and the code of case %#', (error, expected) => {
+    expect(describeError(error)).toBe(expected);
+  });
 });

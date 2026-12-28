@@ -103,6 +103,12 @@ export interface IAccountWindowManager {
    * focuses the host. No-op if the account is unknown.
    */
   focusAccount(accountIndex: AccountIndex): void;
+  /**
+   * Make the given account the one that the next Dock click or second launch brings
+   * forward, without showing or focusing a window. WebContentsView backend also switches
+   * the visible view. No-op if the account is unknown.
+   */
+  selectAccount(accountIndex: AccountIndex): void;
   getAllWindows(): Electron.BrowserWindow[];
   getMostRecentWindow(): Electron.BrowserWindow | null;
   hasAccount(accountIndex: AccountIndex): boolean;
@@ -134,7 +140,8 @@ export interface IAccountWindowManager {
    * URL/bounds/maximized state for later rehydration. The
    * `persist:account-N` partition is preserved (cookies/localStorage/IDB
    * survive). No-op for bootstrap accounts, unknown indices, or accounts
-   * that are already dehydrated.
+   * that are already dehydrated. The BrowserWindow backend also refuses a page
+   * on a login site or with sound, and tries again after the idle delay.
    */
   dehydrateAccount(accountIndex: AccountIndex): void;
   /**

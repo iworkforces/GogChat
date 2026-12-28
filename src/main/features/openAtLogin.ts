@@ -1,8 +1,9 @@
 import AutoLaunch from 'auto-launch';
-import type { BrowserWindow } from 'electron';
 import { app } from 'electron';
-import store from '../config.js';
+import log from 'electron-log';
+import store, { isSessionOnlyStore } from '../config.js';
 import environment from '../../environment.js';
+import { sanitizeLogError } from '../../shared/logSanitizer.js';
 import { registerMenuAction } from './menuActionRegistry.js';
 import { supports } from '../utils/platform/platformDetection.js';
 let autoLaunchInstance: AutoLaunch;
@@ -23,25 +24,25 @@ const autoLaunch = (): AutoLaunch => {
   return autoLaunchInstance;
 };
 
-export default ({ mainWindow }: { mainWindow?: BrowserWindow | null }): void => {
+async function syncLoginItem(loginItem: AutoLaunch): Promise<void> {
+  if (!store.get('app.autoLaunchAtLogin')) {
+    await loginItem.disable();
+  } else if (!(await loginItem.isEnabled())) {
+    await loginItem.enable();
+  }
+}
+
+export default (): void => {
   if (environment.isDev) return;
   if (!supports.autoLaunch()) return;
 
   autoLaunchInstance = autoLaunch();
 
-  if (!store.get('app.autoLaunchAtLogin')) {
-    void autoLaunchInstance.disable();
-    return;
-  }
+  // A temporary store holds defaults, not what the user chose for the login item.
+  if (isSessionOnlyStore()) return;
 
-  if (app.commandLine.hasSwitch('hidden') && mainWindow) {
-    mainWindow.hide();
-  }
-
-  void autoLaunchInstance.isEnabled().then((isEnabled) => {
-    if (!isEnabled) {
-      void autoLaunchInstance.enable();
-    }
+  syncLoginItem(autoLaunchInstance).catch((error: unknown) => {
+    log.error('[OpenAtLogin] Failed to apply app.autoLaunchAtLogin:', sanitizeLogError(error));
   });
 };
 

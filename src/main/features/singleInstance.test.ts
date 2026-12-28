@@ -25,10 +25,12 @@ function makeFakeWindow() {
     isDestroyed: () => boolean;
     destroy: () => void;
     show: ReturnType<typeof vi.fn>;
+    showInactive: ReturnType<typeof vi.fn>;
     hide: ReturnType<typeof vi.fn>;
     restore: ReturnType<typeof vi.fn>;
     focus: ReturnType<typeof vi.fn>;
     isMinimized: ReturnType<typeof vi.fn>;
+    isVisible: ReturnType<typeof vi.fn>;
     _destroyed: boolean;
   };
 
@@ -41,10 +43,12 @@ function makeFakeWindow() {
   };
 
   win.show = vi.fn();
+  win.showInactive = vi.fn();
   win.hide = vi.fn();
   win.restore = vi.fn();
   win.focus = vi.fn();
   win.isMinimized = vi.fn().mockReturnValue(false);
+  win.isVisible = vi.fn().mockReturnValue(false);
 
   return win;
 }
@@ -59,6 +63,7 @@ const appMock = {
 
 vi.mock('electron', () => ({
   app: appMock,
+  BrowserWindow: { getFocusedWindow: () => null },
 }));
 
 vi.mock('electron-log', () => ({
@@ -71,8 +76,10 @@ vi.mock('electron-log', () => ({
 }));
 
 const getMostRecentWindowMock = vi.fn();
+const peekAccountWindowManagerMock = vi.fn();
 vi.mock('../utils/account/accountWindowManager.js', () => ({
   getMostRecentWindow: getMostRecentWindowMock,
+  peekAccountWindowManager: peekAccountWindowManagerMock,
 }));
 
 const extractDeepLinkFromArgvMock = vi.fn();
@@ -98,6 +105,7 @@ describe('singleInstance feature', () => {
     vi.clearAllMocks();
     fakeWindow = makeFakeWindow();
     getMostRecentWindowMock.mockReturnValue(fakeWindow);
+    peekAccountWindowManagerMock.mockReturnValue(null);
     appMock.requestSingleInstanceLock.mockReturnValue(true);
     appMock.exit.mockClear();
     appMock.on.mockClear();
@@ -170,6 +178,65 @@ describe('singleInstance feature', () => {
 
       expect(fakeWindow.show).toHaveBeenCalled();
       expect(fakeWindow.focus).toHaveBeenCalled();
+    });
+
+    it('reveals the held windows of a hidden launch behind the front one', async () => {
+      const { restoreFirstInstance } = await import('./singleInstance.js');
+      const { holdWindows, areWindowsHeld } = await import('../utils/account/startupReveal.js');
+      const secondWindow = makeFakeWindow();
+      holdWindows({ getAllWindows: () => [fakeWindow, secondWindow] } as never);
+
+      restoreFirstInstance({});
+      const secondInstanceHandler = appMock.on.mock.calls.find(
+        (call: unknown[]) => (call[0] as string) === 'second-instance'
+      )?.[1] as (event: unknown, argv: string[]) => void;
+      expect(secondWindow.showInactive).not.toHaveBeenCalled();
+      secondInstanceHandler({}, ['node', 'app']);
+
+      expect(secondWindow.showInactive).toHaveBeenCalledTimes(1);
+      expect(secondWindow.focus).not.toHaveBeenCalled();
+      expect(fakeWindow.showInactive).not.toHaveBeenCalled();
+      expect(fakeWindow.show).toHaveBeenCalledTimes(1);
+      expect(fakeWindow.focus).toHaveBeenCalledTimes(1);
+      expect(areWindowsHeld()).toBe(false);
+    });
+
+    it.each([
+      ['every parked account', [2, 5], [], [2, 5]],
+      ['the other parked accounts when one fails', [1, 2, 5], [2], [1, 5]],
+      ['nothing when no account is parked', [], [], []],
+    ])('restores %s behind the front window', async (_label, parked, failing, restored) => {
+      const order: string[] = [];
+      fakeWindow.show.mockImplementation(() => void order.push('show:front'));
+      fakeWindow.focus.mockImplementation(() => void order.push('focus:front'));
+      peekAccountWindowManagerMock.mockReturnValue({
+        listAccountIndices: () => [0, ...parked],
+        isDehydrated: (index: number) => parked.includes(index),
+        getAccountWindow: (index: number) => (index === 0 ? fakeWindow : null),
+        getMostRecentWindow: getMostRecentWindowMock,
+        hydrateAccount: (index: number) => {
+          if (failing.includes(index)) throw new Error('no window');
+          const window = makeFakeWindow();
+          window.showInactive.mockImplementation(() => {
+            order.push(`showInactive:${index}`);
+            getMostRecentWindowMock.mockReturnValue(window);
+          });
+          return window;
+        },
+      });
+
+      const { restoreFirstInstance } = await import('./singleInstance.js');
+      restoreFirstInstance({});
+      const [, secondInstanceHandler] = appMock.on.mock.calls.find(
+        ([event]: unknown[]) => event === 'second-instance'
+      ) as [string, (event: unknown, argv: string[]) => void];
+      secondInstanceHandler({}, ['node', 'app']);
+
+      expect(order).toEqual([
+        ...restored.map((index) => `showInactive:${index}`),
+        'show:front',
+        'focus:front',
+      ]);
     });
 
     it('restores window if it is minimized', async () => {

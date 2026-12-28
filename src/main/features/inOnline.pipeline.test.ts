@@ -54,7 +54,7 @@ describe('inOnline defineIPC pipeline', () => {
 
   afterEach(() => {
     vi.useRealTimers();
-    vi.unstubAllGlobals();
+    electronMock.net.reset();
   });
 
   it('runs a same-sender replacement through real defineIPC without dropping it', async () => {
@@ -80,7 +80,7 @@ describe('inOnline defineIPC pipeline', () => {
         pending.push(entry);
       });
     });
-    vi.stubGlobal('fetch', fetchMock);
+    electronMock.net.fetch = fetchMock;
 
     const feature = await import('./inOnline.js');
     feature.default({} as never);
@@ -107,21 +107,14 @@ describe('inOnline defineIPC pipeline', () => {
 
   it('validates cancellation through the real IPC pipeline and aborts without a reply', async () => {
     let signal: AbortSignal | undefined;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
-        signal = init?.signal;
-        return new Promise((_resolve, reject) =>
-          signal?.addEventListener(
-            'abort',
-            () => reject(new DOMException('Aborted', 'AbortError')),
-            {
-              once: true,
-            }
-          )
-        );
-      })
-    );
+    electronMock.net.fetch = vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
+      signal = init?.signal;
+      return new Promise((_resolve, reject) =>
+        signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+          once: true,
+        })
+      );
+    });
     const feature = await import('./inOnline.js');
     feature.default();
     const event = makeSenderEvent(9);

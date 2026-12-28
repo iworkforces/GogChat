@@ -6,12 +6,13 @@ This directory is the canonical home for app startup/shutdown sequencing and bui
 
 ## Files
 
-- `registerAppReady.ts` - owns `app.whenReady()` sequencing (phases, store, account-0, finalizer arming, deferred schedule).
+- `registerAppReady.ts` - owns `app.whenReady()` sequencing (phases, store, `prepareAccountBackend`, account-0, finalizer arming, retained accounts, window reveal, deferred schedule).
+- `startupFailure.ts` - `endFailedStartup(step, error)`: one log entry and one native message with the failed step, error class and code, then `app.quit()`. Statically imported, because a startup that cannot read a chunk could not load it lazily.
 - `registerShutdown.ts` - async shutdown path before `app.exit()`.
 - `registerGlobalCleanups.ts` - lazy `import()` of cleanup owners (one leftover `require()` for session maintenance; avoid startup import cycles).
 - `singletonDestroyers.ts` / `shutdownDiagnostics.ts` - ordered teardown helpers used by shutdown. About/Update destroyers and shutdown diagnostics are **dynamic-imported** (keep aurora HTML and diagnostic log strings out of the main entry); then perf/IPC/icon singletons.
 - `security.spec.ts`, `ui.spec.ts`, `deferred.spec.ts` - declarative startup plan input (`FeatureSpec` from `utils/lifecycle/featureConfigTypes.ts`). `ui.spec.ts` is mixed: it owns **critical** `userAgent` plus UI `singleInstance` / `deepLinkHandler`.
-- `registerAppReady.test.ts` characterizes ordering against unchanged production: security ∥ global cleanup, critical ∥ store, preconnect before account-0, account WebContents (not WCV host) owns load markers, UI before detached `setImmediate` deferred, deferred rejection does not relabel readiness, required security failure skips account/UI/deferred. Do not treat leftover production comments about “cert pinning + permissions” as current behavior — pinning is gone.
+- `registerAppReady.test.ts` characterizes ordering against unchanged production: security ∥ global cleanup, critical ∥ store, account backend loaded before the manager and account-0 (no window after a quit during the import), preconnect before account-0, account WebContents (not WCV host) owns load markers, UI before detached `setImmediate` deferred, deferred rejection does not relabel readiness, required security failure skips account/UI/deferred. Do not treat leftover production comments about “cert pinning + permissions” as current behavior — pinning is gone.
 
 ## Feature plan contract
 
@@ -27,8 +28,17 @@ This directory is the canonical home for app startup/shutdown sequencing and bui
 
 1. Security before network (mediaPermissions is fire-and-forget TCC — does not block the phase).
 2. Critical before account bootstrap completes.
-3. UI after account manager/window state exists.
-4. Deferred after first-window work.
+3. Reveal after the retained accounts exist and before UI, so a link that launched the app can take focus afterwards: secondaries with `showInactive()`, then `focusAccount(0)`. With `app.startHidden` or `--hidden`, `holdWindows()` runs before account-0 is created and startup only calls `selectAccount(0)`; `dockActivate.ts` or `singleInstance.ts` reveals the windows later. `finishHiddenStartup()` follows the UI phase, because macOS can send `activate` for the launch itself.
+4. UI after account manager/window state exists.
+5. Deferred after first-window work.
+
+A step that throws before the deferred phase ends the startup:
+
+- Name each step in `registerAppReady.ts` in words that complete "GogChat could not …": assign `step`, or wrap parallel work in `inParallel()`.
+- With `CI` or `TESTING` set there is no message, only the log entry, so automated runs end by themselves. After a quit during startup there is neither a message nor a second `app.quit()`.
+- Never log or show the error's message, stack or path. `describeError()` lets through only a class and a code that look like names.
+- `setFirstWindowPending()` brackets the creation of account 0's window. A failed window is destroyed, and without the bracket `window-all-closed` would quit before the message.
+- Not fatal: a failed `prepareAccountWindows()` (account 0 opens at its default size), a retained account that cannot be restored, and the deferred phase.
 
 Keep the phase boundary meaningful. If a feature can wait, keep it deferred.
 
@@ -38,8 +48,8 @@ In `registerAppReady.ts`, after account-0 window construction:
 
 1. Call `armPerformanceFinalizer({ getAccountManager })`.
 2. Mark `account-0-ready` for native window readiness only.
-3. On **account-0 WebContents** `did-finish-load` (`getAccountWebContents(0)`, not WCV host-only), mark `account-0-content-loaded` and `notifyDocumentLoadComplete()`.
-4. On hard `did-fail-load` (not ERR_ABORTED): **log only**. Intermediate Google auth redirects often surface as fail-load events; do not treat them as terminal. Incomplete captures still fail via finalizer timeout / missing required markers. `notifyDocumentLoadFailed` exists on the finalizer for tests or explicit callers but is not wired from production `registerAppReady` today.
+3. On **account-0 WebContents** (`getAccountWebContents(0)`, not WCV host-only), `markFirstGoodDocument` marks `account-0-content-loaded` and calls `notifyDocumentLoadComplete()` at the first `did-finish-load` whose document came over HTTP with a status from 200 to 399, then removes its listeners.
+4. On hard `did-fail-load` (not ERR_ABORTED): log it and note the code with `noteDocumentLoad`. Intermediate Google auth redirects often surface as fail-load events; do not treat them as terminal. A run without a good document fails via the finalizer timeout, whose reason names the last status or error code.
 
 Before account-0 creation, optional session preconnect warms Google Chat/auth/CDN hosts unless `GOGCHAT_DISABLE_PRECONNECT=1`.
 

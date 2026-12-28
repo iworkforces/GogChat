@@ -92,6 +92,7 @@ describe('unreadCount', () => {
   });
 
   afterEach(() => {
+    document.body.innerHTML = '';
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -105,13 +106,29 @@ describe('unreadCount', () => {
     handler!.handler(new Event('DOMContentLoaded'));
   };
 
-  it('registers DOMContentLoaded, visibilitychange, and beforeunload listeners', async () => {
+  /** The first count waits until the freshly drawn list has settled. */
+  const settleFirstCount = () => vi.advanceTimersByTime(2000);
+
+  const drawList = (...counts: number[]) => {
+    if (vi.isMockFunction(document.querySelectorAll)) document.querySelectorAll.mockRestore();
+    document.body.innerHTML = counts
+      .map((count) =>
+        count === 0
+          ? '<div class="RuSDjb"></div>'
+          : `<div class="RuSDjb"><span class="OK1FOb" aria-label="${count} unread">${count}</span></div>`
+      )
+      .join('');
+    findBodyObserver()?.callback([] as unknown as MutationRecord[], {} as MutationObserver);
+    vi.advanceTimersByTime(200);
+  };
+
+  it('registers DOMContentLoaded, visibilitychange, and pagehide listeners', async () => {
     const { installUnreadCount } = await import('./unreadCount');
     installUnreadCount();
     const types = windowListeners.map((l) => l.type);
     expect(types).toContain('DOMContentLoaded');
     expect(types).toContain('visibilitychange');
-    expect(types).toContain('beforeunload');
+    expect(types).toContain('pagehide');
   });
 
   it('attaches a body-level observer with childList+subtree only (no characterData)', async () => {
@@ -155,11 +172,85 @@ describe('unreadCount', () => {
     expect(containerEntry!.options.attributeFilter).toEqual(['aria-label', 'aria']);
   });
 
-  it('sends unread count 0 on initial observation when no badges found', async () => {
+  it('sends nothing before the conversation list exists, not even on a visibility change', async () => {
     const { installUnreadCount } = await import('./unreadCount');
     installUnreadCount();
     fireDOMContentLoaded();
-    expect(mockSendUnreadCount).toHaveBeenCalledWith(0);
+    findBodyObserver()!.callback([] as unknown as MutationRecord[], {} as MutationObserver);
+    windowListeners
+      .find((l) => l.type === 'visibilitychange')!
+      .handler(new Event('visibilitychange'));
+    vi.advanceTimersByTime(60_000);
+
+    expect(mockSendUnreadCount).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['at once', [[3, 4]]],
+    [
+      'after the empty list',
+      [
+        [0, 0],
+        [3, 4],
+      ],
+    ],
+    ['one section after the other', [[0], [3], [3, 4]]],
+  ])(
+    'reports the backlog of a late list as the first count when it is drawn %s',
+    async (_n, steps) => {
+      const { installUnreadCount } = await import('./unreadCount');
+      installUnreadCount();
+      fireDOMContentLoaded();
+      vi.advanceTimersByTime(4000);
+
+      for (const counts of steps) {
+        drawList(...counts);
+        vi.advanceTimersByTime(1000);
+      }
+      settleFirstCount();
+
+      expect(mockSendUnreadCount.mock.calls).toEqual([[7]]);
+    }
+  );
+
+  it('reports zero for a settled list without badges, then the step to one', async () => {
+    const { installUnreadCount } = await import('./unreadCount');
+    installUnreadCount();
+    fireDOMContentLoaded();
+    drawList(0);
+    settleFirstCount();
+    expect(mockSendUnreadCount.mock.calls).toEqual([[0]]);
+
+    drawList(1);
+    expect(mockSendUnreadCount.mock.calls).toEqual([[0], [1]]);
+  });
+
+  it('starts over when the list disappears before its first count settled', async () => {
+    const { installUnreadCount } = await import('./unreadCount');
+    installUnreadCount();
+    fireDOMContentLoaded();
+    drawList(5);
+    drawList();
+    settleFirstCount();
+    expect(mockSendUnreadCount).not.toHaveBeenCalled();
+
+    drawList(5);
+    settleFirstCount();
+    expect(mockSendUnreadCount.mock.calls).toEqual([[5]]);
+  });
+
+  it('keeps the last count while the list is redrawn', async () => {
+    const { installUnreadCount } = await import('./unreadCount');
+    installUnreadCount();
+    fireDOMContentLoaded();
+    drawList(5);
+    settleFirstCount();
+    drawList();
+    settleFirstCount();
+    drawList(5);
+    settleFirstCount();
+
+    expect(mockSendUnreadCount.mock.calls).toEqual([[5]]);
   });
 
   it('extracts unread count from DOM badges via aria-label', async () => {
@@ -187,6 +278,7 @@ describe('unreadCount', () => {
     installUnreadCount();
     fireDOMContentLoaded();
 
+    settleFirstCount();
     expect(mockSendUnreadCount).toHaveBeenCalledWith(8);
   });
 
@@ -207,6 +299,7 @@ describe('unreadCount', () => {
     installUnreadCount();
     fireDOMContentLoaded();
 
+    settleFirstCount();
     expect(mockSendUnreadCount).toHaveBeenCalledWith(2);
   });
 
@@ -214,6 +307,8 @@ describe('unreadCount', () => {
     const { installUnreadCount } = await import('./unreadCount');
     installUnreadCount();
     fireDOMContentLoaded();
+    drawList(3);
+    settleFirstCount();
 
     expect(mockSendUnreadCount).toHaveBeenCalledTimes(1);
 
@@ -255,6 +350,7 @@ describe('unreadCount', () => {
     fireDOMContentLoaded();
 
     // Initial emit: count=0
+    settleFirstCount();
     expect(mockSendUnreadCount).toHaveBeenCalledTimes(1);
     expect(mockSendUnreadCount).toHaveBeenLastCalledWith(0);
 
@@ -281,7 +377,9 @@ describe('unreadCount', () => {
     installUnreadCount();
     fireDOMContentLoaded();
 
-    // Initial: count=0
+    // Initial: count=0 with the list in place
+    drawList(0);
+    settleFirstCount();
     expect(mockSendUnreadCount).toHaveBeenCalledTimes(1);
 
     // An unrelated body mutation triggers the body observer (e.g. Google Chat
@@ -321,6 +419,7 @@ describe('unreadCount', () => {
     installUnreadCount();
     fireDOMContentLoaded();
 
+    settleFirstCount();
     expect(mockSendUnreadCount).toHaveBeenLastCalledWith(4);
 
     const initialContainerObservers = findContainerObservers();
@@ -339,8 +438,8 @@ describe('unreadCount', () => {
     expect(firstScoped.disconnect).toHaveBeenCalled();
 
     vi.advanceTimersByTime(200);
-    // Count went from 4 → 0 → emit
-    expect(mockSendUnreadCount).toHaveBeenLastCalledWith(0);
+    // Without a list there is nothing to count, so no zero is sent
+    expect(mockSendUnreadCount).toHaveBeenCalledTimes(1);
 
     // Stage 3: a new container is inserted
     const badgeB = {
@@ -368,7 +467,7 @@ describe('unreadCount', () => {
     expect(mockSendUnreadCount).toHaveBeenLastCalledWith(7);
   });
 
-  it('disconnects all observers and clears timer on beforeunload', async () => {
+  it('disconnects all observers and clears timer on pagehide', async () => {
     const container = document.createElement('div');
     container.className = 'RuSDjb';
     document.body.appendChild(container);
@@ -388,15 +487,38 @@ describe('unreadCount', () => {
     const scoped = findContainerObservers()[0]!;
     scoped.callback([] as unknown as MutationRecord[], {} as MutationObserver);
 
-    const buHandler = windowListeners.find((l) => l.type === 'beforeunload');
-    buHandler!.handler(new Event('beforeunload'));
+    const buHandler = windowListeners.find((l) => l.type === 'pagehide');
+    buHandler!.handler(new Event('pagehide'));
 
     expect(findBodyObserver()!.disconnect).toHaveBeenCalled();
     expect(scoped.disconnect).toHaveBeenCalled();
 
+    settleFirstCount();
+    expect(mockSendUnreadCount).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps observing after beforeunload alone, because the page may stay', async () => {
+    vi.mocked(document.querySelectorAll).mockRestore();
+    const container = document.createElement('div');
+    container.className = 'RuSDjb';
+    container.innerHTML = '<span class="OK1FOb" aria-label="6 unread messages">6</span>';
+    document.body.appendChild(container);
+
+    const { installUnreadCount } = await import('./unreadCount');
+    installUnreadCount();
+    fireDOMContentLoaded();
+    settleFirstCount();
+    expect(mockSendUnreadCount).toHaveBeenLastCalledWith(6);
+    const scoped = findContainerObservers()[0]!;
+
+    window.dispatchEvent(new Event('beforeunload'));
+    container.firstElementChild!.textContent = '7';
+    scoped.callback([] as unknown as MutationRecord[], {} as MutationObserver);
     vi.advanceTimersByTime(200);
-    // Only initial emit (count=0, prev=-1)
-    expect(mockSendUnreadCount).toHaveBeenCalledTimes(1);
+
+    expect(observers.every(({ disconnect }) => disconnect.mock.calls.length === 0)).toBe(true);
+    expect(mockSendUnreadCount).toHaveBeenLastCalledWith(7);
   });
 
   it('emits count on visibilitychange', async () => {
@@ -415,6 +537,7 @@ describe('unreadCount', () => {
     const { installUnreadCount } = await import('./unreadCount');
     installUnreadCount();
     fireDOMContentLoaded();
+    settleFirstCount();
 
     expect(mockSendUnreadCount).toHaveBeenCalledWith(4);
   });
@@ -429,6 +552,7 @@ describe('unreadCount', () => {
     const { installUnreadCount } = await import('./unreadCount');
     installUnreadCount();
     fireDOMContentLoaded();
+    settleFirstCount();
 
     expect(mockSendUnreadCount).not.toHaveBeenCalled();
   });
@@ -449,6 +573,7 @@ describe('unreadCount', () => {
     const { installUnreadCount } = await import('./unreadCount');
     installUnreadCount();
     fireDOMContentLoaded();
+    settleFirstCount();
 
     expect(mockSendUnreadCount).toHaveBeenCalledWith(0);
   });
@@ -469,6 +594,7 @@ describe('unreadCount', () => {
     const { installUnreadCount } = await import('./unreadCount');
     installUnreadCount();
     fireDOMContentLoaded();
+    settleFirstCount();
 
     expect(mockSendUnreadCount).toHaveBeenCalledWith(0);
   });
@@ -501,7 +627,7 @@ describe('unreadCount', () => {
 
     // Should not throw on init
     expect(() => fireDOMContentLoaded()).not.toThrow();
-    // count=0 emitted (defaults)
-    expect(mockSendUnreadCount).toHaveBeenCalledWith(0);
+    settleFirstCount();
+    expect(mockSendUnreadCount).not.toHaveBeenCalled();
   });
 });

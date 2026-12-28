@@ -1,9 +1,11 @@
 import { app } from 'electron';
 import log from 'electron-log';
 import { getMenuAction } from './menuActionRegistry.js';
+import { restoreParkedAccounts } from '../dockActivate.js';
 import { extractDeepLinkFromArgv } from '../utils/account/deepLinkUtils.js';
 import type { IAccountWindowManager } from '../../shared/types/window.js';
 import { getMostRecentWindow } from '../utils/account/accountWindowManager.js';
+import { revealHeldWindows } from '../utils/account/startupReveal.js';
 
 const enforceSingleInstance = (): boolean => {
   const gotTheLock = app.requestSingleInstanceLock();
@@ -21,7 +23,9 @@ const restoreFirstInstance = (_context: { accountWindowManager?: IAccountWindowM
     // Someone tried to run a second instance, we should focus our window.
     // Use getMostRecentWindow() to get the current window dynamically
     const window = getMostRecentWindow();
+    restoreParkedAccounts();
     if (window) {
+      revealHeldWindows(window);
       if (window.isMinimized()) {
         window.restore();
       }

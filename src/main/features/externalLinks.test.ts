@@ -7,6 +7,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
+import { asAccountIndex } from '../../shared/types/branded.js';
 
 // ─── Fake Window helpers ──────────────────────────────────────────────────────
 
@@ -106,7 +107,6 @@ vi.mock('../utils/account/accountWindowManager.js', () => ({
     loadURL: vi.fn().mockResolvedValue(undefined),
   }),
   getWindowForAccount: vi.fn().mockReturnValue(null),
-  getAccountIndex: vi.fn().mockReturnValue(0),
 }));
 
 vi.mock('../utils/account/accountNavigation.js', () => ({
@@ -143,6 +143,7 @@ describe('externalLinks feature', () => {
       const feature = await import('./externalLinks.js');
       feature.installExternalLinkGuards(
         win.webContents as unknown as Electron.WebContents,
+        asAccountIndex(0),
         win as unknown as Electron.BrowserWindow
       );
       expect(win.webContents.setWindowOpenHandler).toHaveBeenCalled();
@@ -154,6 +155,7 @@ describe('externalLinks feature', () => {
       const feature = await import('./externalLinks.js');
       feature.installExternalLinkGuards(
         win.webContents as unknown as Electron.WebContents,
+        asAccountIndex(0),
         win as unknown as Electron.BrowserWindow
       );
 
@@ -168,6 +170,7 @@ describe('externalLinks feature', () => {
       const feature = await import('./externalLinks.js');
       feature.installExternalLinkGuards(
         win.webContents as unknown as Electron.WebContents,
+        asAccountIndex(0),
         win as unknown as Electron.BrowserWindow
       );
 
@@ -182,6 +185,7 @@ describe('externalLinks feature', () => {
       const feature = await import('./externalLinks.js');
       feature.installExternalLinkGuards(
         win.webContents as unknown as Electron.WebContents,
+        asAccountIndex(0),
         win as unknown as Electron.BrowserWindow
       );
 
@@ -215,6 +219,7 @@ describe('externalLinks feature', () => {
       const feature = await import('./externalLinks.js');
       feature.installExternalLinkGuards(
         win.webContents as unknown as Electron.WebContents,
+        asAccountIndex(0),
         win as unknown as Electron.BrowserWindow
       );
 
@@ -252,6 +257,7 @@ describe('externalLinks feature', () => {
       const feature = await import('./externalLinks.js');
       feature.installExternalLinkGuards(
         win.webContents as unknown as Electron.WebContents,
+        asAccountIndex(0),
         win as unknown as Electron.BrowserWindow
       );
 
@@ -284,6 +290,7 @@ describe('externalLinks feature', () => {
       const feature = await import('./externalLinks.js');
       feature.installExternalLinkGuards(
         win.webContents as unknown as Electron.WebContents,
+        asAccountIndex(0),
         win as unknown as Electron.BrowserWindow
       );
 
@@ -311,6 +318,7 @@ describe('externalLinks feature', () => {
       const feature = await import('./externalLinks.js');
       feature.installExternalLinkGuards(
         win.webContents as unknown as Electron.WebContents,
+        asAccountIndex(0),
         win as unknown as Electron.BrowserWindow
       );
 
@@ -330,6 +338,7 @@ describe('externalLinks feature', () => {
       const feature = await import('./externalLinks.js');
       feature.installExternalLinkGuards(
         win.webContents as unknown as Electron.WebContents,
+        asAccountIndex(0),
         win as unknown as Electron.BrowserWindow
       );
 
@@ -361,6 +370,7 @@ describe('externalLinks feature', () => {
       const feature = await import('./externalLinks.js');
       feature.installExternalLinkGuards(
         win.webContents as unknown as Electron.WebContents,
+        asAccountIndex(0),
         win as unknown as Electron.BrowserWindow
       );
 
@@ -375,6 +385,108 @@ describe('externalLinks feature', () => {
       const preventDefault = vi.fn();
       navHandler({ preventDefault }, 'https://mail.google.com/chat/u/0/room/abc');
       expect(preventDefault).not.toHaveBeenCalled();
+    });
+  });
+
+  // ── Chat links and the account that sends them ──────────────────────────────
+
+  describe('Chat links by sending account', () => {
+    /** Installs the guards for `sender`, opens `url`, and tells whether the page may go there. */
+    const openers = {
+      'a new window': async (sender: number, url: string) => {
+        const win = makeFakeWindow('https://chat.google.com/u/0/');
+        const feature = await import('./externalLinks.js');
+        feature.installExternalLinkGuards(
+          win.webContents as unknown as Electron.WebContents,
+          asAccountIndex(sender),
+          win as unknown as Electron.BrowserWindow
+        );
+        const handler = win.webContents.setWindowOpenHandler.mock.calls[0][0];
+        return handler({ url } as Electron.HandlerDetails).action === 'allow';
+      },
+      'the same page': async (sender: number, url: string) => {
+        const win = makeFakeWindow('https://chat.google.com/u/0/');
+        const feature = await import('./externalLinks.js');
+        feature.installExternalLinkGuards(
+          win.webContents as unknown as Electron.WebContents,
+          asAccountIndex(sender),
+          win as unknown as Electron.BrowserWindow
+        );
+        const preventDefault = vi.fn();
+        win.webContents.emit('will-navigate', { preventDefault }, url);
+        return preventDefault.mock.calls.length === 0;
+      },
+    };
+
+    describe.each(Object.entries(openers))('opened in %s', (_into, open) => {
+      it.each([
+        { sender: 0, prefix: '', target: 0 },
+        { sender: 0, prefix: '/u/0', target: 0 },
+        { sender: 0, prefix: '/u/1', target: 1 },
+        { sender: 0, prefix: '/u/2', target: 2 },
+        { sender: 1, prefix: '', target: 1 },
+        { sender: 1, prefix: '/u/0', target: 1 },
+        { sender: 1, prefix: '/u/1', target: 1 },
+        { sender: 1, prefix: '/u/2', target: 1 },
+        { sender: 2, prefix: '', target: 2 },
+        { sender: 2, prefix: '/u/0', target: 2 },
+        { sender: 2, prefix: '/u/1', target: 2 },
+        { sender: 2, prefix: '/u/2', target: 2 },
+      ])(
+        'a link to "$prefix/room/abc" in account $sender ends up in account $target',
+        async ({ sender, prefix, target }) => {
+          mockHasAccount.mockReturnValue(true);
+          mockGetAccountURL.mockReturnValue('https://chat.google.com/');
+          const { createAccountWindow } = await import('../utils/account/accountWindowManager.js');
+          const url = `https://chat.google.com${prefix}/room/abc`;
+
+          expect(await open(sender, url)).toBe(target === sender);
+
+          expect(createAccountWindow).not.toHaveBeenCalled();
+          if (target === sender) {
+            expect(mockFocusAccount).not.toHaveBeenCalled();
+            expect(mockLoadAccountURL).not.toHaveBeenCalled();
+          } else {
+            expect(mockFocusAccount).toHaveBeenCalledWith(target);
+            expect(mockLoadAccountURL).toHaveBeenCalledExactlyOnceWith(
+              expect.anything(),
+              target,
+              url
+            );
+          }
+        }
+      );
+
+      it.each([0, 1])('an attachment link of account %i opens in the browser', async (sender) => {
+        const { openExternal } = await import('../utils/security/shellWrapper.js');
+        const url = 'https://chat.google.com/u/0/api/get_attachment_url?attachment=1';
+
+        expect(await open(sender, url)).toBe(false);
+
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(openExternal).toHaveBeenCalledExactlyOnceWith(url);
+        expect(mockFocusAccount).not.toHaveBeenCalled();
+        expect(mockLoadAccountURL).not.toHaveBeenCalled();
+      });
+    });
+
+    it('takes the sending account from the WebContents hook, not from the host window', async () => {
+      const { onAccountWebContentsCreated } =
+        await import('../utils/account/accountWebContentsHooks.js');
+      const host = makeFakeWindow('https://chat.google.com/u/0/');
+      const page = makeFakeWindow('https://chat.google.com/u/0/').webContents;
+      const feature = await import('./externalLinks.js');
+      feature.default(host as unknown as Electron.BrowserWindow);
+
+      vi.mocked(onAccountWebContentsCreated).mock.calls[0]?.[0]({
+        accountIndex: asAccountIndex(1),
+        webContents: page as unknown as Electron.WebContents,
+        backend: 'web-contents-view',
+      });
+      const handler = page.setWindowOpenHandler.mock.calls[0][0];
+
+      expect(handler({ url: 'https://chat.google.com/u/2/room/abc' })).toEqual({ action: 'allow' });
+      expect(mockFocusAccount).not.toHaveBeenCalled();
     });
   });
 

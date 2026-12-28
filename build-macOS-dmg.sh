@@ -68,7 +68,7 @@ while [[ $# -gt 0 ]]; do
             echo "Arguments:"
             echo "  --environment <env>   Required. Environment name (e.g., production, develop, staging)"
             echo "  --arch <arch>         Optional. Target architecture: arm64 (default) or x64"
-            echo "  --enable-code-sign    Optional. Enable macOS code signing (requires CSC_LINK env var)"
+            echo "  --enable-code-sign    Optional. Sign and notarize (requires a Developer ID certificate, APPLE_ID, APPLE_TEAM_ID and APPLE_APP_PASSWORD)"
             echo ""
             echo "Examples:"
             echo "  $0 --environment production                    # Build arm64 DMG (no signing)"
@@ -91,6 +91,16 @@ fi
 if [[ "${ARCH}" != "arm64" && "${ARCH}" != "x64" ]]; then
     print_error "Invalid --arch value: ${ARCH} (expected arm64 or x64)"
     exit 1
+fi
+
+# scripts/notarize.cjs needs these. Stop here instead of after a full build.
+if [ "${ENABLE_CODE_SIGN}" = "true" ]; then
+    for credential in APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
+        if [ -z "${!credential:-}" ]; then
+            print_error "Code signing needs ${credential} to notarize the app and the DMG"
+            exit 1
+        fi
+    done
 fi
 
 if [[ "${ARCH}" == "arm64" ]]; then
@@ -198,23 +208,30 @@ echo ""
 export BUILD_ENV="${ENVIRONMENT}"
 
 # Code signing: enabled only if --enable-code-sign flag was passed
-# hardenedRuntime and entitlements are only applied when code signing is enabled
-# to avoid Team ID mismatch (Electron Framework is pre-signed by Apple)
+# hardenedRuntime and entitlements are only applied when code signing is enabled.
+# Without it the app gets an ad-hoc seal, whose frameworks share no Team ID, and
+# credentials exported in the shell are left out.
 if [ "${ENABLE_CODE_SIGN}" = "true" ]; then
     print_success "Code signing: enabled"
     unset CSC_IDENTITY_AUTO_DISCOVERY
-    CONFIG_FILES="electron-builder.yml electron-builder.sign.yml"
+    CONFIG_FILE="electron-builder.sign.yml"
 else
     print_warning "Code signing: disabled (pass --enable-code-sign to enable)"
+    unset CSC_LINK CSC_KEY_PASSWORD CSC_NAME CSC_KEYCHAIN \
+        CSC_INSTALLER_LINK CSC_INSTALLER_KEY_PASSWORD \
+        APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD
     export CSC_IDENTITY_AUTO_DISCOVERY=false
-    CONFIG_FILES="electron-builder.yml"
+    CONFIG_FILE="electron-builder.adhoc.yml"
 fi
 
 
 echo ""
 echo "  → Starting electron-builder for macOS ${ARCH}..."
-bunx electron-builder --mac --"${ARCH}" --config ${CONFIG_FILES} --publish never
+bunx electron-builder --mac --"${ARCH}" --config "${CONFIG_FILE}" --publish never
 
+if [ "${ENABLE_CODE_SIGN}" != "true" ]; then
+    bash scripts/verify-mac-adhoc-seal.sh "${ARCH}"
+fi
 
 print_success "Packaging and DMG creation complete"
 echo ""

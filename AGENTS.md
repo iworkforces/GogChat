@@ -84,7 +84,7 @@ Hotspots (>400 prod lines): `accountViewManager.ts` (805), `accountWindowManager
 - Hand-edit or stage `generated/featurePlan.ts`. Runtime feature registration.
 - Flip default account backend without measured evidence + explicit decision.
 - WCV `hostWindow.loadURL`. `loadURL` over Google auth. `peekAccountWindowManager()` constructing a singleton.
-- Pressure-dehydrate account-0. Dense `0..count-1` instead of `listAccountIndices()`.
+- Park account-0 from the idle timer or when the main window closes. Dense `0..count-1` instead of `listAccountIndices()`.
 - Sample WCV host-only WebContents. Call document-load / `account-0-ready` first paint or first interaction.
 - Export metrics from `runDevPostDeferred`. Memory units other than **MB**.
 - Raise `mainBundleSize` to “fix” CI. Package bytes ≠ startup win.
@@ -98,7 +98,7 @@ Hotspots (>400 prod lines): `accountViewManager.ts` (805), `accountWindowManager
 
 - Build-time `FeatureSpec[]` → topo-batched `FEATURE_PLAN`. Dynamic `import()` in specs (except `userAgent` static in `ui.spec.ts`).
 - Dual backends behind `IAccountWindowManager`. Partitions `persist:account-N`.
-- Notification stack: preload bridge → IPC validate → `nativeNotification`; OS permission in `notificationAccess` on `ready-to-show`.
+- Notification stack: preload bridge → IPC validate → `nativeNotification`; OS permission in `notificationAccess` when account 0's window (or the WCV host) is first shown.
 - Shutdown: 2s/stage, 8s overall; diagnostics + About/Update destroyers are dynamic imports (bundle budget).
 - Release set = both mac DMGs **and** both Windows NSIS installers, each with one unsigned JSON sidecar. Candidate tag `v3.21.4`. Sidecars are metadata, not attestations or packaged-runtime proof.
 
@@ -123,7 +123,6 @@ node scripts/check-perf-budget.js performance-metrics.json
 
 ## NOTES
 
-- `tsc -b` emits into `lib/` and **overwrites** the Rsbuild bundle — measure `mainBundleSize` only after `build:prod`.
 - CI is unauthenticated. Authenticated first-interaction is `scripts/release-auth-readiness-benchmark.js`.
 - `mac/` is docs-only. Plans under `docs/plans/` have stale checkboxes; product is 3.21.4 on `develop`.
 - Evidence classes (do not substitute): source-unit ≠ built-CJS ≠ packaged-presence ≠ packaged-runtime ≠ headless ≠ workflow.

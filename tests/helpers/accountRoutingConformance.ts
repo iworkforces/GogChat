@@ -75,7 +75,7 @@ export const INTENTIONAL_BACKEND_DIFFERENCES: readonly IntentionalBackendDiffere
   },
   {
     id: 'account-0-dehydrate',
-    browserWindow: 'idle/pressure skip account 0; public dehydrateAccount(0) still destroys if invoked',
+    browserWindow: 'the idle timer and closing the main window skip account 0; public dehydrateAccount(0) still destroys if invoked',
     webContentsView: 'dehydrateAccount(0) is a no-op',
   },
   {

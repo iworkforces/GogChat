@@ -7,28 +7,16 @@
 
 import log from 'electron-log';
 import { session } from 'electron';
-import type Store from 'electron-store';
 import { getSummary as getFeatureSummary } from '../utils/lifecycle/featureRunner.js';
 import { getIconCache } from '../utils/platform/iconCache.js';
-import { getStore } from '../config.js';
-import type { CachedStore } from '../utils/config/configCache.js';
 import { getRateLimiter } from '../utils/ipc/rateLimiter.js';
 import { getDeduplicator } from '../utils/ipc/ipcDeduplicator.js';
 import { toPartition, type AccountIndex } from '../../shared/types/branded.js';
-import type { StoreType } from '../../shared/types/config.js';
-import { asType } from '../../shared/typeUtils.js';
 
 export type ShutdownDiagnosticsOptions = {
   /** Snapshot taken before {@link destroyAccountWindowManager}. Never recreate the manager. */
   accountIndices?: readonly AccountIndex[];
 };
-
-/**
- * Type guard to check if a store has cache enabled
- */
-function isCachedStore(store: Store<StoreType>): store is CachedStore<StoreType> {
-  return typeof asType<CachedStore<StoreType>>(store).getCacheStats === 'function';
-}
 
 /**
  * Log comprehensive cache statistics on app quit.
@@ -50,26 +38,6 @@ export async function logShutdownDiagnostics(
     log.info(
       `[Main]   Average accesses per icon: ${iconStats.size > 0 ? (iconStats.totalAccesses / iconStats.size).toFixed(2) : '0'}`
     );
-
-    // Config Cache Statistics
-    try {
-      const storeInstance = getStore();
-      if (isCachedStore(storeInstance)) {
-        const configStats = storeInstance.getCacheStats();
-        const hitRate = parseFloat(configStats.hitRate.replace('%', ''));
-
-        log.info('[Main] --- Config Cache Statistics ---');
-        log.info(`[Main]   Cache hits: ${configStats.hits}`);
-        log.info(`[Main]   Cache misses: ${configStats.misses}`);
-        log.info(`[Main]   Cache writes: ${configStats.writes}`);
-        log.info(`[Main]   Hit rate: ${configStats.hitRate}`);
-        log.info(
-          `[Main]   Performance: ${hitRate > 80 ? 'Excellent' : hitRate > 60 ? 'Good' : 'Poor'}`
-        );
-      }
-    } catch {
-      log.debug('[Main] Store not initialized or cache disabled');
-    }
 
     // IPC Deduplicator Statistics
     try {

@@ -35,15 +35,6 @@ export const DEFERRED_FEATURES = [
     },
   },
   {
-    name: 'bootstrapPromotion',
-    phase: 'deferred',
-    description: 'Bootstrap window promotion after first login',
-    init: async () => {
-      const module = await import('../features/bootstrapPromotion.js');
-      module.default();
-    },
-  },
-  {
     name: 'windowState',
     phase: 'deferred',
     dependencies: ['singleInstance', 'deepLinkHandler', 'bootstrapPromotion'],
@@ -62,9 +53,9 @@ export const DEFERRED_FEATURES = [
     phase: 'deferred',
     platforms: [SUPPORTED_PLATFORM_NAMES.macOS],
     description: 'Auto-launch on system startup',
-    init: async (context) => {
+    init: async () => {
       const module = await import('../features/openAtLogin.js');
-      module.default(context);
+      module.default();
     },
   },
   {
@@ -167,6 +158,20 @@ export const DEFERRED_FEATURES = [
     },
   },
   {
+    name: 'rendererRecovery',
+    phase: 'deferred',
+    description: 'Reload crashed account pages and offer a way out of frozen ones',
+    init: async ({ accountWindowManager }) => {
+      if (!accountWindowManager) return;
+      const module = await import('../features/rendererRecovery.js');
+      module.default(accountWindowManager);
+    },
+    cleanup: async () => {
+      const module = await import('../features/rendererRecovery.js');
+      module.cleanupRendererRecovery();
+    },
+  },
+  {
     name: 'contextMenu',
     phase: 'deferred',
     description: 'Right-click context menu',
@@ -178,21 +183,19 @@ export const DEFERRED_FEATURES = [
       }
     },
   },
-  // Network: connectivity monitoring
+  // Network: answers for the offline page. What opens that page is `onFailedAccountLoad`.
   {
     name: 'inOnline',
     phase: 'deferred',
-    description: 'Internet connectivity monitoring',
+    description: 'Connectivity checks of the offline page',
     ipcChannels: {
       listen: [IPC_CHANNELS.CHECK_IF_ONLINE],
       emit: [IPC_CHANNELS.ONLINE_STATUS],
     },
-    init: async ({ accountWindowManager, callbacks }) => {
-      if (!accountWindowManager) return;
+    init: async ({ callbacks }) => {
       const module = await import('../features/inOnline.js');
       module.default();
-      const dispose = module.scheduleInitialConnectivity(accountWindowManager);
-      callbacks?.registerCleanupTask('inOnline', dispose);
+      callbacks?.registerCleanupTask('inOnline', module.cleanupConnectivityHandler);
     },
   },
   // Telemetry: after shell UI batch (appMenu) so CDP does not race first paint path

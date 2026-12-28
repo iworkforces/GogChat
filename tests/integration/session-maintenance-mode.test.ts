@@ -5,8 +5,8 @@
  * demand under a shifted clock with `session.fromPartition` spied for that one
  * synchronous call, and a quit/relaunch of the same profile proves the saved
  * selection. Conservative mode must suppress periodic HTTP-cache and
- * service-worker clearing while code-cache trimming and memory-pressure
- * dehydration stay active.
+ * service-worker clearing while code-cache trimming stays active. Only accounts
+ * that have been put away are cleared, and each step once per idle period.
  */
 
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
@@ -39,8 +39,8 @@ const HARNESS_URL = pathToFileURL(
 const MINUTE_MS = 60_000;
 const HTTP_BAND_MS = 121 * MINUTE_MS;
 const SERVICE_WORKER_BAND_MS = 361 * MINUTE_MS;
-const PRESSURE_BAND_MS = 362 * MINUTE_MS;
 const SPARSE_ACCOUNTS = [2, 5];
+const SPARSE_PARTITIONS = SPARSE_ACCOUNTS.map((index) => `persist:account-${index}`);
 
 const MODE_ITEM = ['Preferences', 'Session Maintenance'] as const;
 const DEFAULT_LABEL = 'Default';
@@ -56,8 +56,7 @@ interface TickCalls {
 
 interface AccountSnapshot {
   indices: number[];
-  dehydrated: number[];
-  bootstrap: number[];
+  visible: number[];
   backends: string[];
 }
 
@@ -109,27 +108,50 @@ function accounts(app: LaunchedElectronApp): Promise<AccountSnapshot> {
     const manager = (
       Reflect.get(globalThis, '__gogchatGetAccountWindowManager') as () => {
         listAccountIndices: () => number[];
-        isDehydrated: (index: number) => boolean;
-        getBootstrapAccounts: () => number[];
+        isAccountVisible: (index: number) => boolean;
         enumerateAccountWebContents: () => Array<{ backend: string }>;
       }
     )();
     const indices = manager.listAccountIndices();
     return {
       indices,
-      dehydrated: indices.filter((index) => manager.isDehydrated(index)),
-      bootstrap: manager.getBootstrapAccounts(),
+      visible: indices.filter((index) => manager.isAccountVisible(index)),
       backends: [...new Set(manager.enumerateAccountWebContents().map((entry) => entry.backend))],
     };
   });
 }
 
-/** Partitions a tick may touch: tracked, non-bootstrap accounts. */
-function eligible(snapshot: AccountSnapshot): string[] {
-  return snapshot.indices
-    .filter((index) => !snapshot.bootstrap.includes(index))
-    .map((index) => `persist:account-${index}`)
-    .sort();
+/** Bring both accounts to the front, which ends their idle period. */
+function showAccounts(app: LaunchedElectronApp): Promise<void> {
+  return app.evaluate((_electron, indices) => {
+    const manager = (
+      Reflect.get(globalThis, '__gogchatGetAccountWindowManager') as () => {
+        focusAccount: (index: number) => void;
+      }
+    )();
+    for (const index of indices) manager.focusAccount(index);
+  }, SPARSE_ACCOUNTS);
+}
+
+/** Put both accounts away: parked on the BrowserWindow backend, behind account 0 on the other. */
+function putAccountsAway(app: LaunchedElectronApp, backend: Backend): Promise<void> {
+  return app.evaluate(
+    (_electron, request) => {
+      const manager = (
+        Reflect.get(globalThis, '__gogchatGetAccountWindowManager') as () => {
+          clearBootstrap: (index: number) => void;
+          dehydrateAccount: (index: number) => void;
+          focusAccount: (index: number) => void;
+        }
+      )();
+      for (const index of request.indices) {
+        manager.clearBootstrap(index);
+        if (request.backend === 'browser-window') manager.dehydrateAccount(index);
+      }
+      manager.focusAccount(0);
+    },
+    { indices: SPARSE_ACCOUNTS, backend }
+  );
 }
 
 /** Run one maintenance tick with the clock shifted by `offsetMs` and the three clear calls recorded. */
@@ -163,19 +185,6 @@ function runTick(app: LaunchedElectronApp, offsetMs: number): Promise<TickCalls>
     calls.http.sort();
     calls.serviceWorker.sort();
     return calls;
-  }, offsetMs);
-}
-
-/** Emit the macOS memory-pressure event with the clock shifted so every tracked account is idle. */
-function emitPressure(app: LaunchedElectronApp, offsetMs: number): Promise<void> {
-  return app.evaluate(({ app: electronApp }, shift) => {
-    const originalNow = Date.now;
-    Date.now = () => originalNow() + shift;
-    try {
-      (electronApp as unknown as NodeJS.EventEmitter).emit('memory-pressure');
-    } finally {
-      Date.now = originalNow;
-    }
   }, offsetMs);
 }
 
@@ -220,7 +229,7 @@ const BACKENDS: readonly Backend[] = ['browser-window', 'web-contents-view'];
 
 for (const backend of BACKENDS) {
   test.describe(`session maintenance mode (${backend})`, () => {
-    test('applies the native choice live, keeps it across restart, and keeps pressure handling', async () => {
+    test('applies the native choice live and keeps it across restart', async () => {
       test.setTimeout(240_000);
       const userData = await realpath(
         await mkdtemp(path.join(tmpdir(), `gogchat-maintenance-${backend}-`))
@@ -247,51 +256,41 @@ for (const backend of BACKENDS) {
         await waitForMaintenance(app);
         await createSparseAccounts(app);
 
-        const snapshot = await accounts(app);
-        expect(snapshot.backends).toEqual([backend]);
-        expect(snapshot.indices).toEqual(expect.arrayContaining([0, ...SPARSE_ACCOUNTS]));
-        const partitions = eligible(snapshot);
-        expect(partitions).toEqual(
-          expect.arrayContaining(SPARSE_ACCOUNTS.map((index) => `persist:account-${index}`))
-        );
-
         // An older store that predates the setting shows the existing behavior.
         expect(await radioState(app)).toEqual({ default: true, conservative: false });
 
-        // Default mode: the HTTP-cache band, then the service-worker band, as before.
-        const httpBand = await runTick(app, HTTP_BAND_MS);
-        expect(httpBand).toEqual({ code: partitions, http: partitions, serviceWorker: [] });
-        const workerBand = await runTick(app, SERVICE_WORKER_BAND_MS);
-        expect(workerBand).toEqual({
-          code: partitions,
-          http: partitions,
-          serviceWorker: partitions,
+        // An account on screen is in use, however long ago it was last touched.
+        await showAccounts(app);
+        const open = await accounts(app);
+        expect(open.backends).toEqual([backend]);
+        expect(open.indices).toEqual(expect.arrayContaining([0, ...SPARSE_ACCOUNTS]));
+        expect(open.visible).toContain(5);
+        const whileOpen = await runTick(app, SERVICE_WORKER_BAND_MS);
+        expect(Object.values(whileOpen).flat()).not.toContain('persist:account-5');
+
+        // Put away: each step runs once per idle period, and account 0 is never touched.
+        const workers = backend === 'browser-window' ? SPARSE_PARTITIONS : [];
+        await showAccounts(app);
+        await putAccountsAway(app, backend);
+        expect(await runTick(app, HTTP_BAND_MS)).toEqual({
+          code: SPARSE_PARTITIONS,
+          http: SPARSE_PARTITIONS,
+          serviceWorker: [],
+        });
+        expect(await runTick(app, HTTP_BAND_MS)).toEqual({ code: [], http: [], serviceWorker: [] });
+        expect(await runTick(app, SERVICE_WORKER_BAND_MS)).toEqual({
+          code: [],
+          http: [],
+          serviceWorker: workers,
         });
 
         // Choosing Conservative from the native menu applies on the next tick, no restart.
         await chooseMode(app, CONSERVATIVE_LABEL);
         expect((await radioState(app))?.conservative).toBe(true);
-        expect(await runTick(app, SERVICE_WORKER_BAND_MS)).toEqual({
-          code: partitions,
-          http: [],
-          serviceWorker: [],
-        });
-
-        // Pressure handling stays armed: idle non-zero accounts dehydrate, account 0 never does.
-        await emitPressure(app, PRESSURE_BAND_MS);
-        const afterPressure = await accounts(app);
-        expect(afterPressure.dehydrated).toEqual(
-          afterPressure.indices.filter(
-            (index) => index !== 0 && !afterPressure.bootstrap.includes(index)
-          )
-        );
-        expect(afterPressure.dehydrated).toEqual(expect.arrayContaining(SPARSE_ACCOUNTS));
-        expect(afterPressure.dehydrated).not.toContain(0);
-        expect(await runTick(app, PRESSURE_BAND_MS)).toEqual({
-          code: partitions,
-          http: [],
-          serviceWorker: [],
-        });
+        await showAccounts(app);
+        await putAccountsAway(app, backend);
+        const codeOnly = { code: SPARSE_PARTITIONS, http: [], serviceWorker: [] };
+        expect(await runTick(app, SERVICE_WORKER_BAND_MS)).toEqual(codeOnly);
 
         // Same profile, new process: the saved selection and the policy are restored.
         const profileDir = await activeUserDataDir(app);
@@ -300,21 +299,16 @@ for (const backend of BACKENDS) {
         await waitForMaintenance(app);
         expect(await radioState(app)).toEqual({ default: false, conservative: true });
         await createSparseAccounts(app);
-        const restored = await accounts(app);
-        expect(restored.backends).toEqual([backend]);
-        const restoredPartitions = eligible(restored);
-        expect(await runTick(app, SERVICE_WORKER_BAND_MS)).toEqual({
-          code: restoredPartitions,
-          http: [],
-          serviceWorker: [],
-        });
+        expect((await accounts(app)).backends).toEqual([backend]);
+        await putAccountsAway(app, backend);
+        expect(await runTick(app, SERVICE_WORKER_BAND_MS)).toEqual(codeOnly);
 
-        // Back to Default, still without a restart.
+        // Back to Default, still without a restart: the steps that were skipped are due.
         await chooseMode(app, DEFAULT_LABEL);
         expect(await runTick(app, SERVICE_WORKER_BAND_MS)).toEqual({
-          code: restoredPartitions,
-          http: restoredPartitions,
-          serviceWorker: restoredPartitions,
+          code: [],
+          http: SPARSE_PARTITIONS,
+          serviceWorker: workers,
         });
       } finally {
         if (app) {

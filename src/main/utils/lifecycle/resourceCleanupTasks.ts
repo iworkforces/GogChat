@@ -1,5 +1,5 @@
 import type { CleanupTask, GlobalCleanupCallback, CleanupRunContext } from './cleanupTypes.js';
-import { toErrorMessage } from './errorUtils.js';
+import { sanitizeLogError } from '../../../shared/logSanitizer.js';
 
 export async function run(
   tasks: readonly CleanupTask[],
@@ -14,9 +14,9 @@ export async function run(
       await task.cleanup();
     } catch (error: unknown) {
       if (task.critical) {
-        log.error(`Critical cleanup task failed: ${task.name}`, toErrorMessage(error));
+        log.error(`Critical cleanup task failed: ${task.name}`, sanitizeLogError(error));
       } else {
-        log.debug(`Cleanup task failed: ${task.name}`, toErrorMessage(error));
+        log.warn(`Cleanup task failed: ${task.name}`, sanitizeLogError(error));
       }
     }
   }
@@ -28,7 +28,7 @@ export async function run(
         await cleanup();
         log.debug(`${label} cleaned up`);
       } catch (error: unknown) {
-        log.debug(`Failed to cleanup ${label}:`, toErrorMessage(error));
+        log.warn(`Failed to cleanup ${label}:`, sanitizeLogError(error));
       }
     }
   }

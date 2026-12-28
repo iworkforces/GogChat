@@ -15,6 +15,17 @@ export const UI_FEATURES = [
     description: 'Custom User-Agent override',
     init: () => overrideUserAgent(),
   },
+  // Subscribes to the pages of all accounts, so it runs before account 0 is created.
+  {
+    name: 'bootstrapPromotion',
+    phase: 'critical',
+    required: false,
+    description: 'End of each sign-in of an account',
+    init: async () => {
+      const module = await import('../features/bootstrapPromotion.js');
+      module.default();
+    },
+  },
   {
     name: 'singleInstance',
     phase: 'ui',

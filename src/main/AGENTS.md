@@ -6,12 +6,12 @@
 
 ## Entry and startup
 
-- `index.ts` must stay thin. It wires the top-level sequence only: V8 heap cap (`GOGCHAT_V8_HEAP_CAP_MB`, default 512), `app-start` mark, single-instance lock, deep-link listener, `registerAppReady`, shutdown handler, `app.setAppUserModelId`, and macOS `activate` restore.
+- `index.ts` must stay thin. It wires the top-level sequence only: log levels (`configureLogging`; an installed app writes `info` and above to `main.log`, a development run also `debug`), V8 heap cap (`GOGCHAT_V8_HEAP_CAP_MB`, default 512), `app-start` mark, single-instance lock, deep-link listener, `registerAppReady`, shutdown handler, `app.setAppUserModelId`, and the macOS `activate` and `did-become-active` handlers (`dockActivate.ts`).
 - `initializers/registerAppReady.ts` owns `app.whenReady()` work.
 - Startup order (do not invent a pre-ready certificate-pinning step — custom pinning was removed):
   1. Pre-ready V8 heap + single-instance + deep links.
-  2. Ready: error handler → security phase (`reportExceptions`, `mediaPermissions` fire-and-forget TCC) ∥ global cleanups → critical (`userAgent`) ∥ store init → optional Google preconnect (`GOGCHAT_DISABLE_PRECONNECT=1` kills it) → account-0 bootstrap → arm finalizer / document-load markers → UI phase → `setImmediate` **dynamic-imports** `cacheWarmer` (icons + `runDeferredPhase`) so cacheWarmer+configProfiler stay out of `lib/main/index.js` (100KB mainBundleSize); `cdpTelemetry` after `appMenu`.
-- After account-0 window creation, `registerAppReady` arms `performanceFinalizer` and marks `account-0-content-loaded` on **account-0 WebContents** `did-finish-load` via `getAccountWebContents(0)` (not WCV host-only; document load, not first paint/interaction). Hard `did-fail-load` is logged only; finalizer timeout still invalidates incomplete captures.
+  2. Ready: error handler → security phase (`reportExceptions`, `mediaPermissions` fire-and-forget TCC) ∥ global cleanups → critical (`userAgent`, `bootstrapPromotion`) ∥ store init → `prepareAccountBackend` (loads `accountViewManager` only when `app.useWebContentsView` is on) → optional Google preconnect (`GOGCHAT_DISABLE_PRECONNECT=1` kills it) → account-0 bootstrap → arm finalizer / document-load markers → retained accounts → reveal (`utils/account/startupReveal.ts`) → UI phase → `setImmediate` **dynamic-imports** `cacheWarmer` (icons + `runDeferredPhase`) so cacheWarmer+configProfiler stay out of `lib/main/index.js` (100KB mainBundleSize); `cdpTelemetry` after `appMenu`.
+- After account-0 window creation, `registerAppReady` arms `performanceFinalizer` and marks `account-0-content-loaded` on **account-0 WebContents** via `getAccountWebContents(0)` (not WCV host-only; document load, not first paint/interaction) once a document with an HTTP status from 200 to 399 has finished. Hard `did-fail-load` does not end the capture; the finalizer timeout invalidates a run without a good document.
 - Feature specs live in `initializers/{security,ui,deferred}.spec.ts`; generated plan lives in `generated/featurePlan.ts` and must not be hand-edited.
 - Window factory (`windowWrapper.ts`) uses shared `createAccountWebPreferences`: `contextIsolation` / `sandbox` / `nodeIntegration: false` / `webSecurity: true`; account-0 disables background throttling for badge/notification reliability; accounts 1+ enable it.
 
@@ -26,16 +26,16 @@
 | IPC helpers                | `utils/ipc/`       | `utils/ipc/AGENTS.md`       |
 | Security utilities         | `utils/security/`  | `utils/security/AGENTS.md`  |
 | Platform/menu/badges       | `utils/platform/`  | `utils/platform/AGENTS.md`  |
-| Config cache/schema access | `utils/config/`    | `utils/config/AGENTS.md`    |
+| Settings schema/opening    | `utils/config/`    | `utils/config/AGENTS.md`    |
 
 ## Main-process rules
 
 - BrowserWindow/webPreferences defaults must remain `contextIsolation: true`, `sandbox: true`, `nodeIntegration: false`.
 - Do not import from `src/preload`; communicate through typed shared contracts and IPC.
 - Never log credentials, OAuth tokens, cookies, or full Google auth URLs; strip or validate first.
-- Logs never carry a URL beyond `scheme://host`, nor free text that may embed one (renderer console text, `did-fail-load` descriptions, Error message/stack/cause). Use `sanitizeLogUrl()` for a URL you must show, `sanitizeLogError()` where a call needs an Error argument (a fresh `[redacted]` Error; the input is never inspected), and otherwise omit the tail and keep the scope, account index, and step. Navigation, validators, and auth-page checks keep receiving the original or validated URL; only the logged text changes. Tests capture the `electron-log` calls (see `tests/mocks/logCapture.ts`), not a log file.
+- Logs never carry a URL beyond `scheme://host`, nor free text that may embed one (renderer console text, `did-fail-load` descriptions, Error message/stack/cause). Use `sanitizeLogUrl()` for a URL you must show, `sanitizeLogError()` where a call needs an Error argument (a fresh `[redacted]` Error; the input is never inspected), `describeError()` where the log has to name the kind of failure (class and code only), and otherwise omit the tail and keep the scope, account index, and step. Navigation, validators, and auth-page checks keep receiving the original or validated URL; only the logged text changes. Tests capture the `electron-log` calls (see `tests/mocks/logCapture.ts`), not a log file.
 - Do not add raw timers/listeners in main. Use tracked helpers from `utils/lifecycle/resourceCleanup.ts`.
-- macOS notification **authorization** is `utils/security/notificationAccess.ts` (`ready-to-show` + `{ parentWindow }`). Presentation/labels/focus live in `utils/platform/`. Do not re-document flag semantics here.
+- macOS notification **authorization** is `utils/security/notificationAccess.ts` (asked when account 0's window or the WCV host is first shown, with `{ parentWindow }`). Presentation/labels/focus live in `utils/platform/`. Do not re-document flag semantics here.
 - Keep typed errors and `{ cause }`; use shared `ErrorCode` when crossing module boundaries.
 
 ## Common workflows

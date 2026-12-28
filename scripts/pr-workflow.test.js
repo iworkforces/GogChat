@@ -95,6 +95,17 @@ describe('PR check workflow contract', () => {
     expect(job).not.toMatch(/GOOGLE|gogchat-auth|client_secret|refresh_token/i);
   });
 
+  it('fails the coverage step with the status of Vitest while tee keeps the log', () => {
+    const job = workflowJob(readPrWorkflow(), 'check');
+    const step = job.split(/(?=^ {6}- )/m).find((body) => body.includes(LITERAL.coverage));
+
+    expect(step).toContain('| tee coverage-output.txt');
+    expect(step, 'the coverage pipe hides a failed Vitest run').toMatch(
+      /^ +shell: bash$|^ +set -o pipefail$/m
+    );
+    expect(step).not.toMatch(/continue-on-error|\|\| true/);
+  });
+
   it('uploads metrics and log evidence even when a later gate fails', () => {
     const job = workflowJob(readPrWorkflow(), 'check');
     const uploadAt = job.indexOf('if: always()');

@@ -7,8 +7,8 @@
  * import it statically.
  *
  * Malformed entries fall back to the factory defaults at read time.
- * `configSchema.ts` stays loose: a schema violation makes electron-store
- * clear the whole encrypted config.
+ * `configSchema.ts` stays loose: a schema violation makes the next launch
+ * set the whole settings file aside and start with defaults.
  *
  * @module accountWindowsStore
  */
@@ -23,6 +23,7 @@ import { asType } from '../../../shared/typeUtils.js';
 import { asAccountIndex } from '../../../shared/types/branded.js';
 import type { AccountIndex } from '../../../shared/types/branded.js';
 import type { AccountWindowState, AccountWindowsMap } from '../../../shared/types/window.js';
+import { areWindowsHeld } from './startupReveal.js';
 
 /** Matches `configSchema.ts` window / accountWindows defaults. */
 const FACTORY_WIDTH = 800;
@@ -54,6 +55,10 @@ export interface CapturedAccountWindow {
 
 let accountWindowsWriteQueue: Promise<void> = Promise.resolve();
 const watchedWindows = new Map<BrowserWindow, WatchedWindow>();
+/** Saved maximize or full screen that a window has not taken on yet, see {@link enlargeOn}. */
+const waitingStates = new WeakMap<BrowserWindow, AccountWindowState>();
+/** True after a failed copy of the legacy `window` value. */
+let legacyCopyPending = false;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -169,6 +174,17 @@ export function readAccountWindowState(accountIndex: AccountIndex): AccountWindo
   return copyState(entry);
 }
 
+function isOrWillBeMaximized(window: BrowserWindow): boolean {
+  return window.isMaximized() === true || waitingStates.get(window)?.isMaximized === true;
+}
+
+function isOrWillBeFullScreen(window: BrowserWindow): boolean {
+  return (
+    (typeof window.isFullScreen === 'function' && window.isFullScreen()) ||
+    waitingStates.get(window)?.isFullScreen === true
+  );
+}
+
 function boundsOf(window: BrowserWindow): { x: number; y: number; width: number; height: number } {
   if (typeof window.getNormalBounds === 'function') {
     return window.getNormalBounds();
@@ -178,6 +194,7 @@ function boundsOf(window: BrowserWindow): { x: number; y: number; width: number;
 
 /**
  * Normal bounds (not the maximized screen rect) plus the maximized flag.
+ * A window that waits for its first show reports the state it will get then.
  * Returns `null` when the live numbers cannot be persisted.
  */
 export function readNormalBounds(window: BrowserWindow): AccountWindowState | null {
@@ -185,9 +202,9 @@ export function readNormalBounds(window: BrowserWindow): AccountWindowState | nu
     const raw = boundsOf(window);
     const state: AccountWindowState = {
       bounds: { x: raw.x, y: raw.y, width: raw.width, height: raw.height },
-      isMaximized: window.isMaximized() === true,
+      isMaximized: isOrWillBeMaximized(window),
     };
-    if (typeof window.isFullScreen === 'function' && window.isFullScreen()) {
+    if (isOrWillBeFullScreen(window)) {
       state.isFullScreen = true;
     }
     return isAccountWindowState(state) ? state : null;
@@ -226,9 +243,9 @@ export function captureAccountWindowSnapshot(window: BrowserWindow): CapturedAcc
       width: isPositiveSize(raw.width) ? raw.width : FACTORY_WIDTH,
       height: isPositiveSize(raw.height) ? raw.height : FACTORY_HEIGHT,
     },
-    isMaximized: window.isMaximized() === true,
+    isMaximized: isOrWillBeMaximized(window),
   };
-  if (typeof window.isFullScreen === 'function' && window.isFullScreen()) {
+  if (isOrWillBeFullScreen(window)) {
     fallback.isFullScreen = true;
   }
   return fallback;
@@ -239,6 +256,8 @@ export function persistAccountWindowState(
   state: unknown
 ): Promise<void> {
   if (!isAccountWindowState(state)) return Promise.resolve();
+  // A saved account 0 would make the next launch skip the copy.
+  if (legacyCopyPending && accountIndex === 0) return Promise.resolve();
   const snapshot = copyState(state);
   return updateAccountWindows((current) => ({
     ...current,
@@ -257,16 +276,19 @@ export function deleteAccountWindowState(accountIndex: AccountIndex): Promise<vo
 /**
  * Copy the legacy `window` value onto account 0 when that entry is missing
  * or invalid. A valid account-0 entry is left untouched, including on repeat
- * calls. Does not run from a getter.
+ * calls. Does not run from a getter. After a failed write account 0 is not
+ * saved, so that the next launch copies the legacy value.
  */
-export function migrateLegacyWindowToAccountZero(): Promise<void> {
+export async function migrateLegacyWindowToAccountZero(): Promise<void> {
   const accountZero = asAccountIndex(0);
-  return updateAccountWindows((current) => {
+  legacyCopyPending = true;
+  await updateAccountWindows((current) => {
     if (isAccountWindowState(current[accountZero])) return current;
     const legacy = configGet('window');
     if (!isAccountWindowState(legacy)) return current;
     return { ...current, [accountZero]: copyState(legacy) };
   });
+  legacyCopyPending = false;
 }
 
 interface WorkArea {
@@ -315,12 +337,41 @@ function clampOntoADisplay(bounds: WorkArea): WorkArea {
   }
 }
 
+/** Fullscreen wins over maximize. On macOS both show the window. */
+function enlarge(window: BrowserWindow, state: AccountWindowState): void {
+  if (state.isFullScreen === true && typeof window.setFullScreen === 'function') {
+    window.setFullScreen(true);
+  } else if (state.isMaximized) {
+    window.maximize();
+  }
+}
+
+/**
+ * Leave maximize or full screen to the next `event`. Until then `state` counts as the state of
+ * the window, so call this before anything moves it: the move saves the window at once.
+ */
+export function enlargeOn(
+  event: 'show' | 'focus',
+  window: BrowserWindow,
+  state: AccountWindowState
+): void {
+  waitingStates.set(window, state);
+  const onEvent = (): void => {
+    waitingStates.delete(window);
+    enlarge(window, state);
+  };
+  if (event === 'show') window.once('show', onEvent);
+  else window.once('focus', onEvent);
+}
+
 /**
  * Place `window` on its saved normal bounds, then maximize or fullscreen.
  * `setBounds` before `maximize` is what makes a later unmaximize return
  * to those normal bounds. Null coordinates center at the saved size.
- * Fullscreen wins over maximize. No-op when the account has no saved entry.
- * Call before the first show.
+ * No-op when the account has no saved entry. Call before the first show.
+ * A hidden launch leaves maximize and fullscreen to that first show. Any other time, fullscreen of
+ * an account other than 0 waits for its first focus: macOS moves the focus along, and a restored
+ * account must not take it from account 0.
  */
 export function applyAccountWindowState(window: BrowserWindow, accountIndex: AccountIndex): void {
   if (window.isDestroyed()) return;
@@ -329,19 +380,18 @@ export function applyAccountWindowState(window: BrowserWindow, accountIndex: Acc
   const width = Math.round(state.bounds.width);
   const height = Math.round(state.bounds.height);
   const { x, y } = state.bounds;
+  const isFullScreen = state.isFullScreen === true;
+  const waitsForShow = areWindowsHeld() && (state.isMaximized || isFullScreen);
+  const waitsForFocus = !waitsForShow && isFullScreen && accountIndex !== 0;
+  if (waitsForShow) enlargeOn('show', window, state);
+  if (waitsForFocus) enlargeOn('focus', window, state);
   if (x === null || y === null) {
     window.setSize(width, height);
     window.center();
   } else {
     window.setBounds(clampOntoADisplay({ x: Math.round(x), y: Math.round(y), width, height }));
   }
-  if (state.isFullScreen === true && typeof window.setFullScreen === 'function') {
-    window.setFullScreen(true);
-    return;
-  }
-  if (state.isMaximized) {
-    window.maximize();
-  }
+  if (!waitsForShow && !waitsForFocus) enlarge(window, state);
 }
 
 function createThrottle(wait: number, fn: () => void): Throttle {
@@ -474,6 +524,7 @@ export async function resetAccountWindowsStoreForTests(): Promise<void> {
   detachAllAccountWindowListeners();
   await accountWindowsWriteQueue;
   accountWindowsWriteQueue = Promise.resolve();
+  legacyCopyPending = false;
 }
 
 /**
@@ -483,6 +534,7 @@ export async function resetAccountWindowsStoreForTests(): Promise<void> {
 export function accountWindowApi(): {
   migrate: () => Promise<void>;
   apply: (window: BrowserWindow, accountIndex: AccountIndex) => void;
+  enlargeOn: (event: 'show' | 'focus', window: BrowserWindow, state: AccountWindowState) => void;
   watch: (window: BrowserWindow, accountIndex: AccountIndex) => void;
   unwatch: (window: BrowserWindow) => void;
   read: (accountIndex: AccountIndex) => AccountWindowState | null;
@@ -497,6 +549,7 @@ export function accountWindowApi(): {
   return {
     migrate: migrateLegacyWindowToAccountZero,
     apply: applyAccountWindowState,
+    enlargeOn,
     watch: watchAccountWindow,
     unwatch: unwatchAccountWindow,
     read: readAccountWindowState,

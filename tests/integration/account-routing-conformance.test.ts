@@ -62,6 +62,7 @@ test('routing conformance matrix covers both account backends', async ({ electro
         getMostRecentWindow: () => Electron.BrowserWindow | null;
         destroyAll: () => void;
       };
+      __gogchatLoadAccountViewBackend?: () => Promise<void>;
       __gogchatCreateAccountViewManager?: (factory?: {
         createWindow: (url: string, partition: string) => Electron.BrowserWindow;
       }) => {
@@ -80,6 +81,8 @@ test('routing conformance matrix covers both account backends', async ({ electro
       };
     };
 
+    // The default launch never loads the WebContentsView module.
+    await g.__gogchatLoadAccountViewBackend?.();
     const createBw = g.__gogchatCreateAccountWindowManager;
     const createWcv = g.__gogchatCreateAccountViewManager;
     if (!createBw || !createWcv) {

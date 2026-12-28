@@ -15,6 +15,7 @@ export class MockBrowserWindow extends EventEmitter {
   private static nextId = 1;
   private static windows: MockBrowserWindow[] = [];
   private visible = true;
+  private focused = false;
   private maximized = false;
   private minimized = false;
   private fullScreen = false;
@@ -76,6 +77,10 @@ export class MockBrowserWindow extends EventEmitter {
     return this.visible;
   }
 
+  isFocused(): boolean {
+    return this.focused;
+  }
+
   isMaximized(): boolean {
     return this.maximized;
   }
@@ -132,6 +137,7 @@ export class MockBrowserWindow extends EventEmitter {
   }
 
   focus(): void {
+    this.focused = true;
     this.emit('focus');
   }
 
@@ -298,6 +304,8 @@ export class MockApp extends EventEmitter {
   }
 
   isPackaged = false;
+
+  isInApplicationsFolder = vi.fn(() => true);
 
   requestSingleInstanceLock(): boolean {
     return true;
@@ -494,6 +502,21 @@ export class MockShell {
   }
 }
 
+const rejectUnstubbedFetch = (): Promise<never> =>
+  Promise.reject(new Error('net.fetch is not stubbed'));
+
+/**
+ * Mock Net module. Tests replace `fetch`; a call without a stub fails instead of
+ * reaching the network.
+ */
+export class MockNet {
+  fetch = vi.fn(rejectUnstubbedFetch);
+
+  reset(): void {
+    this.fetch = vi.fn(rejectUnstubbedFetch);
+  }
+}
+
 /**
  * Mock NativeImage class
  */
@@ -538,11 +561,13 @@ export function createElectronMock() {
   const app = new MockApp();
   const ipcMain = new MockIpcMain();
   const ipcRenderer = new MockIpcRenderer();
+  const net = new MockNet();
 
   return {
     app,
     ipcMain,
     ipcRenderer,
+    net,
     BrowserWindow: MockBrowserWindow,
     Menu: MockMenu,
     Tray: MockTray,
@@ -557,6 +582,7 @@ export function createElectronMock() {
       app.reset();
       ipcMain.reset();
       ipcRenderer.reset();
+      net.reset();
       MockBrowserWindow.reset();
     },
   };

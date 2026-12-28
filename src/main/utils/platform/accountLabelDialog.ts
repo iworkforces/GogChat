@@ -6,6 +6,7 @@
 import { BrowserWindow } from 'electron';
 import log from 'electron-log';
 import { ACCOUNT_LABEL } from '../../../shared/constants.js';
+import { sanitizeLogError } from '../../../shared/logSanitizer.js';
 import { sanitizeAccountLabelInput } from './accountLabelStore.js';
 
 function buildDialogHtml(accountNumber: number, currentLabel: string, maxLength: number): string {
@@ -122,7 +123,8 @@ export async function promptAccountLabel(
     }
     return sanitizeAccountLabelInput(result);
   } catch (error: unknown) {
-    log.error('[AccountLabelDialog] Failed to collect label:', error);
+    // The error of a failed load names the whole data: URL, and with it the label.
+    log.error('[AccountLabelDialog] Failed to collect label:', sanitizeLogError(error));
     return null;
   } finally {
     if (!win.isDestroyed()) {

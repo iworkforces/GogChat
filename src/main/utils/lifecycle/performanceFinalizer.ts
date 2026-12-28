@@ -3,10 +3,11 @@
  *
  * Owns development metrics export so it runs exactly once after:
  *   1. Deferred phase marks (including `all-features-loaded`) are present, and
- *   2. Account-0 document load emits `account-0-content-loaded` (or fails), and
+ *   2. A good account-0 document has set `account-0-content-loaded`, and
  *   3. An immediate renderer sample has been taken.
  *
- * A load failure or capture timeout exports an invalid (not complete) artifact.
+ * A capture timeout exports an invalid (not complete) artifact. A failed load does not end the
+ * capture: a good document may still follow, and the timeout names the last outcome otherwise.
  * Early export from deferred phase alone is intentionally not performed here.
  */
 
@@ -34,8 +35,8 @@ interface FinalizerState {
   armed: boolean;
   deferredReady: boolean;
   contentReady: boolean;
-  contentFailed: boolean;
-  failReason?: string;
+  /** HTTP status or network error code of the last account-0 document. */
+  lastDocument?: string;
   exported: boolean;
   /** One re-sample attempt when markers are ready but no Tab process yet. */
   rendererResampleScheduled: boolean;
@@ -48,7 +49,6 @@ const state: FinalizerState = {
   armed: false,
   deferredReady: false,
   contentReady: false,
-  contentFailed: false,
   exported: false,
   rendererResampleScheduled: false,
   timeoutHandle: null,
@@ -77,7 +77,7 @@ function tryFinalize(reasonIfForced?: string): void {
   if (state.exported) return;
   if (!state.armed) return;
 
-  const forcedFail = state.contentFailed || reasonIfForced !== undefined;
+  const forcedFail = reasonIfForced !== undefined;
   const ready = state.deferredReady && state.contentReady;
 
   if (!ready && !forcedFail) {
@@ -135,22 +135,17 @@ function tryFinalize(reasonIfForced?: string): void {
   }
 
   const outputPath = resolveOutputPath(state.outputPath);
-  const failReason =
-    reasonIfForced ??
-    state.failReason ??
-    (forcedFail ? 'document load failed or timed out' : undefined);
-
   const complete = ready && !forcedFail;
   monitor.exportToJSON(outputPath, {
     complete,
     forceInvalid: !complete,
-    ...(failReason !== undefined ? { reason: failReason } : {}),
+    ...(reasonIfForced !== undefined ? { reason: reasonIfForced } : {}),
   });
 
   log.info(
     `[Performance] Final export written (complete=${complete}, path=${outputPath}` +
       `, renderers=${rendererCount}` +
-      `${failReason ? `, reason=${failReason}` : ''})`
+      `${reasonIfForced ? `, reason=${reasonIfForced}` : ''})`
   );
 }
 
@@ -169,8 +164,7 @@ export function armPerformanceFinalizer(options: ArmPerformanceFinalizerOptions 
   state.armed = true;
   state.deferredReady = false;
   state.contentReady = false;
-  state.contentFailed = false;
-  delete state.failReason;
+  delete state.lastDocument;
   state.exported = false;
   state.rendererResampleScheduled = false;
   if (options.getAccountManager) state.getAccountManager = options.getAccountManager;
@@ -190,7 +184,10 @@ export function armPerformanceFinalizer(options: ArmPerformanceFinalizerOptions 
     () => {
       state.timeoutHandle = null;
       if (!state.exported) {
-        tryFinalize('capture timeout waiting for document load / deferred phase');
+        tryFinalize(
+          'capture timeout waiting for document load / deferred phase' +
+            (state.lastDocument ? ` (last document: ${state.lastDocument})` : '')
+        );
       }
     },
     timeoutMs,
@@ -212,12 +209,12 @@ export function notifyDocumentLoadComplete(): void {
   tryFinalize();
 }
 
-/** Signal document load failure; exports an invalid capture when deferred is ready or on timeout. */
-export function notifyDocumentLoadFailed(reason: string): void {
-  state.contentFailed = true;
-  state.failReason = reason;
-  // Export immediately as invalid so harnesses do not wait for timeout only.
-  tryFinalize(reason);
+/**
+ * Remember how the last account-0 document ended: an HTTP status or a network error code, never an
+ * address or error text. It does not end the capture; the time limit adds it to its reason.
+ */
+export function noteDocumentLoad(outcome: string): void {
+  state.lastDocument = outcome;
 }
 
 /**
@@ -231,8 +228,7 @@ export function resetPerformanceFinalizerForTests(): void {
   state.armed = false;
   state.deferredReady = false;
   state.contentReady = false;
-  state.contentFailed = false;
-  delete state.failReason;
+  delete state.lastDocument;
   state.exported = false;
   state.rendererResampleScheduled = false;
   delete state.getAccountManager;

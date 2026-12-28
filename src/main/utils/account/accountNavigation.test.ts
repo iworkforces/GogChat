@@ -61,8 +61,8 @@ describe('accountNavigation', () => {
       expect(log.default.warn).toHaveBeenCalledTimes(1);
     });
 
-    it('refuses parked content at both navigation boundaries without hydrating', async () => {
-      const loadURL = vi.fn();
+    it('refuses parked content, except for the page that takes the place of a failed one', async () => {
+      const loadURL = vi.fn().mockResolvedValue(undefined);
       const manager = makeManager({
         isDestroyed: () => false,
         getURL: () => '',
@@ -71,10 +71,11 @@ describe('accountNavigation', () => {
       });
       vi.mocked(manager.isDehydrated).mockReturnValue(true);
       expect(loadAccountURL(manager, asAccountIndex(0), 'file:///offline')).toBe(false);
+      expect(loadURL).not.toHaveBeenCalled();
       expect(
         await navigation.loadAccountURLAndWait(manager, asAccountIndex(0), 'file:///offline')
-      ).toBe(false);
-      expect(loadURL).not.toHaveBeenCalled();
+      ).toBe(true);
+      expect(loadURL).toHaveBeenCalledExactlyOnceWith('file:///offline');
     });
     it('reports rejected navigation as false through the awaitable boundary', async () => {
       const manager = makeManager({

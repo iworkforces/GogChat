@@ -10,20 +10,19 @@ import type { IAccountWindowManager } from '../../../shared/types/window.js';
 import type { AccountIndex } from '../../../shared/types/branded.js';
 import { isGoogleAuthUrl } from '../../../shared/urlValidators.js';
 
-/**
- * Load `url` in the account's WebContents unless it is mid Google auth.
- * @returns true if loadURL was invoked; false if no WC, destroyed, or auth protected.
- */
+function logNoLiveContents(accountIndex: AccountIndex): void {
+  log.debug(`[AccountNavigation] loadAccountURL: no live WebContents for account ${accountIndex}`);
+}
+
+/** Start loading, or return null without a page, on a destroyed page and in a Google sign-in. */
 function initiateAccountLoad(
   manager: IAccountWindowManager,
   accountIndex: AccountIndex,
   url: string
 ): Promise<boolean> | null {
   const webContents = manager.getAccountWebContents(accountIndex);
-  if (!webContents || webContents.isDestroyed() || manager.isDehydrated(accountIndex)) {
-    log.debug(
-      `[AccountNavigation] loadAccountURL: no live WebContents for account ${accountIndex}`
-    );
+  if (!webContents || webContents.isDestroyed()) {
+    logNoLiveContents(accountIndex);
     return null;
   }
 
@@ -53,14 +52,26 @@ function initiateAccountLoad(
   }
 }
 
+/**
+ * Load `url` in the account's WebContents unless it is mid Google auth.
+ * @returns true if loadURL was invoked; false if no WC, destroyed, parked, or auth protected.
+ */
 export function loadAccountURL(
   manager: IAccountWindowManager,
   accountIndex: AccountIndex,
   url: string
 ): boolean {
+  if (manager.isDehydrated(accountIndex)) {
+    logNoLiveContents(accountIndex);
+    return false;
+  }
   return initiateAccountLoad(manager, accountIndex, url) !== null;
 }
 
+/**
+ * Like {@link loadAccountURL}, but resolves with the result of the load. It also reaches a parked
+ * WebContentsView account, whose page is still there, so that it does not come back blank.
+ */
 export async function loadAccountURLAndWait(
   manager: IAccountWindowManager,
   accountIndex: AccountIndex,

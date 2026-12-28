@@ -2,10 +2,10 @@
  * Unit tests for bootstrapWatcher.ts — bootstrap window auth completion watcher
  *
  * Covers:
- * - watchBootstrapAccount(): navigation listener registration, auth detection
+ * - watchSignIn(): navigation listener registration, auth detection
  * - Path A: direct auth in main window → promoteBootstrap
  * - Path B: OAuth popup child window → promoteBootstrap + child cleanup
- * - Noop when account is not bootstrap or window destroyed
+ * - Any account, also one that is not marked as bootstrap; noop when its window is destroyed
  * - Window 'closed' event → listener cleanup
  * - cleanupBootstrapPromotion(): global cleanup of all active watchers
  * - Multiple concurrent bootstrap windows
@@ -15,14 +15,13 @@
 import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest';
 
 // ──── Hoisted mocks ────────────────────────────────────────────────────────
-const { mockLog, mockIsAuthenticatedChatUrl, mockGetAccountWindowManager } = vi.hoisted(() => ({
+const { mockLog, mockGetAccountWindowManager } = vi.hoisted(() => ({
   mockLog: {
     info: vi.fn(),
     warn: vi.fn(),
     error: vi.fn(),
     debug: vi.fn(),
   },
-  mockIsAuthenticatedChatUrl: vi.fn(),
   mockGetAccountWindowManager: vi.fn(),
 }));
 
@@ -35,16 +34,12 @@ vi.mock('electron-log', () => ({
   default: mockLog,
 }));
 
-vi.mock('../../../shared/urlValidators.js', () => ({
-  isAuthenticatedChatUrl: mockIsAuthenticatedChatUrl,
-}));
-
 vi.mock('./accountWindowManager.js', () => ({
   getAccountWindowManager: mockGetAccountWindowManager,
 }));
 
 // ──── Import under test ────────────────────────────────────────────────────
-import { watchBootstrapAccount, cleanupBootstrapPromotion } from './bootstrapWatcher';
+import { watchSignIn, cleanupBootstrapPromotion, isSignInPending } from './bootstrapWatcher';
 import { loadAccountURL } from './accountNavigation.js';
 import {
   SECRET_AUTH_URL,
@@ -117,6 +112,7 @@ function createMockBrowserWindow(): {
   destroy: Mock;
   loadURL: Mock;
   once: Mock;
+  removeListener: Mock;
   _onceListeners: OnceListenerMap;
   _emitOnce: (event: string, ...args: unknown[]) => void;
 } {
@@ -136,6 +132,10 @@ function createMockBrowserWindow(): {
     destroy: vi.fn(),
     loadURL: vi.fn().mockResolvedValue(undefined),
     once,
+    removeListener: vi.fn((event: string, handler: (...args: unknown[]) => void) => {
+      const remaining = (onceListeners.get(event) ?? []).filter((fn) => fn !== handler);
+      onceListeners.set(event, remaining);
+    }),
     _onceListeners: onceListeners,
     _emitOnce(event: string, ...args: unknown[]) {
       const arr = onceListeners.get(event);
@@ -187,9 +187,10 @@ describe('bootstrapWatcher', () => {
     // Clean up internal module state between tests
     cleanupBootstrapPromotion();
     vi.resetAllMocks(); // Reset after cleanup to clear log calls
+    vi.mocked(loadAccountURL).mockReturnValue(true);
   });
 
-  describe('watchBootstrapAccount', () => {
+  describe('watchSignIn', () => {
     // ─── Registration ──────────────────────────────────────────────────
 
     it('should register did-navigate listener on webContents', () => {
@@ -200,7 +201,7 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       expect(win.webContents.on).toHaveBeenCalledWith('did-navigate', expect.any(Function));
     });
@@ -213,7 +214,7 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       expect(win.webContents.on).toHaveBeenCalledWith('did-create-window', expect.any(Function));
     });
@@ -226,23 +227,28 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       expect(win.once).toHaveBeenCalledWith('closed', expect.any(Function));
     });
 
     // ─── Noop cases ────────────────────────────────────────────────────
 
-    it('should return noop when account is not bootstrap', () => {
-      const mgr = createMockManager({ isBootstrap: () => false });
+    it('watches an account that is not marked as bootstrap, without promoting it', () => {
+      const win = createMockBrowserWindow();
+      const mgr = createMockManager({ isBootstrap: () => false, getAccountWindow: () => win });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      const cleanup = watchBootstrapAccount(5);
+      expect(isSignInPending(5)).toBe(false);
+      watchSignIn(5);
+      expect(isSignInPending(5)).toBe(true);
+      expect(isSignInPending(4)).toBe(false);
 
-      cleanup(); // should not throw
-      expect(mockLog.debug).toHaveBeenCalledWith(
-        '[BootstrapPromotion] Account-5 is not a bootstrap window — skipping'
-      );
+      win.webContents._emit('did-navigate', {}, 'https://chat.google.com/', 503);
+      expect(isSignInPending(5)).toBe(true);
+      win.webContents._emit('did-navigate', {}, 'https://chat.google.com/', 200);
+      expect(isSignInPending(5)).toBe(false);
+      expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
     });
 
     it('should return noop when window is null', () => {
@@ -252,7 +258,7 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      const cleanup = watchBootstrapAccount(0);
+      const cleanup = watchSignIn(0);
 
       cleanup(); // should not throw
       expect(mockLog.warn).toHaveBeenCalledWith(
@@ -269,7 +275,7 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      const cleanup = watchBootstrapAccount(0);
+      const cleanup = watchSignIn(0);
 
       cleanup(); // should not throw
       expect(mockLog.warn).toHaveBeenCalledWith(
@@ -289,15 +295,11 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockImplementation(
-        (url: unknown) => url === 'https://chat.google.com/u/0/'
-      );
-
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       // Simulate navigation to authenticated URL
       const mockEvent = {};
-      win.webContents._emit('did-navigate', mockEvent, 'https://chat.google.com/u/0/');
+      win.webContents._emit('did-navigate', mockEvent, 'https://chat.google.com/u/0/', 200);
 
       expect(promoteBootstrap).toHaveBeenCalledWith(0);
     });
@@ -312,11 +314,9 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(false);
+      watchSignIn(0);
 
-      watchBootstrapAccount(0);
-
-      win.webContents._emit('did-navigate', {}, 'https://accounts.google.com/signin');
+      win.webContents._emit('did-navigate', {}, 'https://accounts.google.com/signin', 200);
 
       expect(promoteBootstrap).not.toHaveBeenCalled();
     });
@@ -329,12 +329,10 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(true);
-
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       // First auth triggers removal
-      win.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      win.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
       // Listener should have been removed
       expect(win.webContents.removeListener).toHaveBeenCalledWith(
@@ -351,11 +349,9 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(true);
+      watchSignIn(0);
 
-      watchBootstrapAccount(0);
-
-      win.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      win.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
       expect(win.webContents.removeListener).toHaveBeenCalledWith(
         'did-create-window',
@@ -376,11 +372,7 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockImplementation(
-        (url: unknown) => url === 'https://chat.google.com/u/0/'
-      );
-
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       // Simulate child window creation
       win.webContents._emit('did-create-window', childWin, {});
@@ -389,7 +381,7 @@ describe('bootstrapWatcher', () => {
       expect(childWin.webContents.on).toHaveBeenCalledWith('did-navigate', expect.any(Function));
 
       // Simulate auth in child window
-      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
       expect(promoteBootstrap).toHaveBeenCalledWith(0);
     });
@@ -403,13 +395,11 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(true);
-
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       // Simulate child creation and auth
       win.webContents._emit('did-create-window', childWin, {});
-      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
       expect(childWin.destroy).toHaveBeenCalledTimes(1);
     });
@@ -424,12 +414,10 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(true);
-
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       win.webContents._emit('did-create-window', childWin, {});
-      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
       expect(childWin.destroy).not.toHaveBeenCalled();
     });
@@ -443,12 +431,10 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(true);
-
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       win.webContents._emit('did-create-window', childWin, {});
-      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
       // Main window listeners should be cleaned up
       expect(win.webContents.removeListener).toHaveBeenCalledWith(
@@ -475,20 +461,15 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(true);
-
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       win.webContents._emit('did-create-window', childWin, {});
-      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
       expect(loadAccountURL).toHaveBeenCalled();
     });
 
-    it('should not load URL on non-zero account (Path B)', async () => {
-      const { loadAccountURL } = await import('./accountNavigation.js');
-      vi.mocked(loadAccountURL).mockClear();
-
+    it('should load Chat in the window of any other account too (Path B)', () => {
       const win = createMockBrowserWindow();
       const childWin = createMockBrowserWindow();
       const mgr = createMockManager({
@@ -497,14 +478,31 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(true);
-
-      watchBootstrapAccount(2);
+      watchSignIn(2);
 
       win.webContents._emit('did-create-window', childWin, {});
-      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/2/');
+      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/', 200);
 
-      expect(loadAccountURL).not.toHaveBeenCalled();
+      expect(loadAccountURL).toHaveBeenCalledExactlyOnceWith(mgr, 2, 'https://chat.google.com/');
+    });
+
+    it('should keep the popup when the account window is still on a login page', () => {
+      vi.mocked(loadAccountURL).mockReturnValue(false);
+      const win = createMockBrowserWindow();
+      const childWin = createMockBrowserWindow();
+      const mgr = createMockManager({
+        isBootstrap: () => true,
+        getAccountWindow: () => win,
+      });
+      mockGetAccountWindowManager.mockReturnValue(mgr);
+
+      watchSignIn(1);
+
+      win.webContents._emit('did-create-window', childWin, {});
+      childWin.webContents._emit('did-navigate', {}, 'https://chat.google.com/', 200);
+
+      expect(mgr.promoteBootstrap).toHaveBeenCalledExactlyOnceWith(1);
+      expect(childWin.destroy).not.toHaveBeenCalled();
     });
 
     // ─── Window closed during watch ────────────────────────────────────
@@ -517,7 +515,7 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       // Simulate window close
       win._emitOnce('closed');
@@ -547,7 +545,7 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      const cleanup = watchBootstrapAccount(0);
+      const cleanup = watchSignIn(0);
       cleanup();
 
       expect(win.webContents.removeListener).toHaveBeenCalledWith(
@@ -571,14 +569,14 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      const cleanup = watchBootstrapAccount(0);
+      const cleanup = watchSignIn(0);
       cleanup();
       cleanup(); // should not throw
     });
 
     // ─── Previous child watcher cleanup ────────────────────────────────
 
-    it('should detach previous child watcher when new child window created', () => {
+    it('should watch every open popup, not only the newest one', () => {
       const win = createMockBrowserWindow();
       const childWin1 = createMockBrowserWindow();
       const childWin2 = createMockBrowserWindow();
@@ -588,21 +586,15 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(false);
-
-      watchBootstrapAccount(0);
-
-      // First child
+      watchSignIn(0);
       win.webContents._emit('did-create-window', childWin1, {});
-      expect(childWin1.webContents.on).toHaveBeenCalledWith('did-navigate', expect.any(Function));
-
-      // Second child should detach first child
       win.webContents._emit('did-create-window', childWin2, {});
-      expect(childWin1.webContents.removeListener).toHaveBeenCalledWith(
-        'did-navigate',
-        expect.any(Function)
-      );
-      expect(childWin2.webContents.on).toHaveBeenCalledWith('did-navigate', expect.any(Function));
+      childWin1.webContents._emit('did-navigate', {}, 'https://chat.google.com/', 200);
+
+      expect(mgr.promoteBootstrap).toHaveBeenCalledExactlyOnceWith(0);
+      expect(childWin1.destroy).toHaveBeenCalledOnce();
+      expect(childWin2.destroy).not.toHaveBeenCalled();
+      expect(childWin2.webContents._listeners.get('did-navigate')).toEqual([]);
     });
 
     // ─── Child closed before auth ──────────────────────────────────────
@@ -616,9 +608,7 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(false);
-
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       // Create child and register listener
       win.webContents._emit('did-create-window', childWin, {});
@@ -646,12 +636,10 @@ describe('bootstrapWatcher', () => {
         throw new Error('webContents already GC-ed');
       });
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(true);
-
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       // Should not throw despite removeListener failure
-      win.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      win.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
     });
 
     // ─── Bootstrap already promoted ────────────────────────────────────
@@ -667,14 +655,12 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(true);
-
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       // Mark as no longer bootstrap before auth fires
       isBootstrapVal = false;
 
-      win.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      win.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
       expect(promoteBootstrap).not.toHaveBeenCalled();
     });
@@ -692,13 +678,11 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(true);
-
-      watchBootstrapAccount(0);
-      watchBootstrapAccount(1);
+      watchSignIn(0);
+      watchSignIn(1);
 
       // Auth on account-0 only
-      win0.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      win0.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
       expect(promoteBootstrap).toHaveBeenCalledWith(0);
       expect(promoteBootstrap).toHaveBeenCalledTimes(1);
@@ -718,16 +702,14 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      mockIsAuthenticatedChatUrl.mockReturnValue(true);
-
-      const cleanup0 = watchBootstrapAccount(0);
-      watchBootstrapAccount(1);
+      const cleanup0 = watchSignIn(0);
+      watchSignIn(1);
 
       // Manually clean up account-0
       cleanup0();
 
       // Account-1 should still work
-      win1.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/1/');
+      win1.webContents._emit('did-navigate', {}, 'https://chat.google.com/u/1/', 200);
 
       expect(promoteBootstrap).toHaveBeenCalledWith(1);
     });
@@ -745,8 +727,8 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      watchBootstrapAccount(0);
-      watchBootstrapAccount(1);
+      watchSignIn(0);
+      watchSignIn(1);
 
       cleanupBootstrapPromotion();
 
@@ -771,7 +753,7 @@ describe('bootstrapWatcher', () => {
       });
       mockGetAccountWindowManager.mockReturnValue(mgr);
 
-      watchBootstrapAccount(0);
+      watchSignIn(0);
 
       // Make log.debug throw AFTER the watcher is set up.
       // fullCleanup() calls log.debug() after detaching listeners,
@@ -799,10 +781,7 @@ describe('bootstrapWatcher — log redaction', () => {
     cleanupBootstrapPromotion();
     vi.resetAllMocks();
     clearSpies(spies);
-    mockIsAuthenticatedChatUrl.mockImplementation(
-      (url: unknown) =>
-        typeof url === 'string' && url.startsWith('https://P2_USERINFO:P2_USERINFO@chat.')
-    );
+    vi.mocked(loadAccountURL).mockReturnValue(true);
   });
 
   function watch(accountIndex: number) {
@@ -814,20 +793,18 @@ describe('bootstrapWatcher — log redaction', () => {
       promoteBootstrap,
     });
     mockGetAccountWindowManager.mockReturnValue(mgr);
-    const cleanup = watchBootstrapAccount(accountIndex);
+    const cleanup = watchSignIn(accountIndex);
     return { win, mgr, promoteBootstrap, cleanup };
   }
 
   it('logs main-window authentication without the URL; the validator and promotion get the original', () => {
     const { win, promoteBootstrap } = watch(2);
 
-    win.webContents._emit('did-navigate', {}, SECRET_AUTH_URL);
-    expect(mockIsAuthenticatedChatUrl).toHaveBeenLastCalledWith(SECRET_AUTH_URL);
+    win.webContents._emit('did-navigate', {}, SECRET_AUTH_URL, 200);
     expect(promoteBootstrap).not.toHaveBeenCalled();
 
-    win.webContents._emit('did-navigate', {}, SECRET_CHAT_URL);
+    win.webContents._emit('did-navigate', {}, SECRET_CHAT_URL, 200);
 
-    expect(mockIsAuthenticatedChatUrl).toHaveBeenLastCalledWith(SECRET_CHAT_URL);
     expect(promoteBootstrap).toHaveBeenCalledExactlyOnceWith(2);
     expect(messagesAt(spies, 'info')).toEqual([
       '[BootstrapPromotion] Watching account-2 for authentication',
@@ -841,10 +818,9 @@ describe('bootstrapWatcher — log redaction', () => {
     const child = createMockBrowserWindow();
 
     win.webContents._emit('did-create-window', child, {});
-    child.webContents._emit('did-navigate', {}, SECRET_AUTH_URL);
-    child.webContents._emit('did-navigate', {}, SECRET_CHAT_URL);
+    child.webContents._emit('did-navigate', {}, SECRET_AUTH_URL, 200);
+    child.webContents._emit('did-navigate', {}, SECRET_CHAT_URL, 200);
 
-    expect(mockIsAuthenticatedChatUrl).toHaveBeenLastCalledWith(SECRET_CHAT_URL);
     expect(loadAccountURL).toHaveBeenCalledExactlyOnceWith(mgr, 0, SECRET_CHAT_URL);
     expect(promoteBootstrap).toHaveBeenCalledExactlyOnceWith(0);
     expect(child.destroy).toHaveBeenCalledTimes(1);
@@ -859,19 +835,19 @@ describe('bootstrapWatcher — log redaction', () => {
     expectNoSentinels(spies, 4);
   });
 
-  it('logs popup authentication on another account without loading the URL', () => {
-    const { win, promoteBootstrap } = watch(3);
+  it('logs popup authentication on another account without the URL', () => {
+    const { win, mgr, promoteBootstrap } = watch(3);
     const child = createMockBrowserWindow();
 
     win.webContents._emit('did-create-window', child, {});
-    child.webContents._emit('did-navigate', {}, SECRET_CHAT_URL);
+    child.webContents._emit('did-navigate', {}, SECRET_CHAT_URL, 200);
 
-    expect(loadAccountURL).not.toHaveBeenCalled();
+    expect(loadAccountURL).toHaveBeenCalledExactlyOnceWith(mgr, 3, SECRET_CHAT_URL);
     expect(promoteBootstrap).toHaveBeenCalledExactlyOnceWith(3);
     expect(messagesAt(spies, 'info')).toContain(
       '[BootstrapPromotion] Account-3 authenticated via child window'
     );
-    expectNoSentinels(spies, 3);
+    expectNoSentinels(spies, 4);
   });
 
   it('keeps listener attach and detach behavior while logging window close and cleanup', () => {
@@ -886,8 +862,6 @@ describe('bootstrapWatcher — log redaction', () => {
 
     expect(win.webContents.removeListener.mock.calls.map(([event]) => event).sort()).toEqual([
       'did-create-window',
-      'did-create-window',
-      'did-navigate',
       'did-navigate',
     ]);
     expect(messagesAt(spies, 'debug')).toEqual([
@@ -897,23 +871,16 @@ describe('bootstrapWatcher — log redaction', () => {
     expectNoSentinels(spies, 3);
   });
 
-  it('logs the skip paths for a non-bootstrap account and a missing WebContents', () => {
+  it('logs a missing WebContents', () => {
     mockGetAccountWindowManager.mockReturnValue(
-      createMockManager({ isBootstrap: () => false, getAccountWindow: () => null })
+      createMockManager({ getAccountWindow: () => null })
     );
-    watchBootstrapAccount(4);
-    mockGetAccountWindowManager.mockReturnValue(
-      createMockManager({ isBootstrap: () => true, getAccountWindow: () => null })
-    );
-    watchBootstrapAccount(5);
+    watchSignIn(5);
 
-    expect(messagesAt(spies, 'debug')).toEqual([
-      '[BootstrapPromotion] Account-4 is not a bootstrap window — skipping',
-    ]);
     expect(messagesAt(spies, 'warn')).toEqual([
       '[BootstrapPromotion] Account-5 WebContents not found — skipping',
     ]);
-    expectNoSentinels(spies, 2);
+    expectNoSentinels(spies);
   });
 
   it('logs the global cleanup and replaces a failing cleanup Error with the fixed placeholder', () => {
