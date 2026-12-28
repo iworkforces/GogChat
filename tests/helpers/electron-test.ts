@@ -39,6 +39,7 @@ import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { createProfileHome } from '../../scripts/profile-home.js';
+import type { getPerformanceMonitor } from '../../src/main/utils/lifecycle/performanceMonitor.js';
 
 const PROJECT_ROOT = join(__dirname, '../..');
 const MAIN_ENTRY = join(PROJECT_ROOT, 'lib/main/index.js');
@@ -369,43 +370,36 @@ export async function evaluateWithRequire<T>(
   }, work.toString());
 }
 
-export async function getMainBounds(
-  electronApp: ElectronApplication
-): Promise<{ x: number; y: number; width: number; height: number } | null> {
-  return electronApp.evaluate(({ BrowserWindow }) => {
-    const window = BrowserWindow.getAllWindows()[0];
-    return window ? window.getBounds() : null;
-  });
-}
-
-export async function setMainSize(
-  electronApp: ElectronApplication,
-  width: number,
-  height: number
-): Promise<void> {
-  await electronApp.evaluate(
-    ({ BrowserWindow }, size) => {
-      const window = BrowserWindow.getAllWindows()[0];
-      if (!window) {
-        throw new Error('No windows found');
-      }
-      window.setSize(size.width, size.height);
-    },
-    { width, height }
-  );
-}
-
+/** Whether the first window is on screen. A failed `evaluate` fails the test. */
 export async function isMainWindowVisible(electronApp: {
   evaluate: (fn: (api: ElectronEvaluateApi) => boolean) => Promise<boolean>;
 }): Promise<boolean> {
-  try {
-    return await electronApp.evaluate(({ BrowserWindow }) => {
-      const window = BrowserWindow.getAllWindows()[0];
-      return Boolean(window && !window.isDestroyed() && window.isVisible());
-    });
-  } catch {
-    return false;
-  }
+  return electronApp.evaluate(({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows()[0];
+    return Boolean(window && !window.isDestroyed() && window.isVisible());
+  });
+}
+
+/** The text on the Dock icon. Empty without a badge. */
+export async function dockBadge(electronApp: ElectronApplication): Promise<string> {
+  return electronApp.evaluate(({ app }) => app.dock.getBadge());
+}
+
+/** Wait until the deferred features run: message handlers, menu, link guards and close handling. */
+export async function waitForAllFeatures(electronApp: ElectronApplication): Promise<void> {
+  await expect
+    .poll(
+      () =>
+        electronApp.evaluate(() => {
+          const getMonitor: typeof getPerformanceMonitor = Reflect.get(
+            globalThis,
+            '__gogchatIPCPerformance'
+          );
+          return 'all-features-loaded' in getMonitor().getMetrics();
+        }),
+      { message: 'the deferred features of the app have loaded', timeout: 15_000 }
+    )
+    .toBe(true);
 }
 
 /** Force native show(). Returns false if evaluate dies or no window exists. */
@@ -447,25 +441,8 @@ export async function waitForMainWindowVisible(
   return isMainWindowVisible(electronApp);
 }
 
-export function isChatUrl(url: string): boolean {
-  return (
-    url.includes('mail.google.com/chat') ||
-    url.includes('chat.google.com') ||
-    url.includes('workspace.google.com')
-  );
-}
-
-/** Unauthenticated CI often lands on accounts.google.com instead of Chat. */
-export function isGoogleSurfaceUrl(url: string): boolean {
-  return isChatUrl(url) || url.includes('google.com');
-}
-
 export function isHarnessUrl(url: string): boolean {
   return url.startsWith('file:') && url.includes('electron-harness.html');
-}
-
-export function isTestDocumentUrl(url: string): boolean {
-  return isHarnessUrl(url) || isGoogleSurfaceUrl(url);
 }
 
 /**
@@ -716,20 +693,6 @@ export async function cleanupTestData(app: ElectronApplication): Promise<void> {
 }
 
 /**
- * Helper to simulate offline mode
- */
-export async function goOffline(page: Page): Promise<void> {
-  await page.context().setOffline(true);
-}
-
-/**
- * Helper to simulate online mode
- */
-export async function goOnline(page: Page): Promise<void> {
-  await page.context().setOffline(false);
-}
-
-/**
  * Helper to get logs from the main process
  */
 export async function getMainProcessLogs(app: ElectronApplication): Promise<string[]> {
@@ -741,19 +704,7 @@ export async function getMainProcessLogs(app: ElectronApplication): Promise<stri
   });
 }
 
-/**
- * Helper to simulate keyboard shortcuts
- */
-export async function pressShortcut(page: Page, shortcut: string): Promise<void> {
-  // Convert shortcut format (e.g., 'Cmd+F' to 'Meta+F')
-  const key = shortcut.replace('Cmd', 'Meta').replace('Ctrl', 'Control').replace('Option', 'Alt');
-
-  await page.keyboard.press(key);
-}
-
-/**
- * Helper to check if the app has proper security settings
- */
+/** The security settings the page of the first window runs with. */
 export async function checkSecuritySettings(app: ElectronApplication): Promise<{
   contextIsolation: boolean;
   nodeIntegration: boolean;
@@ -761,30 +712,10 @@ export async function checkSecuritySettings(app: ElectronApplication): Promise<{
   webSecurity: boolean;
 }> {
   return app.evaluate(({ BrowserWindow }) => {
-    const windows = BrowserWindow.getAllWindows();
-    if (windows.length === 0) {
-      throw new Error('No windows found');
-    }
-
-    const webContents = windows[0].webContents as {
-      getWebPreferences?: () => {
-        contextIsolation?: boolean;
-        nodeIntegration?: boolean;
-        sandbox?: boolean;
-        webSecurity?: boolean;
-      };
-    };
-    const webPreferences = webContents.getWebPreferences?.() ?? {
-      contextIsolation: true,
-      nodeIntegration: false,
-      sandbox: true,
-      webSecurity: true,
-    };
-    return {
-      contextIsolation: webPreferences.contextIsolation || false,
-      nodeIntegration: webPreferences.nodeIntegration || false,
-      sandbox: webPreferences.sandbox !== false,
-      webSecurity: webPreferences.webSecurity !== false,
-    };
+    // Not in the Electron types. The page cannot report these values itself.
+    const { webContents } = BrowserWindow.getAllWindows()[0];
+    const { contextIsolation, nodeIntegration, sandbox, webSecurity } =
+      webContents.getLastWebPreferences();
+    return { contextIsolation, nodeIntegration, sandbox, webSecurity };
   });
 }

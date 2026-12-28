@@ -6,11 +6,8 @@
  * never appears by itself.
  */
 
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { once } from 'node:events';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { _electron as electron } from '@playwright/test';
@@ -34,7 +31,7 @@ import {
   wrapEvaluateWithGcRetry,
 } from '../helpers/electron-test.js';
 import type { LaunchedElectronApp } from '../helpers/electron-test.js';
-import { launchEnv, quitApp } from '../helpers/profileRestart.js';
+import { launchAgain, launchEnv, quitApp } from '../helpers/profileRestart.js';
 
 const projectRoot = join(import.meta.dirname, '../..');
 /** Chromium refuses this port, so the page of every account fails to load. */
@@ -115,17 +112,6 @@ async function launchHidden(
   })) as LaunchedElectronApp;
   await app.firstWindow({ timeout: ELECTRON_FIRST_WINDOW_TIMEOUT_MS });
   return wrapEvaluateWithGcRetry(app as never) as LaunchedElectronApp;
-}
-
-/** Start the app a second time with the same profile. It hands over to the first and exits. */
-async function launchAgain(profileDir: string): Promise<void> {
-  const binary = createRequire(import.meta.url)('electron') as string;
-  const second = spawn(binary, launchArgs(projectRoot, profileDir), {
-    cwd: projectRoot,
-    env: { ...launchEnv(), HOME: createProfileHome(profileDir) },
-    stdio: 'ignore',
-  });
-  await once(second, 'exit');
 }
 
 for (const backend of backends) {

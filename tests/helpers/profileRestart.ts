@@ -4,7 +4,11 @@
  * session-maintenance cases.
  */
 
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
+import { createRequire } from 'node:module';
+import path from 'node:path';
 import { _electron as electron } from '@playwright/test';
 import Conf from 'conf';
 import { createProfileHome } from '../../scripts/profile-home.js';
@@ -20,7 +24,9 @@ import {
 } from './electron-test.js';
 import type { ElectronChildProcess, LaunchedElectronApp } from './electron-test.js';
 
+const PROJECT_ROOT = path.resolve(import.meta.dirname, '../..');
 const QUIT_CEILING_MS = 15_000;
+const SECOND_LAUNCH_CEILING_MS = 15_000;
 
 /**
  * Write `app` verbatim into both launch-attempt profiles. The store is opened
@@ -124,4 +130,28 @@ export async function relaunchProfile(options: {
     }
   }
   throw new Error(`relaunch failed for ${options.profileDir}: ${String(lastError)}`);
+}
+
+/**
+ * Start the app a second time with the profile of the running one. It has to hand over to the
+ * running app and end by itself. A process that stays is killed, and that fails the test.
+ */
+export async function launchAgain(profileDir: string): Promise<void> {
+  const binary = createRequire(import.meta.url)('electron') as string;
+  const second = spawn(binary, launchArgs(PROJECT_ROOT, profileDir), {
+    cwd: PROJECT_ROOT,
+    env: { ...launchEnv(), HOME: createProfileHome(profileDir) },
+    stdio: 'ignore',
+    timeout: SECOND_LAUNCH_CEILING_MS,
+    killSignal: 'SIGKILL',
+  });
+  const [code, signal] = await once(second, 'exit');
+  if (signal) {
+    throw new Error(
+      `the second launch did not end by itself within ${SECOND_LAUNCH_CEILING_MS / 1000} seconds (${signal})`
+    );
+  }
+  if (code !== 0) {
+    throw new Error(`the second launch ended with exit code ${code}`);
+  }
 }

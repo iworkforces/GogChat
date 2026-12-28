@@ -81,9 +81,6 @@ describe('e2e screenshot and auth skip helpers', () => {
     expect(source).toContain(
       "test.skip(conversationCount === 0, 'unauthenticated CI has no Google session')"
     );
-    expect(source).toContain('window.setSize(1024, 768)');
-    expect(source).not.toContain('toBeLessThanOrEqual(80)');
-    expect(source).toContain('isHarnessUrl(start)');
   });
 
   it('does not pin exact window sizes or unbounded networkidle on CI Electron suites', () => {
@@ -100,8 +97,6 @@ describe('e2e screenshot and auth skip helpers', () => {
       'utf8'
     );
     expect(integrationLaunch).not.toMatch(/waitForLoadState\(\s*'networkidle'\s*\)/);
-    expect(integrationLaunch).toContain('isTestDocumentUrl');
-    expect(integrationLaunch).not.toContain('isGoogleSurfaceUrl');
     expect(multiAccount).not.toContain('toBe(800)');
     expect(multiAccount).not.toContain('toBe(600)');
     expect(performance).not.toMatch(/waitForLoadState\(\s*'networkidle'\s*\)/);
@@ -123,13 +118,13 @@ describe('Electron fixture evaluate safety', () => {
     expect(isEvaluateGarbageCollectedError(new Error('timeout'))).toBe(false);
   });
 
-  it('treats visibility and force-show evaluate failures as hidden', async () => {
+  it('fails a visibility check when evaluate fails, but not the force-show of the fixture', async () => {
     const evaluate = vi
       .fn()
       .mockRejectedValue(
         new Error('electronApplication.evaluate: Resulting promise was garbage collected.')
       );
-    await expect(isMainWindowVisible({ evaluate })).resolves.toBe(false);
+    await expect(isMainWindowVisible({ evaluate })).rejects.toThrow('garbage collected');
     await expect(showMainWindowBestEffort({ evaluate })).resolves.toBe(false);
     expect(evaluate).toHaveBeenCalledTimes(2);
   });
@@ -178,16 +173,11 @@ describe('Electron fixture evaluate safety', () => {
 
   it('bounds sendIPCFromMain and manual-update teardown', () => {
     const helper = fs.readFileSync(path.resolve(import.meta.dirname, './electron-test.ts'), 'utf8');
-    const ipc = fs.readFileSync(
-      path.resolve(import.meta.dirname, '../integration/ipc-communication.test.ts'),
-      'utf8'
-    );
     const update = fs.readFileSync(
       path.resolve(import.meta.dirname, '../integration/manual-update.test.ts'),
       'utf8'
     );
     expect(helper).toContain('sendIPCFromMain timed out');
-    expect(ipc).toContain('main evaluate unavailable');
     expect(update).toContain('closeElectronApp');
     expect(update).not.toMatch(/await app\.close\(\)/);
   });

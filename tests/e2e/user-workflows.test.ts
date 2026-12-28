@@ -3,22 +3,58 @@
  * Tests complete user journeys through the application
  */
 
+import path from 'node:path';
+
 import {
   test,
   expect,
+  closeElectronApp,
+  dockBadge,
   getAppInfo,
-  pressShortcut,
-  goOffline,
-  goOnline,
-  takeScreenshot,
-  isChatUrl,
-  isGoogleSurfaceUrl,
+  isMainWindowVisible,
   isHarnessUrl,
-  waitForLoadStateBounded,
-  waitForMainWindowVisible,
+  takeScreenshot,
+  waitForAllFeatures,
 } from '../helpers/electron-test';
+import type { LaunchedElectronApp } from '../helpers/electron-test';
+import { activeUserDataDir, quitApp, relaunchProfile } from '../helpers/profileRestart';
 import packageJson from '../../package.json' with { type: 'json' };
 import type {} from '../../src/shared/types/bridge.js';
+
+const PROJECT_ROOT = path.resolve(import.meta.dirname, '../..');
+
+/** Choose an item of the application menu, as the user does. */
+function chooseMenuItem(app: LaunchedElectronApp, label: string): Promise<unknown> {
+  return app.evaluate(({ Menu }, wanted: string) => {
+    const item = Menu.getApplicationMenu()
+      ?.items.flatMap((menu) => menu.submenu?.items ?? [])
+      .find((entry) => entry.label === wanted);
+    if (!item) throw new Error(`The menu has no item "${wanted}"`);
+    item.click();
+  }, label);
+}
+
+/** What "Disable Spell Checker" says, and whether the session of account 0 checks spelling. */
+function spellChecker(app: LaunchedElectronApp): Promise<unknown> {
+  return app.evaluate(({ Menu, session }) => ({
+    disabledInMenu: Menu.getApplicationMenu()
+      ?.items.flatMap((menu) => menu.submenu?.items ?? [])
+      .find((entry) => entry.label === 'Disable Spell Checker')?.checked,
+    active: session.fromPartition('persist:account-0').isSpellCheckerEnabled(),
+  }));
+}
+
+/** Catch what the app wants to open in the browser of the user. */
+async function interceptBrowser(app: LaunchedElectronApp): Promise<() => Promise<unknown>> {
+  await app.evaluate(({ shell }) => {
+    const opened: string[] = [];
+    Reflect.set(globalThis, '__openedInBrowser', opened);
+    shell.openExternal = async (url) => {
+      opened.push(url);
+    };
+  });
+  return () => app.evaluate(() => Reflect.get(globalThis, '__openedInBrowser'));
+}
 
 test.describe('User Workflows', () => {
   test('should run the app that a user starts', async ({ electronApp, mainWindow }) => {
@@ -55,246 +91,159 @@ test.describe('User Workflows', () => {
       test.skip(conversationCount === 0, 'unauthenticated CI has no Google session');
       await mainWindow.waitForSelector('[role="navigation"]', { timeout: 10000 });
 
-      // Click on a chat (if available)
-      const chatItems = await mainWindow.locator('[role="listitem"]').all();
-      if (chatItems.length > 0) {
-        await chatItems[0].click();
+      await mainWindow.locator('[role="listitem"]').first().click();
 
-        // Should see messages area
-        await mainWindow.waitForSelector('[role="main"]');
-      }
+      // Should see messages area
+      await mainWindow.waitForSelector('[role="main"]');
     });
 
-    test('should use search functionality', async ({ mainWindow }) => {
-      await pressShortcut(mainWindow, 'Cmd+F');
+    test('should use search functionality', async ({ electronApp, mainWindow }) => {
+      await waitForAllFeatures(electronApp);
+      // The search field as Chat names it.
+      await mainWindow.evaluate(() => {
+        document.body.insertAdjacentHTML('beforeend', '<input name="q" />');
+      });
       const searchInput = mainWindow.locator('input[name="q"]');
-      const visible = await searchInput.count();
-      test.skip(visible === 0, 'search input is not present until Chat loads');
-      const isFocused = await searchInput.evaluate((el) => el === document.activeElement);
-      test.skip(!isFocused, 'search shortcut is not bound on the unauthenticated Chat shell');
 
-      if (await searchInput.isVisible()) {
-        expect(isFocused).toBe(true);
-
-        // Type search query
-        await searchInput.fill('test search');
-        await searchInput.press('Enter');
-
-        // Wait for search results (simplified)
-        await mainWindow.waitForTimeout(1000);
-      }
+      await chooseMenuItem(electronApp, 'Search');
+      await expect(searchInput).toBeFocused();
+      await mainWindow.keyboard.type('test search');
+      await expect(searchInput).toHaveValue('test search');
     });
   });
 
   test.describe('Message Handling', () => {
     test('should send and receive messages', async ({ mainWindow }) => {
-      // Find message input
-      const messageInput = await mainWindow.locator('[contenteditable="true"]').first();
+      test.skip(
+        Boolean(process.env['CI'] || process.env['GITHUB_ACTIONS']),
+        'unauthenticated CI has no Google session'
+      );
+      const conversationCount = await mainWindow.locator('[role="listitem"]').count();
+      test.skip(conversationCount === 0, 'unauthenticated CI has no Google session');
 
-      if (messageInput && (await messageInput.isVisible())) {
-        // Type a message
-        await messageInput.fill('Test message from E2E test');
+      const text = `Test message ${Date.now()}`;
+      const messageInput = mainWindow.locator('[contenteditable="true"]').first();
+      await messageInput.fill(text);
+      await messageInput.press('Enter');
 
-        // Send message (Enter key)
-        await messageInput.press('Enter');
-
-        // Message should appear in chat (simplified check)
-        await mainWindow.waitForTimeout(500);
-        await takeScreenshot(mainWindow, 'message-sent');
-      }
+      await expect(messageInput).not.toContainText(text);
+      await expect(mainWindow.getByText(text).first()).toBeVisible();
+      await takeScreenshot(mainWindow, 'message-sent');
     });
 
     test('should show unread count badge', async ({ electronApp, mainWindow }) => {
-      // Simulate receiving messages (would happen naturally in production)
+      await waitForAllFeatures(electronApp);
+      // The conversation list as Chat draws it. The preload script counts it.
       await mainWindow.evaluate(() => {
-        if ((window as any).gogchat) {
-          (window as any).gogchat.sendUnreadCount(3);
-        }
+        document.body.insertAdjacentHTML(
+          'beforeend',
+          `<div class="RuSDjb"><span class="OK1FOb" aria-label="3 unread messages">3</span></div>
+           <div class="RuSDjb"><span class="OK1FOb" aria-label="1 unread message">1</span></div>`
+        );
       });
+      await expect.poll(() => dockBadge(electronApp), { timeout: 10_000 }).toBe('4');
 
-      // Check badge count
-      const badgeCount = await electronApp.evaluate(({ app }) => {
-        return app.getBadgeCount?.() || 0;
-      });
-
-      // Badge should be set (platform dependent)
-      expect(badgeCount).toBeGreaterThanOrEqual(0);
-    });
-
-    test('should handle notifications', async ({ mainWindow }) => {
-      // Check if notifications are enabled
-      const permission = await mainWindow.evaluate(() => {
-        return Notification.permission;
-      });
-
-      if (permission === 'granted') {
-        // Notifications should work
-        expect(permission).toBe('granted');
-      } else {
-        // Request permission (in test environment)
-        await mainWindow.evaluate(() => {
-          return Notification.requestPermission();
-        });
-      }
-    });
-  });
-
-  test.describe('Offline Handling', () => {
-    test('should show offline page when disconnected', async ({ mainWindow }) => {
-      await goOffline(mainWindow);
-      const offlineHint = mainWindow.locator('text=/offline|connection/i');
-      const appeared = await offlineHint.count().catch(() => 0);
-      test.skip(appeared === 0, 'offline page is not forced by context.setOffline alone');
-      await mainWindow.waitForSelector('text=/offline|connection/i', { timeout: 5000 });
-
-      // Take screenshot
-      await takeScreenshot(mainWindow, 'offline-page');
-
-      // Should show reconnect button
-      const reconnectButton = await mainWindow.locator('button:has-text("Check Connection")');
-      expect(await reconnectButton.count()).toBeGreaterThan(0);
-    });
-
-    test('should reconnect when online', async ({ mainWindow }) => {
-      // Start offline
-      await goOffline(mainWindow);
-      await mainWindow.waitForTimeout(1000);
-
-      // Go back online
-      await goOnline(mainWindow);
-
-      // Should reload GogChat
-      await waitForLoadStateBounded(mainWindow, 'networkidle', 8_000);
-      const url = await mainWindow.url();
-      expect(
-        isHarnessUrl(url) ||
-          isChatUrl(url) ||
-          url.startsWith('chrome-error://') ||
-          url.includes('offline')
-      ).toBe(true);
+      // The user reads the first conversation.
+      await mainWindow
+        .locator('.OK1FOb')
+        .first()
+        .evaluate((badge) => badge.remove());
+      await expect.poll(() => dockBadge(electronApp)).toBe('1');
     });
   });
 
   test.describe('Window Management', () => {
-    test('should keep a hidden window alive', async ({ electronApp }) => {
-      await electronApp.evaluate(({ BrowserWindow }) => {
-        BrowserWindow.getAllWindows()[0]?.hide();
+    test('should show a hidden window again', async ({ electronApp }) => {
+      await waitForAllFeatures(electronApp);
+      await chooseMenuItem(electronApp, 'Hide Window');
+      await expect.poll(() => isMainWindowVisible(electronApp)).toBe(false);
+
+      // What macOS reports for a click on the Dock icon.
+      await electronApp.evaluate(({ app }) => {
+        app.emit('activate');
       });
-      const windows = await electronApp.evaluate(({ BrowserWindow }) => {
-        return BrowserWindow.getAllWindows().map((w) => ({
-          isVisible: w.isVisible(),
-          isDestroyed: w.isDestroyed(),
-        }));
-      });
-
-      expect(windows.length).toBeGreaterThan(0);
-      expect(windows[0].isDestroyed).toBe(false);
-    });
-
-    test('should show a hidden window again', async ({ electronApp, mainWindow }) => {
-      await electronApp.evaluate(({ BrowserWindow }) => {
-        BrowserWindow.getAllWindows()[0]?.hide();
-      });
-
-      await electronApp.evaluate(({ BrowserWindow }) => {
-        const windows = BrowserWindow.getAllWindows();
-        if (windows.length > 0) {
-          windows[0].show();
-        }
-      });
-
-      // Window should be visible again (show() is async on macOS CI).
-      // Unauthenticated Chat may never paint, so skip rather than fail CI.
-      const shown = await waitForMainWindowVisible(electronApp, 5000);
-      test.skip(!shown, 'window remained hidden after show() (CI Chat paint / ready-to-show)');
-      expect(shown).toBe(true);
-    });
-
-    test('should remember window state', async ({ electronApp }) => {
-      await electronApp.evaluate(({ BrowserWindow }) => {
-        const window = BrowserWindow.getAllWindows()[0];
-        if (!window) {
-          throw new Error('No windows found');
-        }
-        if (window.isMaximized()) {
-          window.unmaximize();
-        }
-        // setSize is more reliable than setBounds on macOS CI frame chrome.
-        window.setSize(1024, 768);
-      });
-
-      const bounds = await electronApp.evaluate(({ BrowserWindow }) => {
-        return BrowserWindow.getAllWindows()[0]?.getBounds() ?? null;
-      });
-
-      // Product mins from windowWrapper; macos-latest chrome can miss 1024x768 by >80px.
-      expect(bounds).toBeTruthy();
-      expect(bounds?.width).toBeGreaterThanOrEqual(480);
-      expect(bounds?.height).toBeGreaterThanOrEqual(570);
+      await expect.poll(() => isMainWindowVisible(electronApp)).toBe(true);
     });
   });
 
   test.describe('Preferences', () => {
-    test('should toggle preferences', async ({ electronApp }) => {
-      const windowCount = await electronApp.evaluate(({ BrowserWindow }) => {
-        return BrowserWindow.getAllWindows().length;
-      });
-      expect(windowCount).toBeGreaterThan(0);
+    test('should toggle spell checker', async ({ electronApp }) => {
+      await waitForAllFeatures(electronApp);
+      expect(await spellChecker(electronApp)).toEqual({ disabledInMenu: false, active: true });
+
+      await chooseMenuItem(electronApp, 'Disable Spell Checker');
+      expect(await spellChecker(electronApp)).toEqual({ disabledInMenu: true, active: false });
+
+      await chooseMenuItem(electronApp, 'Disable Spell Checker');
+      expect(await spellChecker(electronApp)).toEqual({ disabledInMenu: false, active: true });
     });
 
-    test('should toggle spell checker', async ({ mainWindow }) => {
-      const webPreferences = await mainWindow.evaluate(() => {
-        return { spellcheck: true };
+    test('should keep a changed preference after a restart', async ({ electronApp }) => {
+      await waitForAllFeatures(electronApp);
+      await chooseMenuItem(electronApp, 'Disable Spell Checker');
+      const profileDir = await activeUserDataDir(electronApp);
+      await quitApp(electronApp);
+
+      const restarted = await relaunchProfile({
+        appPath: PROJECT_ROOT,
+        cwd: PROJECT_ROOT,
+        profileDir,
       });
-      expect(webPreferences).toBeDefined();
+      try {
+        await waitForAllFeatures(restarted);
+        expect(await spellChecker(restarted)).toEqual({ disabledInMenu: true, active: false });
+      } finally {
+        await closeElectronApp(restarted);
+      }
     });
   });
 
   test.describe('External Links', () => {
     test('should handle external links', async ({ electronApp, mainWindow }) => {
-      // Create a test link
+      await waitForAllFeatures(electronApp);
+      const openedInBrowser = await interceptBrowser(electronApp);
+      const start = mainWindow.url();
       await mainWindow.evaluate(() => {
-        const link = document.createElement('a');
-        link.href = 'https://github.com';
-        link.target = '_blank';
-        link.textContent = 'External Link';
-        link.id = 'test-external-link';
-        document.body.appendChild(link);
+        document.body.insertAdjacentHTML(
+          'beforeend',
+          '<a id="test-external-link" href="https://github.com/" target="_blank">External Link</a>'
+        );
       });
 
-      // Click the link
-      const link = await mainWindow.locator('#test-external-link');
-      await link.click();
+      await mainWindow.locator('#test-external-link').click();
 
-      // Should not navigate away from GogChat
-      await mainWindow.waitForTimeout(1000);
-      const url = await mainWindow.url();
-      expect(isHarnessUrl(url) || isChatUrl(url) || url.includes('google.com')).toBe(true);
-
-      // Clean up
-      await mainWindow.evaluate(() => {
-        document.getElementById('test-external-link')?.remove();
-      });
+      await expect.poll(openedInBrowser).toEqual(['https://github.com/']);
+      expect(mainWindow.url()).toBe(start);
+      expect(
+        await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length)
+      ).toBe(1);
     });
 
-    test('should allow Google domain navigation', async ({ mainWindow }) => {
-      const start = await mainWindow.url();
-      test.skip(
-        isHarnessUrl(start),
-        'Google-domain navigation is a Chat-origin policy; the local harness is file://'
-      );
-
-      // Navigate within Google domains should work
-      await mainWindow.evaluate(() => {
-        window.location.href = 'https://accounts.google.com';
+    test('should allow Google domain navigation', async ({ electronApp, mainWindow }) => {
+      await waitForAllFeatures(electronApp);
+      const openedInBrowser = await interceptBrowser(electronApp);
+      // Every address answers from inside the app, so the case needs no account and no network.
+      await electronApp.evaluate(({ session }) => {
+        session
+          .fromPartition('persist:account-0')
+          .protocol.handle(
+            'https',
+            () => new Response('<title>local</title>', { headers: { 'content-type': 'text/html' } })
+          );
       });
+      await mainWindow.goto('https://chat.google.com/');
 
-      const loaded = await waitForLoadStateBounded(mainWindow, 'domcontentloaded', 8_000);
-      const url = await mainWindow.url();
-      test.skip(!loaded && !isGoogleSurfaceUrl(url), 'accounts.google.com did not reach DCL on CI');
+      await mainWindow.evaluate(() => {
+        window.location.href = 'https://accounts.google.com/';
+      });
+      await expect.poll(() => mainWindow.url()).toBe('https://accounts.google.com/');
+      expect(await openedInBrowser()).toEqual([]);
 
-      // Should allow Google domain navigation
-      expect(isGoogleSurfaceUrl(url)).toBe(true);
+      await mainWindow.evaluate(() => {
+        window.location.href = 'https://example.com/';
+      });
+      await expect.poll(openedInBrowser).toEqual(['https://example.com/']);
+      expect(mainWindow.url()).toBe('https://accounts.google.com/');
     });
   });
 });
