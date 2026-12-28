@@ -99,16 +99,20 @@ describe('notificationBridge', () => {
     expect(created.tag).toBe('chat-message-1');
   });
 
-  it('defaults the tag and gives each instance its own id', async () => {
-    const { notify } = await loadDocument();
+  it('gives each untagged notification its own tag, also after a reload', async () => {
+    const before = await loadDocument();
+    before.notify('First');
+    before.notify('Second');
+    // Main replaces a banner that has the same tag, and banners outlive their page.
+    const after = await loadDocument();
+    const third = after.notify('Third');
 
-    notify('First');
-    notify('Second');
-
-    expect(mockSend.mock.calls.map(([, payload]) => payload)).toMatchObject([
-      { tag: 'notification-0', instanceId: 'n0' },
-      { tag: 'notification-1', instanceId: 'n1' },
-    ]);
+    const sent = mockSend.mock.calls.map(([, payload]) => payload);
+    expect(sent.map(({ instanceId }) => instanceId)).toEqual(['n0', 'n1', 'n0']);
+    expect(new Set(sent.map(({ tag }) => tag)).size).toBe(3);
+    // A page can read the tag, so the id of its private events must not be in it.
+    expect(third.tag).toMatch(/^notification-[0-9a-f]{32}-0$/);
+    expect(third.tag).not.toContain(sent[2].documentId);
   });
 
   it('overrides a document id forged inside a show event', async () => {
