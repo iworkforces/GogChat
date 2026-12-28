@@ -30,6 +30,7 @@ class MockNotification extends EventTarget {
   public badge: string;
   public requireInteraction: boolean;
   public silent: boolean | null;
+  public readonly actions: Notification['actions'] = [];
 
   private _id: string;
 
