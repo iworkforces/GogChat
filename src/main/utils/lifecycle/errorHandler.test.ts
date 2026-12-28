@@ -8,7 +8,7 @@
  * (extracted to break circular dependency).
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   SECRET_AUTH_URL,
   expectNoSentinels,
@@ -616,5 +616,192 @@ describe('ErrorHandler — log redaction', () => {
     expect(electron.app.quit).not.toHaveBeenCalled();
     expectNoSentinels(spies);
     push();
+  });
+});
+
+describe('ErrorHandler — uncaught exception dialog', () => {
+  const DIALOG_LIMIT_MS = 60_000;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.resetModules();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Fresh handler with its two process listeners detached, so that a case can call them itself. */
+  async function installDialog(dialog: ((error: unknown) => Promise<void> | null) | null) {
+    const { initializeErrorHandler, setExceptionDialog, destroyErrorHandler } =
+      await import('./errorHandler');
+    const { closeStartupAdmission } = await import('./startupAdmission');
+    const { app } = await import('electron');
+    const spies = spiesOf((await import('electron-log')).default);
+    initializeErrorHandler();
+    setExceptionDialog(dialog);
+    spies.error.mockClear();
+    const rejection = process.listeners('unhandledRejection').at(-1)!;
+    const exception = process.listeners('uncaughtException').at(-1)!;
+    process.off('unhandledRejection', rejection);
+    process.off('uncaughtException', exception);
+    return {
+      spies,
+      quit: vi.mocked(app.quit),
+      closeStartupAdmission,
+      destroyErrorHandler,
+      reject: (reason: unknown) => rejection(reason, Promise.resolve()),
+      raise: (error: unknown) => exception(error as Error, 'uncaughtException'),
+    };
+  }
+
+  it('keeps the app running after a rejection and never asks for the dialog', async () => {
+    const dialog = vi.fn(() => Promise.resolve());
+    const { spies, quit, reject } = await installDialog(dialog);
+
+    reject(makeSecretError());
+    await vi.advanceTimersByTimeAsync(2 * DIALOG_LIMIT_MS);
+
+    expect(spies.error).toHaveBeenCalledTimes(1);
+    expect(dialog).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+    expectNoSentinels(spies);
+  });
+
+  it('quits once the dialog is answered and drops the time limit', async () => {
+    const answer = Promise.withResolvers<void>();
+    const dialog = vi.fn(() => answer.promise);
+    const { quit, raise } = await installDialog(dialog);
+    const error = makeSecretError();
+
+    raise(error);
+    await vi.advanceTimersByTimeAsync(DIALOG_LIMIT_MS - 1);
+    expect(dialog).toHaveBeenCalledExactlyOnceWith(error);
+    expect(quit).not.toHaveBeenCalled();
+
+    answer.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(quit).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('quits at the time limit when nobody answers and ignores a late answer', async () => {
+    const answer = Promise.withResolvers<void>();
+    const { quit, raise } = await installDialog(() => answer.promise);
+
+    raise(new Error('first'));
+    await vi.advanceTimersByTimeAsync(DIALOG_LIMIT_MS);
+    expect(quit).toHaveBeenCalledTimes(1);
+
+    answer.resolve();
+    await vi.advanceTimersByTimeAsync(DIALOG_LIMIT_MS);
+    expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('only logs further errors while the dialog is open', async () => {
+    const answer = Promise.withResolvers<void>();
+    const dialog = vi.fn(() => answer.promise);
+    const { spies, quit, raise, reject } = await installDialog(dialog);
+
+    raise(makeSecretError());
+    raise(makeSecretError());
+    reject(makeSecretError());
+
+    expect(spies.error.mock.calls.map(([message]) => message as string)).toEqual([
+      '[ErrorHandler] Uncaught Exception:',
+      '[ErrorHandler] Critical error, initiating graceful shutdown',
+      '[ErrorHandler] Uncaught Exception:',
+      '[ErrorHandler] Unhandled Promise Rejection:',
+    ]);
+    answer.resolve();
+    await vi.advanceTimersByTimeAsync(DIALOG_LIMIT_MS);
+    expect(dialog).toHaveBeenCalledTimes(1);
+    expect(quit).toHaveBeenCalledTimes(1);
+    expectNoSentinels(spies, 4);
+  });
+
+  it.each([
+    ['no window can show it', () => null],
+    ['nothing has handed one over yet', null],
+    [
+      'opening it throws',
+      () => {
+        throw makeSecretError();
+      },
+    ],
+  ])('quits without a dialog when %s', async (_label, dialog) => {
+    const { spies, quit, raise } = await installDialog(dialog);
+
+    expect(() => raise(makeSecretError())).not.toThrow();
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(quit).toHaveBeenCalledTimes(1);
+    expectNoSentinels(spies, 2);
+  });
+
+  it('still quits when the dialog fails after it was opened', async () => {
+    const { spies, quit, raise } = await installDialog(() => Promise.reject(makeSecretError()));
+
+    raise(new Error('first'));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(quit).toHaveBeenCalledTimes(1);
+    expect(spies.error).toHaveBeenLastCalledWith(
+      '[ErrorHandler] Exception dialog failed:',
+      expect.objectContaining({ message: '[redacted]' })
+    );
+    expectNoSentinels(spies);
+  });
+
+  it('quits even when the log itself throws', async () => {
+    const { spies, quit, raise, reject } = await installDialog(null);
+    spies.error.mockImplementation(() => {
+      throw new Error('log is broken');
+    });
+
+    expect(() => reject(new Error('first'))).not.toThrow();
+    expect(() => raise(new Error('second'))).not.toThrow();
+    await vi.advanceTimersByTimeAsync(1000);
+    spies.error.mockReset();
+
+    expect(quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('only logs an exception that arrives during the shutdown', async () => {
+    const dialog = vi.fn(() => Promise.resolve());
+    const { spies, quit, raise, closeStartupAdmission } = await installDialog(dialog);
+    closeStartupAdmission();
+
+    raise(makeSecretError());
+    await vi.advanceTimersByTimeAsync(DIALOG_LIMIT_MS);
+
+    expect(spies.error).toHaveBeenCalledTimes(1);
+    expect(dialog).not.toHaveBeenCalled();
+    expect(quit).not.toHaveBeenCalled();
+  });
+
+  it('does not quit again when the user quits while the dialog is open', async () => {
+    const answer = Promise.withResolvers<void>();
+    const { quit, raise, closeStartupAdmission } = await installDialog(() => answer.promise);
+
+    raise(new Error('first'));
+    closeStartupAdmission();
+    answer.resolve();
+    await vi.advanceTimersByTimeAsync(DIALOG_LIMIT_MS);
+
+    expect(quit).not.toHaveBeenCalled();
+  });
+
+  it('forgets the dialog when the handler is destroyed', async () => {
+    const dialog = vi.fn(() => Promise.resolve());
+    const { quit, raise, destroyErrorHandler } = await installDialog(dialog);
+
+    destroyErrorHandler();
+    raise(new Error('late'));
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(dialog).not.toHaveBeenCalled();
+    expect(quit).toHaveBeenCalledTimes(1);
   });
 });

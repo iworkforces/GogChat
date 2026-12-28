@@ -18,6 +18,7 @@ This directory owns runtime lifecycle mechanics: feature execution, shared featu
 - `configProfiler.ts` - optional store-read profiling used by `cacheWarmer.runDevPostDeferred`; rides the cacheWarmer async chunk (not in `lib/main/index.js`). Must not write metrics JSON. Tests use a mocked monotonic `performance.now` (100_000-iteration case asserts exact call count and elapsed).
 - `cdpMetrics.ts` - local per-account FIFO JSON (`userData/cdp-metrics-account-N.json`, `MAX_RECORDS_PER_ACCOUNT = 1000`, no network). Written only by `features/cdpTelemetry`, which is opt-in (`GOGCHAT_CDP_TELEMETRY=1`); a normal launch neither reads nor changes the file. Best-effort; do not treat as load-bearing. Measure-first before any product edit.
 - `errorHandler.ts` / `errorUtils.ts` / `logger.ts` / `errors.ts` - process error handler, pure error helpers, electron-log wrapper, typed app errors.
+- `errorHandler.ts` is the only module that listens to `unhandledRejection` (one redacted log entry, the app keeps running) and `uncaughtException` (log, then `app.quit()` once). `features/reportExceptions.ts` hands it the dialog through `setExceptionDialog`; the quit waits for the answer, at most 60 s. Without a dialog (no visible window, unpackaged, or before that feature ran) it quits after 1 s. After `before-quit` an exception is only logged.
 - `cleanupTypes.ts` exists to break import cycles; keep it lightweight.
 
 ## Performance contract

@@ -110,7 +110,6 @@ export default defineConfig({
       // Electron ecosystem packages
       'electron-log',
       'electron-store',
-      'electron-unhandled',
       'electron-context-menu',
 
       // Other native/platform-specific modules

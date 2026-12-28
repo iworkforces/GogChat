@@ -2,7 +2,8 @@
  * Centralized error handling for the main process
  *
  * This module provides:
- * - Global error handlers for unhandled rejections and exceptions
+ * - The only process listeners for unhandled rejections (logged) and uncaught exceptions
+ *   (logged, shown in the dialog that reportExceptions.ts hands over, then `app.quit()`)
  * - Error context tracking (feature name, initialization phase)
  * - Graceful shutdown on critical errors
  * - Type-safe error utilities for catch blocks
@@ -15,6 +16,36 @@ import log from 'electron-log';
 import type Store from 'electron-store';
 import { sanitizeLogError } from '../../../shared/logSanitizer.js';
 import type { StoreType } from '../../../shared/types/config.js';
+import { isStartupAdmissionOpen } from './startupAdmission.js';
+
+/** How long the app waits for an answer to the exception dialog before it quits anyway. */
+const EXCEPTION_DIALOG_TIMEOUT_MS = 60_000;
+const QUIT_DELAY_MS = 1_000;
+
+/**
+ * Tells the user about an exception that ends the app. The promise settles once the dialog is
+ * answered. Returns null when no dialog can be shown.
+ */
+export type ExceptionDialog = (error: unknown) => Promise<void> | null;
+
+let exceptionDialog: ExceptionDialog | null = null;
+
+/** Hand over the dialog. Until then an uncaught exception ends the app without one. */
+export function setExceptionDialog(dialog: ExceptionDialog | null): void {
+  exceptionDialog = dialog;
+}
+
+/**
+ * Log an error that no caller can catch. Node ends the process at once when an
+ * `uncaughtException` listener throws, so a failing log must not get out of here.
+ */
+function logUnexpected(message: string, ...errors: Error[]): void {
+  try {
+    log.error(message, ...errors);
+  } catch {
+    // The log is the last place to report to. The app still has to reach app.quit().
+  }
+}
 
 /**
  * Error context provides additional information about where/when an error occurred
@@ -40,6 +71,7 @@ class ErrorHandler {
   private config: ErrorHandlerConfig;
   private errorContextStack: ErrorContext[] = [];
   private isInitialized = false;
+  private isEnding = false;
 
   constructor(config: ErrorHandlerConfig = {}) {
     this.config = {
@@ -88,29 +120,48 @@ class ErrorHandler {
    * Handle unhandled promise rejections
    */
   private handleUnhandledRejection(reason: unknown, _promise: Promise<unknown>): void {
-    log.error('[ErrorHandler] Unhandled Promise Rejection:', sanitizeLogError(reason));
+    logUnexpected('[ErrorHandler] Unhandled Promise Rejection:', sanitizeLogError(reason));
 
     // Don't quit on unhandled rejections, just log them
     // The app should continue running
   }
 
   /**
-   * Handle uncaught exceptions
+   * Handle uncaught exceptions: log, ask the user where possible, then quit exactly once.
+   * Nothing in here may throw, see {@link logUnexpected}.
    */
   private handleUncaughtException(error: Error): void {
-    log.error('[ErrorHandler] Uncaught Exception:', sanitizeLogError(error));
+    logUnexpected('[ErrorHandler] Uncaught Exception:', sanitizeLogError(error));
 
-    // Graceful shutdown on critical errors
-    if (this.config.gracefulShutdown) {
-      log.error('[ErrorHandler] Critical error, initiating graceful shutdown');
+    // A second exception, or one during the shutdown, adds nothing but the entry above.
+    if (!this.config.gracefulShutdown || this.isEnding || !isStartupAdmissionOpen()) return;
+    this.isEnding = true;
+    logUnexpected('[ErrorHandler] Critical error, initiating graceful shutdown');
 
-      // NOTE: Intentionally bare setTimeout — cannot use createTrackedTimeout here
-      // because resourceCleanup.ts imports from errorHandler.ts (toErrorMessage),
-      // creating a circular dependency. This is acceptable since it only fires
-      // during critical shutdown (uncaughtException) when cleanup is moot anyway.
-      setTimeout(() => {
-        app.quit();
-      }, 1000);
+    const answer = this.openExceptionDialog(error);
+    let hasQuit = false;
+    const quit = (): void => {
+      clearTimeout(timer);
+      // The user may have quit from the menu while the dialog was open.
+      if (hasQuit || !isStartupAdmissionOpen()) return;
+      hasQuit = true;
+      app.quit();
+    };
+    // NOTE: Intentionally bare setTimeout. After an uncaught exception the quit must not depend on
+    // the state of another module, and createTrackedTimeout may log. An answer clears it.
+    const timer = setTimeout(quit, answer ? EXCEPTION_DIALOG_TIMEOUT_MS : QUIT_DELAY_MS);
+    answer?.then(quit, (dialogError: unknown) => {
+      logUnexpected('[ErrorHandler] Exception dialog failed:', sanitizeLogError(dialogError));
+      quit();
+    });
+  }
+
+  private openExceptionDialog(error: Error): Promise<void> | null {
+    try {
+      return exceptionDialog?.(error) ?? null;
+    } catch (dialogError: unknown) {
+      logUnexpected('[ErrorHandler] Exception dialog failed:', sanitizeLogError(dialogError));
+      return null;
     }
   }
 
@@ -225,12 +276,14 @@ export function initializeErrorHandler(
 
 /**
  * Destroy the global error handler instance.
- * Clears the singleton so the next call to {@link getErrorHandler} creates a
- * fresh handler. Note: process-level `unhandledRejection`/`uncaughtException`
- * listeners registered by `initialize()` are intentionally left in place —
+ * Clears the exception dialog and the singleton, so the next call to
+ * {@link getErrorHandler} creates a fresh handler. Note: process-level
+ * `unhandledRejection`/`uncaughtException` listeners registered by
+ * `initialize()` are intentionally left in place —
  * Node.js does not surface a handle for them here, and they remain useful
  * for the remainder of the process lifetime.
  */
 export function destroyErrorHandler(): void {
   errorHandler = null;
+  exceptionDialog = null;
 }
