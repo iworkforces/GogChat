@@ -875,11 +875,6 @@ export function getWindowForAccount(accountIndex: AccountIndex): BrowserWindow |
   return accountManagerSingleton.getAccountWindow(accountIndex);
 }
 
-export function getAccountIndex(window: BrowserWindow): AccountIndex | null {
-  if (!accountManagerSingleton) return null;
-  return accountManagerSingleton.getAccountIndex(window);
-}
-
 /**
  * Convenience function: Create a new account window with isolated session partition
  * Shorthand for getAccountWindowManager().createAccountWindow(url, accountIndex)

@@ -306,7 +306,6 @@ import {
   flushAccountWindowsWrites,
   getMostRecentWindow as moduleGetMostRecentWindow,
   getWindowForAccount,
-  getAccountIndex as moduleGetAccountIndex,
   createAccountWindow as moduleCreateAccountWindow,
   getAccountForWebContents as moduleGetAccountForWebContents,
 } from './accountWindowManager';
@@ -1829,8 +1828,6 @@ describe('AccountWindowManager — module helpers', () => {
     destroyAccountWindowManager();
     expect(moduleGetMostRecentWindow()).toBeNull();
     expect(getWindowForAccount(asAccountIndex(0))).toBeNull();
-    const w = new h.MockBW() as unknown as Electron.BrowserWindow;
-    expect(moduleGetAccountIndex(w)).toBeNull();
     expect(moduleGetAccountForWebContents(asWebContentsId(1))).toBeNull();
   });
 
@@ -1847,7 +1844,6 @@ describe('AccountWindowManager — module helpers', () => {
 
     expect(moduleGetMostRecentWindow()).toBe(w);
     expect(getWindowForAccount(asAccountIndex(0))).toBe(w);
-    expect(moduleGetAccountIndex(w)).toBe(0);
     const wcId = (w as unknown as MockBWInstance).webContents.id;
     expect(moduleGetAccountForWebContents(asWebContentsId(wcId))).toBe(0);
   });

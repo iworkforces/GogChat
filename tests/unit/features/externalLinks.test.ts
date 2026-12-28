@@ -54,7 +54,6 @@ vi.mock('../../../src/main/utils/lifecycle/resourceCleanup', () => ({
 
 // ── accountWindowManager stub ─────────────────────────────────────────────────
 // Controlled mocks — set per test.
-const mockGetAccountIndex = vi.fn();
 const mockCreateAccountWindow = vi.fn();
 const mockIsBootstrap = vi.fn();
 const mockMarkAsBootstrap = vi.fn();
@@ -65,7 +64,6 @@ const mockGetAccountURL = vi.fn();
 const mockLoadAccountURL = vi.fn().mockReturnValue(true);
 
 vi.mock('../../../src/main/utils/account/accountWindowManager', () => ({
-  getAccountIndex: (...args: unknown[]) => mockGetAccountIndex(...args),
   getWindowForAccount: vi.fn().mockReturnValue(null),
   createAccountWindow: (...args: unknown[]) => mockCreateAccountWindow(...args),
   getAccountWindowManager: () => ({
@@ -115,6 +113,7 @@ import type { BrowserWindow } from 'electron';
 // We do this by inspecting the calls to webContents.on after running the default
 // export.
 import { installExternalLinkGuards } from '../../../src/main/features/externalLinks';
+import { asAccountIndex } from '../../../src/shared/types/branded';
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
@@ -127,7 +126,6 @@ describe('routeAccountUrl — bootstrap guard', () => {
 
     // Source window is account 0 (the main Chat window)
     sourceWindow = makeWindow('https://chat.google.com/u/0/');
-    mockGetAccountIndex.mockReturnValue(0);
   });
 
   /**
@@ -140,6 +138,7 @@ describe('routeAccountUrl — bootstrap guard', () => {
     const preventDefaultSpy = vi.fn();
     installExternalLinkGuards(
       window.webContents as unknown as Electron.WebContents,
+      asAccountIndex(0),
       window as unknown as BrowserWindow
     );
 

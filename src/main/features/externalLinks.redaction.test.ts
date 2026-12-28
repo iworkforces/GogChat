@@ -6,6 +6,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
+import { asAccountIndex } from '../../shared/types/branded.js';
 import {
   SECRET_AUTH_URL,
   expectNoSentinels,
@@ -63,7 +64,6 @@ vi.mock('../utils/account/accountWindowManager.js', () => ({
     getAccountWindow: vi.fn().mockReturnValue(null),
   }),
   createAccountWindow: mocks.createAccountWindow,
-  getAccountIndex: vi.fn().mockReturnValue(0),
 }));
 vi.mock('../utils/account/accountNavigation.js', () => ({
   loadAccountURL: mocks.loadAccountURL,
@@ -99,7 +99,11 @@ async function install(currentUrl?: string | (() => string), hostUrl?: string | 
   const feature = await import('./externalLinks.js');
   const { win, wc, getURL } = makeWindow(currentUrl);
   const host = hostUrl === undefined ? win : makeWindow(hostUrl).win;
-  const dispose = feature.installExternalLinkGuards(wc as unknown as Electron.WebContents, host);
+  const dispose = feature.installExternalLinkGuards(
+    wc as unknown as Electron.WebContents,
+    asAccountIndex(0),
+    host
+  );
   const setHandler = wc.setWindowOpenHandler as ReturnType<typeof vi.fn>;
   const openHandler = setHandler.mock.calls[0]?.[0] as OpenHandler;
   const willNavigate = (url: string) => {

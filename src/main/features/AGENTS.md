@@ -38,8 +38,9 @@ Security phase features (no deps): `reportExceptions`, `mediaPermissions` (fire-
 
 ## Multi-account feature attach
 
-- `externalLinks` subscribes to `accountWebContentsHooks` and installs open/will-navigate guards on **each** account WebContents (backfill on subscribe). Cleanup must unsubscribe hooks.
-- Cross-account Chat routing and deep links use URL `/u/N/`, `focusAccount` (hydrate) **then** `loadAccountURL` / `getAccountURL` — never host-window `loadURL` under WebContentsView. Dehydrated BrowserWindow accounts are `hasAccount=true` with no live WebContents until focus.
+- `externalLinks` subscribes to `accountWebContentsHooks` and installs open/will-navigate guards on **each** account WebContents (backfill on subscribe). `installExternalLinkGuards(webContents, accountIndex, hostWindow)` takes the sending account from that hook, never from the host window, which under WebContentsView only knows the account shown last. Cleanup must unsubscribe hooks.
+- A Chat link stays in the account whose page opened it, for new windows and for navigation inside the page, whatever number its path carries: every account signs in within its own partition. One exception: account 0 sends a `/u/N/` link with N of 1 or higher to app account N and creates a missing one as bootstrap, because that is how accounts are added.
+- That exception and deep links (`deepLinkHandler`, which goes by the URL alone) use URL `/u/N/`, `focusAccount` (hydrate) **then** `loadAccountURL` / `getAccountURL` — never host-window `loadURL` under WebContentsView. Dehydrated BrowserWindow accounts are `hasAccount=true` with no live WebContents until focus.
 - `closeToTray` / sparse dehydrate use `listAccountIndices()` and skip account-0.
 
 ## Menu actions
