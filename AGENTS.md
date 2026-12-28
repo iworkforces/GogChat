@@ -84,7 +84,7 @@ Hotspots (>400 prod lines): `accountViewManager.ts` (805), `accountWindowManager
 - Hand-edit or stage `generated/featurePlan.ts`. Runtime feature registration.
 - Flip default account backend without measured evidence + explicit decision.
 - WCV `hostWindow.loadURL`. `loadURL` over Google auth. `peekAccountWindowManager()` constructing a singleton.
-- Pressure-dehydrate account-0. Dense `0..count-1` instead of `listAccountIndices()`.
+- Park account-0 from the idle timer or when the main window closes. Dense `0..count-1` instead of `listAccountIndices()`.
 - Sample WCV host-only WebContents. Call document-load / `account-0-ready` first paint or first interaction.
 - Export metrics from `runDevPostDeferred`. Memory units other than **MB**.
 - Raise `mainBundleSize` to “fix” CI. Package bytes ≠ startup win.

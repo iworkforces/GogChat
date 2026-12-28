@@ -29,7 +29,7 @@ GogChat is an unofficial macOS desktop wrapper for Google Chat, built with Elect
 - Dual backends behind `IAccountWindowManager`: BrowserWindow is the default; WebContentsView is opt-in via `app.useWebContentsView`
 - WebContents-first navigation (`loadAccountURL`); the WebContentsView host window is never navigated
 - Bootstrap login window promotion after authentication
-- Idle account session maintenance for cache cleanup; memory-pressure dehydration never targets account 0
+- Idle account session maintenance for cache cleanup; idle parking never targets account 0
 
 ### Security
 

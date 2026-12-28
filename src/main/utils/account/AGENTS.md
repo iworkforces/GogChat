@@ -17,7 +17,7 @@ This directory owns multi-account window/view backends and per-account session p
 - `routeAccountWindow` applies the _requested_ URL after a successful hydrate when it differs from the restored snapshot and the window is not mid Google auth. `hydrateAccount` itself still must not `loadURL`.
 - `externalLinks.routeAccountUrl` must `focusAccount` (hydrate) before `loadAccountURL` — dehydrated BW accounts are `hasAccount=true` with no live WebContents.
 - Import each module by path. Do not add a barrel `index.ts`.
-- Session maintenance (`accountSessionMaintenance.ts`) clears code caches on idle, HTTP cache / service-worker timers, and pressure-dehydrates non-0 accounts; never account-0.
+- Session maintenance (`accountSessionMaintenance.ts`) clears the code cache, the HTTP cache and service workers of idle accounts. It never parks an account.
 - `listAccountIndices()` is sparse-safe (sorted, includes live + dehydrated-parked). `hasAccount()` is true for live **and** dehydrated-parked. `isAccountVisible()` is frontmost UI only. Do not loop `0..getAccountCount()-1` for live accounts (`closeToTray` and shutdown snapshot via `peekAccountWindowManager()?.listAccountIndices()`).
 - BrowserWindow `dehydrateAccount` / `hydrateAccount` must notify hooks (destroy then create) so multi-account feature guards reinstall after restore. WCV create/switch/park/hydrate/unregister go through one private helper that sets `resourceState` and reapplies throttle on child views only (never the host WebContents): account 0 unthrottled; visible secondary unthrottled; hidden-live and dehydrated-parked secondary throttled. Parking the frontmost promotes a fallback (prefer account-0) and is refused when no fallback exists.
 - `destroyAccountWindowManager()` runs `destroyAll` once, then `resetAccountViewManagerSingleton()` so WCV is not double-destroyed and the next `getAccountViewManager()` is fresh.
@@ -56,7 +56,7 @@ This directory owns multi-account window/view backends and per-account session p
   - `isDehydrated` is **only** true for `dehydrated-parked`, never for mere switch-away.
   - Account 0 and bootstrap accounts are never parked on WCV.
   - Parking a frontmost non-0 account promotes a visible fallback (prefer account-0). Refuse to park the last visible account when no fallback exists.
-- Memory-pressure dehydration **never** targets account-0 (BW pressure path aligned with AGENTS).
+- The BW idle timer and closing the main window (`closeToTray`) **never** park account-0 or an account in its first sign-in.
 - Keep backend-specific behavior behind the shared manager contract whenever possible.
 - BW `routeAccountWindow` hydrates only when `isDehydrated===true`. WCV does not use the router; `switchToAccount` also fronts hidden-live.
 
@@ -70,7 +70,7 @@ This directory owns multi-account window/view backends and per-account session p
 
 - Features (`externalLinks`, `deepLinkHandler`, `appMenu`, bootstrap promotion) must use `accountNavigation` + `focusAccount`, not host `BrowserWindow.loadURL`, under WCV.
 - Content-loaded metrics in `registerAppReady` use `getAccountWebContents(0)`.
-- Session pressure / close-to-tray use sparse `listAccountIndices` and never dehydrate account-0 under pressure.
+- Close-to-tray uses sparse `listAccountIndices` and never parks account-0.
 
 ## Change checklist
 

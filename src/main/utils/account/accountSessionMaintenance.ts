@@ -5,13 +5,10 @@
  * code caches for accounts that have been idle beyond a threshold. This frees
  * memory tied to compiled JS without touching cookies, localStorage, or IDB.
  *
- * The {@link AccountActivityTracker} is a general-purpose timestamp registry —
- * T12 will reuse it with a different threshold (5 min) for window dehydration.
- *
  * @module accountSessionMaintenance
  */
 
-import { app, session } from 'electron';
+import { session } from 'electron';
 import log from 'electron-log';
 import { configGet } from '../../config.js';
 import { cancelTrackedInterval, createTrackedInterval } from '../lifecycle/resourceCleanup.js';
@@ -32,9 +29,6 @@ const HTTP_CACHE_IDLE_THRESHOLD_MS = 2 * 60 * 60 * 1000;
 
 /** Idle threshold for service worker storage clearing (6 hours). */
 const SERVICE_WORKER_IDLE_THRESHOLD_MS = 6 * 60 * 60 * 1000;
-
-/** Idle threshold for memory-pressure-triggered dehydration (30 seconds). */
-const PRESSURE_IDLE_THRESHOLD_MS = 30 * 1000;
 
 /**
  * Per-account activity timestamp registry.
@@ -60,27 +54,6 @@ export class AccountActivityTracker {
    */
   getLastActivity(accountIndex: AccountIndex): number | undefined {
     return this.lastActivity.get(accountIndex);
-  }
-
-  /**
-   * Return account indices whose last activity is older than `thresholdMs`.
-   *
-   * Accounts in `excludeIndices` (e.g. accounts being interacted with right now)
-   * are filtered out. Accounts with no recorded activity are NOT considered idle —
-   * they have never been seen, so we have no signal to act on.
-   */
-  getIdleAccounts(thresholdMs: number, excludeIndices?: Set<AccountIndex>): AccountIndex[] {
-    const now = Date.now();
-    const idle: AccountIndex[] = [];
-    for (const [accountIndex, lastTime] of this.lastActivity) {
-      if (excludeIndices?.has(accountIndex)) {
-        continue;
-      }
-      if (now - lastTime >= thresholdMs) {
-        idle.push(accountIndex);
-      }
-    }
-    return idle;
   }
 
   /**
@@ -131,7 +104,6 @@ export class AccountActivityTracker {
 // ─── Maintenance scheduler ───────────────────────────────────────────────────
 
 let maintenanceInterval: NodeJS.Timeout | null = null;
-let pressureHandler: (() => void) | null = null;
 let maintenanceOwner: IAccountWindowManager | null = null;
 
 /** Read on every tick so a Preferences change applies without restarting the scheduler. */
@@ -168,7 +140,7 @@ function runMaintenanceTick(tracker: AccountActivityTracker, manager: IAccountWi
   );
 
   // Conservative mode skips only the periodic HTTP-cache and service-worker
-  // tiers; the code-cache tier and the pressure path are unaffected.
+  // tiers; the code-cache tier is unaffected.
   const conservative = isConservativeMode();
   const httpCacheIdle = conservative ? [] : twoHourIdle;
   const serviceWorkerIdle = conservative ? [] : sixHourIdle;
@@ -261,46 +233,8 @@ export function startSessionMaintenance(
     'accountSessionMaintenance'
   );
 
-  // Register memory pressure handler to shed idle renderers.
-  // macOS sends 'memory-pressure' when the system is low on RAM. We dehydrate
-  // idle non-primary accounts only — account-0 stays live for badge/notification
-  // reliability (Open Q2 / KD3).
-  pressureHandler = () => {
-    const pressureIdle = tracker.getIdleAccounts(PRESSURE_IDLE_THRESHOLD_MS);
-    let dehydratedCount = 0;
-    for (const idx of pressureIdle) {
-      // Never dehydrate account-0 under pressure (aligns with blur timer + WCV).
-      if (Number(idx) === 0) {
-        continue;
-      }
-      // Bootstrap accounts must never be dehydrated — they are mid-auth.
-      if (manager.isBootstrap(idx)) {
-        continue;
-      }
-      // Only dehydrate if the account is not already dehydrated.
-      if (!manager.isDehydrated(idx)) {
-        manager.dehydrateAccount(idx);
-        dehydratedCount++;
-      }
-    }
-    if (dehydratedCount > 0) {
-      log.info(
-        `[AccountSessionMaintenance] Memory pressure: dehydrated ${dehydratedCount} idle account(s)`
-      );
-    }
-  };
-  // Guard: in unit-test environments where `electron` is partially mocked,
-  // `app` may be missing. Wrap registration so a missing export does not throw.
-  try {
-    asType<NodeJS.EventEmitter>(app).on('memory-pressure', pressureHandler);
-  } catch (error: unknown) {
-    log.debug(
-      `[AccountSessionMaintenance] memory-pressure handler not registered: ${toErrorMessage(error)}`
-    );
-  }
-
   log.info(
-    '[AccountSessionMaintenance] Scheduler started (5-min tick; thresholds: 30-min code cache, 2-hr HTTP cache, 6-hr service workers; memory-pressure handler armed)'
+    '[AccountSessionMaintenance] Scheduler started (5-min tick; thresholds: 30-min code cache, 2-hr HTTP cache, 6-hr service workers)'
   );
 }
 
@@ -319,14 +253,6 @@ export function stopSessionMaintenance(owner?: IAccountWindowManager): void {
     cancelTrackedInterval(maintenanceInterval);
     maintenanceInterval = null;
     log.info('[AccountSessionMaintenance] Scheduler stopped');
-  }
-  if (pressureHandler) {
-    try {
-      asType<NodeJS.EventEmitter>(app).removeListener('memory-pressure', pressureHandler);
-    } catch {
-      // app missing in test environments — ignore
-    }
-    pressureHandler = null;
   }
   maintenanceOwner = null;
 }

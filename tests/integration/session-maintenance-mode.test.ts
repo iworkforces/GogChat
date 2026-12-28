@@ -5,8 +5,7 @@
  * demand under a shifted clock with `session.fromPartition` spied for that one
  * synchronous call, and a quit/relaunch of the same profile proves the saved
  * selection. Conservative mode must suppress periodic HTTP-cache and
- * service-worker clearing while code-cache trimming and memory-pressure
- * dehydration stay active.
+ * service-worker clearing while code-cache trimming stays active.
  */
 
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
@@ -39,7 +38,6 @@ const HARNESS_URL = pathToFileURL(
 const MINUTE_MS = 60_000;
 const HTTP_BAND_MS = 121 * MINUTE_MS;
 const SERVICE_WORKER_BAND_MS = 361 * MINUTE_MS;
-const PRESSURE_BAND_MS = 362 * MINUTE_MS;
 const SPARSE_ACCOUNTS = [2, 5];
 
 const MODE_ITEM = ['Preferences', 'Session Maintenance'] as const;
@@ -166,19 +164,6 @@ function runTick(app: LaunchedElectronApp, offsetMs: number): Promise<TickCalls>
   }, offsetMs);
 }
 
-/** Emit the macOS memory-pressure event with the clock shifted so every tracked account is idle. */
-function emitPressure(app: LaunchedElectronApp, offsetMs: number): Promise<void> {
-  return app.evaluate(({ app: electronApp }, shift) => {
-    const originalNow = Date.now;
-    Date.now = () => originalNow() + shift;
-    try {
-      (electronApp as unknown as NodeJS.EventEmitter).emit('memory-pressure');
-    } finally {
-      Date.now = originalNow;
-    }
-  }, offsetMs);
-}
-
 function radioState(app: LaunchedElectronApp): Promise<RadioState | null> {
   return app.evaluate(
     ({ Menu }, labels) => {
@@ -220,7 +205,7 @@ const BACKENDS: readonly Backend[] = ['browser-window', 'web-contents-view'];
 
 for (const backend of BACKENDS) {
   test.describe(`session maintenance mode (${backend})`, () => {
-    test('applies the native choice live, keeps it across restart, and keeps pressure handling', async () => {
+    test('applies the native choice live and keeps it across restart', async () => {
       test.setTimeout(240_000);
       const userData = await realpath(
         await mkdtemp(path.join(tmpdir(), `gogchat-maintenance-${backend}-`))
@@ -272,22 +257,6 @@ for (const backend of BACKENDS) {
         await chooseMode(app, CONSERVATIVE_LABEL);
         expect((await radioState(app))?.conservative).toBe(true);
         expect(await runTick(app, SERVICE_WORKER_BAND_MS)).toEqual({
-          code: partitions,
-          http: [],
-          serviceWorker: [],
-        });
-
-        // Pressure handling stays armed: idle non-zero accounts dehydrate, account 0 never does.
-        await emitPressure(app, PRESSURE_BAND_MS);
-        const afterPressure = await accounts(app);
-        expect(afterPressure.dehydrated).toEqual(
-          afterPressure.indices.filter(
-            (index) => index !== 0 && !afterPressure.bootstrap.includes(index)
-          )
-        );
-        expect(afterPressure.dehydrated).toEqual(expect.arrayContaining(SPARSE_ACCOUNTS));
-        expect(afterPressure.dehydrated).not.toContain(0);
-        expect(await runTick(app, PRESSURE_BAND_MS)).toEqual({
           code: partitions,
           http: [],
           serviceWorker: [],

@@ -2,8 +2,8 @@
  * Unit tests for accountSessionMaintenance — activity tracker + 5-min scheduler.
  *
  * Covers:
- *   - AccountActivityTracker: recordActivity, getLastActivity, getIdleAccounts,
- *     excludeIndices filtering, clear semantics
+ *   - AccountActivityTracker: recordActivity, getLastActivity,
+ *     classifyIdleAccounts, excludeIndices filtering, clear semantics
  *   - startSessionMaintenance: 5-min tick scheduling, idle threshold (30 min),
  *     bootstrap exclusion, partition resolution
  *   - stopSessionMaintenance: idempotent
@@ -17,9 +17,6 @@ const {
   mockClearCache,
   mockClearStorageData,
   mockFromPartition,
-  mockAppOn,
-  mockAppRemoveListener,
-  appListeners,
   maintenanceConfig,
 } = vi.hoisted(() => {
   const maintenanceConfig = { mode: undefined as unknown, throwOnRead: false };
@@ -31,24 +28,11 @@ const {
     clearCache: mockClearCache,
     clearStorageData: mockClearStorageData,
   }));
-  const appListeners = new Map<string, Set<(...args: unknown[]) => void>>();
-  const mockAppOn = vi.fn((event: string, handler: (...args: unknown[]) => void) => {
-    if (!appListeners.has(event)) {
-      appListeners.set(event, new Set());
-    }
-    appListeners.get(event)!.add(handler);
-  });
-  const mockAppRemoveListener = vi.fn((event: string, handler: (...args: unknown[]) => void) => {
-    appListeners.get(event)?.delete(handler);
-  });
   return {
     mockClearCodeCaches,
     mockClearCache,
     mockClearStorageData,
     mockFromPartition,
-    mockAppOn,
-    mockAppRemoveListener,
-    appListeners,
     maintenanceConfig,
   };
 });
@@ -56,10 +40,6 @@ const {
 vi.mock('electron', () => ({
   session: {
     fromPartition: mockFromPartition,
-  },
-  app: {
-    on: mockAppOn,
-    removeListener: mockAppRemoveListener,
   },
 }));
 
@@ -167,45 +147,6 @@ describe('AccountActivityTracker', () => {
     });
   });
 
-  describe('getIdleAccounts', () => {
-    it('returns empty array when no accounts are tracked', () => {
-      const t = new AccountActivityTracker();
-      expect(t.getIdleAccounts(THIRTY_MIN)).toEqual([]);
-    });
-
-    it('does not consider accounts idle before threshold elapses', () => {
-      const t = new AccountActivityTracker();
-      t.recordActivity(0);
-      vi.advanceTimersByTime(THIRTY_MIN - 1);
-      expect(t.getIdleAccounts(THIRTY_MIN)).toEqual([]);
-    });
-
-    it('returns accounts idle beyond threshold', () => {
-      const t = new AccountActivityTracker();
-      t.recordActivity(0);
-      t.recordActivity(1);
-      vi.advanceTimersByTime(THIRTY_MIN);
-      expect(t.getIdleAccounts(THIRTY_MIN).sort()).toEqual([0, 1]);
-    });
-
-    it('excludes accounts in excludeIndices set', () => {
-      const t = new AccountActivityTracker();
-      t.recordActivity(0);
-      t.recordActivity(1);
-      t.recordActivity(2);
-      vi.advanceTimersByTime(THIRTY_MIN);
-      expect(t.getIdleAccounts(THIRTY_MIN, new Set([1])).sort()).toEqual([0, 2]);
-    });
-
-    it('returns only the accounts past threshold when activity is mixed', () => {
-      const t = new AccountActivityTracker();
-      t.recordActivity(0);
-      vi.advanceTimersByTime(THIRTY_MIN);
-      t.recordActivity(1); // recent
-      expect(t.getIdleAccounts(THIRTY_MIN)).toEqual([0]);
-    });
-  });
-
   describe('clear', () => {
     it('removes all recorded activity', () => {
       const t = new AccountActivityTracker();
@@ -214,7 +155,6 @@ describe('AccountActivityTracker', () => {
       t.clear();
       expect(t.getLastActivity(0)).toBeUndefined();
       expect(t.getLastActivity(1)).toBeUndefined();
-      expect(t.getIdleAccounts(0)).toEqual([]);
     });
   });
 
@@ -543,133 +483,6 @@ describe('Singleton getAccountActivityTracker / destroyAccountActivityTracker', 
   });
 });
 
-describe('startSessionMaintenance — memory pressure handler', () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
-    mockAppOn.mockClear();
-    mockAppRemoveListener.mockClear();
-    appListeners.clear();
-    destroyAccountActivityTracker();
-  });
-
-  afterEach(() => {
-    stopSessionMaintenance();
-    destroyAccountActivityTracker();
-    vi.useRealTimers();
-  });
-
-  function firePressure(): void {
-    const handlers = appListeners.get('memory-pressure');
-    if (handlers) {
-      for (const h of handlers) {
-        h();
-      }
-    }
-  }
-
-  it('registers a memory-pressure handler on startSessionMaintenance', () => {
-    const tracker = new AccountActivityTracker();
-    const manager = makeManager();
-    startSessionMaintenance(tracker, manager);
-    expect(mockAppOn).toHaveBeenCalledWith('memory-pressure', expect.any(Function));
-    expect(appListeners.get('memory-pressure')?.size).toBe(1);
-  });
-
-  it('dehydrates idle non-zero accounts (>= 30s) on memory pressure', () => {
-    const tracker = new AccountActivityTracker();
-    const dehydrateAccount = vi.fn();
-    const manager = makeManager({ dehydrateAccount });
-    tracker.recordActivity(0);
-    tracker.recordActivity(1);
-    startSessionMaintenance(tracker, manager);
-
-    // Advance past the 30-second pressure threshold
-    vi.advanceTimersByTime(30 * 1000);
-    firePressure();
-
-    // Account-0 is never dehydrated under pressure (badge/notification reliability).
-    expect(dehydrateAccount).toHaveBeenCalledTimes(1);
-    expect(dehydrateAccount).not.toHaveBeenCalledWith(0);
-    expect(dehydrateAccount).toHaveBeenCalledWith(1);
-  });
-
-  it('does NOT dehydrate accounts that are still active (< 30s idle)', () => {
-    const tracker = new AccountActivityTracker();
-    const dehydrateAccount = vi.fn();
-    const manager = makeManager({ dehydrateAccount });
-    tracker.recordActivity(0);
-    startSessionMaintenance(tracker, manager);
-
-    vi.advanceTimersByTime(30 * 1000 - 1);
-    firePressure();
-
-    expect(dehydrateAccount).not.toHaveBeenCalled();
-  });
-
-  it('skips bootstrap accounts on memory pressure', () => {
-    const tracker = new AccountActivityTracker();
-    const dehydrateAccount = vi.fn();
-    const isBootstrap = vi.fn((idx: number) => idx === 1);
-    const manager = makeManager({ dehydrateAccount, isBootstrap });
-    tracker.recordActivity(0);
-    tracker.recordActivity(1);
-    tracker.recordActivity(2);
-    startSessionMaintenance(tracker, manager);
-
-    vi.advanceTimersByTime(30 * 1000);
-    firePressure();
-
-    // 0 skipped (primary), 1 skipped (bootstrap), 2 dehydrated
-    expect(dehydrateAccount).toHaveBeenCalledTimes(1);
-    expect(dehydrateAccount).toHaveBeenCalledWith(2);
-    expect(dehydrateAccount).not.toHaveBeenCalledWith(0);
-    expect(dehydrateAccount).not.toHaveBeenCalledWith(1);
-  });
-
-  it('skips already-dehydrated accounts on memory pressure', () => {
-    const tracker = new AccountActivityTracker();
-    const dehydrateAccount = vi.fn();
-    const isDehydrated = vi.fn((idx: number) => idx === 1);
-    const manager = makeManager({ dehydrateAccount, isDehydrated });
-    tracker.recordActivity(0);
-    tracker.recordActivity(1);
-    tracker.recordActivity(2);
-    startSessionMaintenance(tracker, manager);
-
-    vi.advanceTimersByTime(30 * 1000);
-    firePressure();
-
-    expect(dehydrateAccount).toHaveBeenCalledTimes(1);
-    expect(dehydrateAccount).toHaveBeenCalledWith(2);
-    expect(dehydrateAccount).not.toHaveBeenCalledWith(0);
-    expect(dehydrateAccount).not.toHaveBeenCalledWith(1);
-  });
-
-  it('removes the memory-pressure listener on stopSessionMaintenance', () => {
-    const tracker = new AccountActivityTracker();
-    const manager = makeManager();
-    startSessionMaintenance(tracker, manager);
-    expect(appListeners.get('memory-pressure')?.size).toBe(1);
-
-    stopSessionMaintenance();
-
-    expect(mockAppRemoveListener).toHaveBeenCalledWith('memory-pressure', expect.any(Function));
-    expect(appListeners.get('memory-pressure')?.size).toBe(0);
-  });
-
-  it('does NOT dehydrate when no accounts are idle', () => {
-    const tracker = new AccountActivityTracker();
-    const dehydrateAccount = vi.fn();
-    const manager = makeManager({ dehydrateAccount });
-    startSessionMaintenance(tracker, manager);
-
-    firePressure();
-
-    expect(dehydrateAccount).not.toHaveBeenCalled();
-  });
-});
-
 describe('session maintenance mode policy', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -680,9 +493,6 @@ describe('session maintenance mode policy', () => {
     mockClearCache.mockClear();
     mockClearStorageData.mockClear();
     mockFromPartition.mockClear();
-    mockAppOn.mockClear();
-    mockAppRemoveListener.mockClear();
-    appListeners.clear();
     vi.mocked(log.debug).mockClear();
     vi.mocked(log.warn).mockClear();
     destroyAccountActivityTracker();
@@ -705,12 +515,6 @@ describe('session maintenance mode policy', () => {
     }
     startSessionMaintenance(tracker, manager);
     return { tracker, manager };
-  }
-
-  function firePressure(): void {
-    for (const handler of appListeners.get('memory-pressure') ?? []) {
-      handler();
-    }
   }
 
   it.each([
@@ -826,21 +630,6 @@ describe('session maintenance mode policy', () => {
     });
   });
 
-  it('keeps memory-pressure dehydration armed in conservative mode', () => {
-    maintenanceConfig.mode = 'conservative';
-    const dehydrateAccount = vi.fn();
-    const isBootstrap = vi.fn((idx: number) => idx === 1);
-    startOne({ dehydrateAccount, isBootstrap }, 0, 1, 2);
-
-    vi.advanceTimersByTime(30 * 1000);
-    firePressure();
-
-    expect(dehydrateAccount).toHaveBeenCalledTimes(1);
-    expect(dehydrateAccount).toHaveBeenCalledWith(2);
-    expect(mockClearCache).not.toHaveBeenCalled();
-    expect(mockClearStorageData).not.toHaveBeenCalled();
-  });
-
   it('keeps single-owner start and stop semantics in conservative mode', () => {
     maintenanceConfig.mode = 'conservative';
     const tracker = new AccountActivityTracker();
@@ -849,12 +638,10 @@ describe('session maintenance mode policy', () => {
     tracker.recordActivity(0);
     startSessionMaintenance(tracker, owner);
     startSessionMaintenance(tracker, other);
-    expect(appListeners.get('memory-pressure')?.size).toBe(1);
 
     stopSessionMaintenance(other);
     vi.advanceTimersByTime(THIRTY_MIN);
     expect(mockClearCodeCaches).toHaveBeenCalledTimes(1);
-    expect(appListeners.get('memory-pressure')?.size).toBe(1);
 
     stopSessionMaintenance(owner);
     stopSessionMaintenance(owner);
@@ -862,23 +649,18 @@ describe('session maintenance mode policy', () => {
     mockClearCodeCaches.mockClear();
     vi.advanceTimersByTime(SIX_HOURS);
     expect(mockClearCodeCaches).not.toHaveBeenCalled();
-    expect(appListeners.get('memory-pressure')?.size).toBe(0);
   });
 
-  it('final teardown stops ticks and pressure handling regardless of mode', () => {
+  it('final teardown stops ticks regardless of mode', () => {
     maintenanceConfig.mode = 'conservative';
-    const dehydrateAccount = vi.fn();
     const tracker = getAccountActivityTracker();
     tracker.recordActivity(1);
-    startSessionMaintenance(tracker, makeManager({ dehydrateAccount }));
+    startSessionMaintenance(tracker, makeManager());
 
     destroyAccountActivityTracker();
     vi.advanceTimersByTime(SIX_HOURS);
-    firePressure();
 
     expect(mockClearCodeCaches).not.toHaveBeenCalled();
-    expect(dehydrateAccount).not.toHaveBeenCalled();
-    expect(appListeners.get('memory-pressure')?.size).toBe(0);
   });
 
   describe('Playwright tick hook', () => {
