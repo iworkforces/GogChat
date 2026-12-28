@@ -596,7 +596,7 @@ describe('deepLinkHandler', () => {
         0,
       ],
       [
-        'such a page, but Chat has loaded before',
+        'such a page while no login is watched',
         'https://workspace.google.com/products/chat/',
         false,
         1,

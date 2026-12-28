@@ -1,9 +1,9 @@
 /**
  * Bootstrap Watcher Utility
  *
- * Watches the page of an account until its first sign-in has finished.
- * bootstrapPromotion.ts starts it for every account page, and deepLinkHandler.ts
- * asks whether a sign-in is still going on.
+ * Watches the page of an account until a sign-in has finished.
+ * bootstrapPromotion.ts starts it for every new account page and again when a page
+ * leaves Chat. deepLinkHandler.ts asks whether a sign-in is still going on.
  */
 
 import type { BrowserWindow, WebContents } from 'electron';
@@ -45,20 +45,20 @@ function removeSafely(target: { isDestroyed: () => boolean }, remove: () => void
 
 // ─── per-account watcher ──────────────────────────────────────────────────────
 
-/** True until the page of this account has shown Chat once, so a login may be going on in it. */
+/** True while the page of this account has yet to show Chat, so a login may be going on in it. */
 export function isSignInPending(accountIndex: AccountIndex): boolean {
   return cleanupByAccount.has(accountIndex);
 }
 
 /**
- * Watch an account until its first sign-in has finished, in its own page or in any popup the login
- * opens. For an account that is signed in already, that is its first Chat page. Every listener is
+ * Watch an account until a sign-in has finished, in its own page or in any popup the login opens.
+ * For an account that is signed in already, that is its next Chat page. Every listener is
  * removed then, or when the window closes. A bootstrap account is promoted as well.
  *
  * No-op if the account has no live page. Returns a function that removes all listeners early
  * (idempotent); `cleanupBootstrapPromotion` reaches it too.
  */
-export function watchFirstSignIn(accountIndex: AccountIndex): () => void {
+export function watchSignIn(accountIndex: AccountIndex): () => void {
   const mgr = getAccountWindowManager();
 
   const noop = () => {
@@ -157,8 +157,8 @@ export function watchFirstSignIn(accountIndex: AccountIndex): () => void {
 // ─── cleanup export ───────────────────────────────────────────────────────────
 
 /**
- * Explicitly remove all listeners attached by this module.
- * Called by the feature manager on app quit, or by tests after each scenario.
+ * Explicitly remove all listeners attached by this module. For tests: in the app, the teardown of
+ * each account page ends its watcher.
  */
 export function cleanupBootstrapPromotion(): void {
   try {

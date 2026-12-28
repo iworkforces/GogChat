@@ -91,8 +91,8 @@ function armPendingReplay(manager: IAccountWindowManager, accountIndex: AccountI
 }
 
 /**
- * True on a Google sign-in page. Before the account has shown Chat once, any other web page is part
- * of the login too: a company login page, or the landing page that stays beside a login popup.
+ * True on a Google sign-in page. Until the account shows Chat, any other web page counts as part of
+ * the login too: a company login page, or the landing page that stays beside a login popup.
  */
 function isSigningIn(accountIndex: AccountIndex, currentUrl: string): boolean {
   if (isGoogleAuthUrl(currentUrl)) return true;

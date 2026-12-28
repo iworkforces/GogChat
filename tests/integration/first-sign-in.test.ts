@@ -28,6 +28,7 @@ const LANDING = 'https://workspace.google.com/products/chat/';
 const FAILED_CHAT = `${CHAT}u/1/?fail`;
 /** The redirect that ends the login. */
 const FINISHED_LOGIN = 'https://accounts.google.com/end';
+const SIGN_OUT = 'https://accounts.google.com/logout';
 
 interface Manager {
   hasAccount: (index: number) => boolean;
@@ -57,6 +58,10 @@ async function serveGoogle(
           if (pathname === '/end') {
             signedIn = true;
             return redirect(input.chat);
+          }
+          if (pathname === '/logout') {
+            signedIn = false;
+            return redirect(input.signedOutPage);
           }
           const isChat = hostname === 'chat.google.com';
           const fails = search === '?fail';
@@ -256,6 +261,29 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
 
       await expect.poll(async () => (await stateOf(app, 3)).page).toBe(room);
       expect((await requestsOf(app, 3)).filter((url) => url === room)).toHaveLength(1);
+      expect(await popupIsOpen(app)).toBe(false);
+    });
+
+    test('is recognized again after the user has signed out', async () => {
+      await serveGoogle(app, 1, LANDING);
+      await openAccount(app, 1);
+      await expect.poll(async () => (await stateOf(app, 1)).page).toBe(LANDING);
+      await runInAccount(app, 1, `location.assign('${FINISHED_LOGIN}')`);
+      await expect
+        .poll(() => stateOf(app, 1))
+        .toEqual({ signingIn: false, canForget: [true], page: CHAT });
+      await runInAccount(app, 1, `location.assign('${SIGN_OUT}')`);
+      await expect.poll(async () => (await stateOf(app, 1)).page).toBe(LANDING);
+      await runInAccount(app, 1, `window.open('${LOGIN}', '', 'width=400,height=500')`);
+
+      const room = `${CHAT}u/1/room/abc`;
+      await openLink(app, room);
+      expect((await stateOf(app, 1)).page).toBe(LANDING);
+      expect(await requestsOf(app, 1)).not.toContain(room);
+      await expect.poll(() => finishInPopup(app, 1)).toBe(true);
+
+      await expect.poll(async () => (await stateOf(app, 1)).page).toBe(room);
+      expect((await requestsOf(app, 1)).filter((url) => url === room)).toHaveLength(1);
       expect(await popupIsOpen(app)).toBe(false);
     });
 

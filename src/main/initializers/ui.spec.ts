@@ -20,7 +20,7 @@ export const UI_FEATURES = [
     name: 'bootstrapPromotion',
     phase: 'critical',
     required: false,
-    description: 'End of the first sign-in of each account',
+    description: 'End of each sign-in of an account',
     init: async () => {
       const module = await import('../features/bootstrapPromotion.js');
       module.default();
