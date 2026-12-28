@@ -92,19 +92,9 @@ describe('e2e screenshot and auth skip helpers', () => {
       path.resolve(import.meta.dirname, '../integration/multi-account.test.ts'),
       'utf8'
     );
-    const performance = fs.readFileSync(
-      path.resolve(import.meta.dirname, '../performance/performance-regression.test.ts'),
-      'utf8'
-    );
     expect(integrationLaunch).not.toMatch(/waitForLoadState\(\s*'networkidle'\s*\)/);
     expect(multiAccount).not.toContain('toBe(800)');
     expect(multiAccount).not.toContain('toBe(600)');
-    expect(performance).not.toMatch(/waitForLoadState\(\s*'networkidle'\s*\)/);
-    expect(performance).toContain('waitForLoadStateBounded');
-    expect(performance).not.toContain('toBeLessThan(10)');
-    expect(performance).not.toContain('toBeLessThan(5000)');
-    expect(performance).toContain('PERFORMANCE_THRESHOLDS.IPC_AVERAGE');
-    expect(performance).toContain('PERFORMANCE_THRESHOLDS.DOM_NODES');
   });
 });
 
@@ -158,17 +148,6 @@ describe('Electron fixture evaluate safety', () => {
     expect(ELECTRON_LAUNCH_ATTEMPTS).toBeGreaterThanOrEqual(2);
     expect(ELECTRON_FIRST_WINDOW_TIMEOUT_MS).toBeLessThanOrEqual(30_000);
     expect(source).not.toMatch(/BrowserWindow\.getAllWindows\(\)\[0\]\?\.show\(\)/);
-  });
-
-  it('skips wall-clock Chat perf gates on CI', () => {
-    const source = fs.readFileSync(
-      path.resolve(import.meta.dirname, '../performance/performance-regression.test.ts'),
-      'utf8'
-    );
-    expect(source).toContain('first-paint timing is not a CI gate');
-    expect(source).toContain('heapUsed vs 150MB/50MB-growth is not stable');
-    expect(source).toContain('PERFORMANCE_THRESHOLDS.IPC_AVERAGE');
-    expect(source).toContain('PERFORMANCE_THRESHOLDS.DOM_NODES');
   });
 
   it('bounds sendIPCFromMain and manual-update teardown', () => {

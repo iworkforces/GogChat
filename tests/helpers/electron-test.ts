@@ -422,49 +422,8 @@ export async function showMainWindowBestEffort(electronApp: {
   }
 }
 
-/** Poll until the native window is shown, or `timeoutMs` elapses. */
-export async function waitForMainWindowVisible(
-  electronApp: {
-    evaluate: (fn: (api: ElectronEvaluateApi) => boolean) => Promise<boolean>;
-  },
-  timeoutMs = 1500
-): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await isMainWindowVisible(electronApp)) {
-      return true;
-    }
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 20);
-    });
-  }
-  return isMainWindowVisible(electronApp);
-}
-
 export function isHarnessUrl(url: string): boolean {
   return url.startsWith('file:') && url.includes('electron-harness.html');
-}
-
-/**
- * Bounded load-state wait. Google Chat keeps sockets open, so `networkidle`
- * can run to the project timeout on macos-latest.
- */
-export async function waitForLoadStateBounded(
-  page: {
-    waitForLoadState: (
-      state: 'load' | 'domcontentloaded' | 'networkidle',
-      options?: { timeout?: number }
-    ) => Promise<void>;
-  },
-  state: 'load' | 'domcontentloaded' | 'networkidle',
-  timeoutMs = 8_000
-): Promise<boolean> {
-  try {
-    await page.waitForLoadState(state, { timeout: timeoutMs });
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /**
