@@ -7,12 +7,12 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-import { _electron as electron, expect, test } from '@playwright/test';
+import { expect, test, type ElectronApplication } from '@playwright/test';
 import { IPC_CHANNELS } from '../../../src/shared/constants.js';
 import { validateOnlineCheckRequest } from '../../../src/shared/dataValidators.js';
 import type { OnlineStatusData } from '../../../src/shared/types/domain.js';
 import urls from '../../../src/urls.js';
-import { closeElectronApp } from '../../helpers/electron-test';
+import { closeElectronApp, launchElectronAppWithWindow } from '../../helpers/electron-test';
 import { exerciseBuiltNotificationWrapper } from '../../helpers/notificationArtifactProbe.js';
 
 declare global {
@@ -60,13 +60,11 @@ const path = require('path');
 
 const preload = process.env.GOGCHAT_PRELOAD_PATH;
 const page = process.env.GOGCHAT_FIXTURE_HTML;
-const userData = process.env.GOGCHAT_USER_DATA;
 
-if (!preload || !page || !userData) {
+if (!preload || !page) {
   throw new Error('missing fixture env');
 }
 
-app.setPath('userData', userData);
 app.__gogchatIpc = [];
 
 for (const channel of [
@@ -105,7 +103,7 @@ app.whenReady().then(() => {
 `;
 
 async function recordedIpc(
-  app: Awaited<ReturnType<typeof electron.launch>>,
+  app: ElectronApplication,
   expected?: { readonly channel: string; readonly data?: unknown; readonly count?: number }
 ): Promise<Array<{ channel: string; data: unknown }>> {
   return app.evaluate(async ({ app: electronApp, ipcMain }, wanted) => {
@@ -145,24 +143,27 @@ async function recordedIpc(
 
 test.describe('built CJS preload entry', () => {
   test('installs production preload behaviors from lib/preload/index.js', async () => {
+    // Two full attempts take up to 74 s each (45 s launch, 25 s first window, 4 s close).
+    test.setTimeout(210_000);
     const testInfo = test.info();
-    const userData = await mkdtemp(path.join(tmpdir(), 'gogchat-preload-'));
-    const htmlPath = path.join(userData, 'index.html');
-    const mainPath = path.join(userData, 'main.cjs');
-    let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+    const root = await mkdtemp(path.join(tmpdir(), 'gogchat-preload-'));
+    const htmlPath = path.join(root, 'index.html');
+    const mainPath = path.join(root, 'main.cjs');
+    let app: ElectronApplication | undefined;
     const evidence: unknown[] = [];
     try {
       await writeFile(htmlPath, FIXTURE_HTML);
       await writeFile(mainPath, FIXTURE_MAIN);
-      app = await electron.launch({
-        args: [mainPath],
+      const launched = await launchElectronAppWithWindow({
+        appPath: mainPath,
+        userDataDir: path.join(root, 'profile'),
         env: {
           ...process.env,
           GOGCHAT_PRELOAD_PATH: PRELOAD_PATH,
           GOGCHAT_FIXTURE_HTML: htmlPath,
-          GOGCHAT_USER_DATA: userData,
         },
       });
+      app = launched.app as ElectronApplication;
 
       const page = await app.firstWindow({ timeout: 25_000 });
       await page.waitForLoadState('domcontentloaded');
@@ -379,7 +380,7 @@ test.describe('built CJS preload entry', () => {
       if (app) {
         await closeElectronApp(app);
       }
-      await rm(userData, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 3 });
       await testInfo.attach('built-cjs-offline-recovery', {
         body: JSON.stringify(evidence, null, 2),
         contentType: 'application/json',

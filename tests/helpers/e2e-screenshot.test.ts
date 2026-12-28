@@ -308,21 +308,71 @@ describe('launchElectronAppWithWindow', () => {
     await removeLaunchProfiles(directory);
   });
 
-  it('gives every attempt its own HOME inside its profile and removes them together', async () => {
-    const app = {
-      firstWindow: vi
-        .fn()
-        .mockRejectedValueOnce(new Error('no window'))
-        .mockResolvedValueOnce(undefined),
+  /** One fake app per attempt. An error means that its first window never appears. */
+  function fakeLaunches(...firstWindows: Array<Error | undefined>) {
+    const apps = firstWindows.map((error) => ({
+      firstWindow: vi.fn(() => (error ? Promise.reject(error) : Promise.resolve())),
       close: vi.fn().mockResolvedValue(undefined),
-    };
-    const launch = vi.spyOn(_electron, 'launch').mockResolvedValue(app as never);
+    }));
+    const launch = vi.spyOn(_electron, 'launch');
+    for (const app of apps) launch.mockResolvedValueOnce(app as never);
+    return { apps, launch };
+  }
 
-    await launchElectronAppWithWindow({
+  function launchApp() {
+    return launchElectronAppWithWindow({
       appPath: '/app',
       userDataDir: directory,
       env: { ...process.env, HOME: os.homedir() },
     });
+  }
+
+  it('retries once in a new profile and prints why the first attempt failed', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { apps, launch } = fakeLaunches(new Error('window one is missing'), undefined);
+
+    const { app } = await launchApp();
+
+    expect(app).toBe(apps[1]);
+    expect(apps[0]?.firstWindow).toHaveBeenCalledWith({
+      timeout: ELECTRON_FIRST_WINDOW_TIMEOUT_MS,
+    });
+    expect(apps[0]?.close).toHaveBeenCalledTimes(1);
+    expect(apps[1]?.close).not.toHaveBeenCalled();
+    expect(launch).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toContain('window one is missing');
+  });
+
+  it('prints nothing when the first attempt succeeds', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { launch } = fakeLaunches(undefined);
+
+    await launchApp();
+
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('reports the errors of both attempts when both fail', async () => {
+    const { apps, launch } = fakeLaunches(
+      new Error('window one is missing'),
+      new Error('window two is missing')
+    );
+
+    const failure = launchApp();
+
+    await expect(failure).rejects.toThrow('window one is missing');
+    await expect(failure).rejects.toThrow('window two is missing');
+    expect(launch).toHaveBeenCalledTimes(2);
+    for (const app of apps) expect(app.close).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives every attempt its own HOME inside its profile and removes them together', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const { launch } = fakeLaunches(new Error('no window'), undefined);
+
+    await launchApp();
 
     const homes = launch.mock.calls.map(([options]) => options?.env?.['HOME']);
     expect(homes).toEqual([`${directory}-a1/home`, `${directory}-a2/home`]);

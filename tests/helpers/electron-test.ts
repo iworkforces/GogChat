@@ -242,7 +242,7 @@ export async function launchElectronAppWithWindow(options: {
   if (env['TESTING'] === 'true' && env['GOGCHAT_TEST_APP_URL'] === undefined) {
     env['GOGCHAT_TEST_APP_URL'] = electronHarnessFileUrl();
   }
-  let lastError: unknown;
+  const failures: string[] = [];
   for (let attempt = 1; attempt <= ELECTRON_LAUNCH_ATTEMPTS; attempt++) {
     const attemptUserData = `${options.userDataDir}-a${attempt}`;
     let app: LaunchedElectronApp | undefined;
@@ -254,16 +254,19 @@ export async function launchElectronAppWithWindow(options: {
         timeout: 45_000,
       });
       await app.firstWindow({ timeout: ELECTRON_FIRST_WINDOW_TIMEOUT_MS });
+      if (failures.length > 0) {
+        console.warn(`Electron fixture: launch needed a retry. ${failures.join('; ')}`);
+      }
       return { app };
     } catch (error) {
-      lastError = error;
+      failures.push(`attempt ${attempt}: ${formatUnknownError(error)}`);
       if (app) {
         await closeElectronApp(app);
       }
     }
   }
   throw new Error(
-    `Electron fixture: firstWindow timed out or failed — BrowserWindow never appeared after ${ELECTRON_LAUNCH_ATTEMPTS} attempts: ${formatUnknownError(lastError)}`
+    `Electron fixture: firstWindow timed out or failed — BrowserWindow never appeared after ${ELECTRON_LAUNCH_ATTEMPTS} attempts. ${failures.join('; ')}`
   );
 }
 
