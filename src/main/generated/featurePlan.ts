@@ -41,6 +41,7 @@ export const FEATURE_PLAN: Readonly<Record<FeaturePriority, readonly (readonly F
         get('passkeySupport'),
         get('handleNotification'),
         get('closeToTray'),
+        get('rendererRecovery'),
         get('contextMenu'),
         get('inOnline'),
       ],

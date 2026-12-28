@@ -17,8 +17,25 @@ export type AccountWcListener = (info: {
   backend: AccountBackendKind;
 }) => void | (() => void);
 
+/**
+ * WCV account resource state (KD2 three-state machine).
+ *
+ * - visible: frontmost account UI
+ * - hidden-live: switched away but still a live session (not resource-parked)
+ * - dehydrated-parked: hide + background throttle via `dehydrateAccount`
+ *
+ * `isDehydrated` is true **only** for dehydrated-parked — never for mere switch-away.
+ */
+export type AccountResourceState = 'visible' | 'hidden-live' | 'dehydrated-parked';
+
+type AccountResourceStateListener = (
+  accountIndex: AccountIndex,
+  state: AccountResourceState
+) => void;
+
 const listeners = new Set<AccountWcListener>();
 const removalListeners = new Set<(accountIndex: AccountIndex) => void>();
+const resourceStateListeners = new Set<AccountResourceStateListener>();
 /** Disposers per listener per account index */
 const disposers = new Map<AccountWcListener, Map<AccountIndex, () => void>>();
 
@@ -146,6 +163,30 @@ export function notifyAccountRemoved(accountIndex: AccountIndex): void {
   }
 }
 
+/**
+ * WebContentsView backend only: its accounts share one window and keep their page while they are
+ * switched away or parked, so neither window events nor the disposers above report it.
+ */
+export function onAccountResourceStateChanged(listener: AccountResourceStateListener): () => void {
+  resourceStateListeners.add(listener);
+  return () => {
+    resourceStateListeners.delete(listener);
+  };
+}
+
+export function notifyAccountResourceStateChanged(
+  accountIndex: AccountIndex,
+  state: AccountResourceState
+): void {
+  for (const listener of resourceStateListeners) {
+    try {
+      listener(accountIndex, state);
+    } catch {
+      log.error('[AccountWebContentsHooks] Resource state listener failed');
+    }
+  }
+}
+
 /** Test helper */
 export function clearAccountWebContentsHooksForTests(): void {
   for (const listener of [...listeners]) {
@@ -154,5 +195,6 @@ export function clearAccountWebContentsHooksForTests(): void {
   listeners.clear();
   disposers.clear();
   removalListeners.clear();
+  resourceStateListeners.clear();
   managerRef = null;
 }

@@ -167,6 +167,20 @@ export const DEFERRED_FEATURES = [
     },
   },
   {
+    name: 'rendererRecovery',
+    phase: 'deferred',
+    description: 'Reload crashed account pages and offer a way out of frozen ones',
+    init: async ({ accountWindowManager }) => {
+      if (!accountWindowManager) return;
+      const module = await import('../features/rendererRecovery.js');
+      module.default(accountWindowManager);
+    },
+    cleanup: async () => {
+      const module = await import('../features/rendererRecovery.js');
+      module.cleanupRendererRecovery();
+    },
+  },
+  {
     name: 'contextMenu',
     phase: 'deferred',
     description: 'Right-click context menu',

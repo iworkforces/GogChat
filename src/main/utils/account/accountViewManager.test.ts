@@ -319,6 +319,7 @@ import {
   getAccountViewManager,
   destroyAccountViewManager,
 } from './accountViewManager.js';
+import { onAccountResourceStateChanged } from './accountWebContentsHooks.js';
 import { asAccountIndex, asWebContentsId } from '../../../shared/types/branded.js';
 import log from 'electron-log';
 import {
@@ -1944,5 +1945,68 @@ describe('AccountViewManager — log redaction', () => {
       '[AccountViewManager] markAsBootstrap: account 99 not registered — ignored',
     ]);
     expectNoSentinels(spies, 5);
+  });
+});
+
+describe('AccountViewManager — resource state notifications', () => {
+  const changes: Array<[number, string]> = [];
+  let unsubscribe: () => void;
+
+  beforeEach(() => {
+    changes.length = 0;
+    unsubscribe = onAccountResourceStateChanged((index, state) => changes.push([index, state]));
+  });
+
+  afterEach(() => {
+    unsubscribe();
+  });
+
+  function takeChanges(): Array<[number, string]> {
+    return changes.splice(0);
+  }
+
+  it('reports each account that a switch, a park or a return changes, after all are updated', () => {
+    const m = new AccountViewManager();
+    for (const index of [0, 1, 2]) m.createAccountWindow(SECRET_CHAT_URL, asAccountIndex(index));
+    takeChanges();
+    let visibleDuringNotify: boolean | undefined;
+    const stop = onAccountResourceStateChanged((index, state) => {
+      if (state === 'visible') visibleDuringNotify = m.isAccountVisible(index);
+    });
+
+    m.focusAccount(asAccountIndex(1));
+    expect(takeChanges()).toEqual([
+      [1, 'visible'],
+      [2, 'hidden-live'],
+    ]);
+    expect(visibleDuringNotify).toBe(true);
+    stop();
+
+    m.focusAccount(asAccountIndex(1));
+    expect(takeChanges()).toEqual([]);
+
+    m.dehydrateAccount(asAccountIndex(1));
+    expect(takeChanges()).toEqual([
+      [0, 'visible'],
+      [1, 'dehydrated-parked'],
+    ]);
+
+    m.hydrateAccount(asAccountIndex(1));
+    expect(takeChanges()).toEqual([
+      [0, 'hidden-live'],
+      [1, 'visible'],
+    ]);
+    m.destroyAll();
+  });
+
+  it('stays silent in an isolated manager', () => {
+    const m = new AccountViewManager(undefined, { isolated: true });
+    m.createAccountWindow(SECRET_CHAT_URL, asAccountIndex(0));
+    m.createAccountWindow(SECRET_CHAT_URL, asAccountIndex(1));
+
+    m.focusAccount(asAccountIndex(0));
+
+    expect(changes).toEqual([]);
+    m.destroyAll();
   });
 });

@@ -73,18 +73,9 @@ import {
   notifyAccountWebContentsCreated,
   notifyAccountWebContentsDestroyed,
   notifyAccountRemoved,
+  notifyAccountResourceStateChanged,
 } from './accountWebContentsHooks.js';
-
-/**
- * WCV account resource state (KD2 three-state machine).
- *
- * - visible: frontmost account UI
- * - hidden-live: switched away but still a live session (not resource-parked)
- * - dehydrated-parked: hide + background throttle via {@link dehydrateAccount}
- *
- * `isDehydrated` is true **only** for dehydrated-parked — never for mere switch-away.
- */
-type AccountResourceState = 'visible' | 'hidden-live' | 'dehydrated-parked';
+import type { AccountResourceState } from './accountWebContentsHooks.js';
 
 /**
  * Per-account state for a WebContentsView entry. The view itself owns the
@@ -387,6 +378,7 @@ export class AccountViewManager implements IAccountWindowManager {
    * - hidden-live and dehydrated-parked secondary: throttled
    *
    * Parked accounts stay parked unless they are the new visible target (hydrate).
+   * Listeners hear about each changed account once every view is up to date.
    */
   private applyResourceTransition(options: {
     visible: AccountIndex | null;
@@ -400,6 +392,10 @@ export class AccountViewManager implements IAccountWindowManager {
         }
       }
     }
+    const previous = Array.from(this.views.values(), (entry) => ({
+      entry,
+      state: entry.resourceState,
+    }));
     if (options.park !== undefined) {
       const parked = this.views.get(options.park);
       if (parked && parked.accountIndex !== options.visible) {
@@ -429,6 +425,12 @@ export class AccountViewManager implements IAccountWindowManager {
       }
     }
     this.layoutVisibleView();
+    if (this.isolated) return;
+    for (const { entry, state } of previous) {
+      if (entry.resourceState !== state) {
+        notifyAccountResourceStateChanged(entry.accountIndex, entry.resourceState);
+      }
+    }
   }
 
   /**
