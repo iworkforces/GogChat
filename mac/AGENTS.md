@@ -57,6 +57,7 @@ bun run package:mac:artifacts
 - Use `resources/AGENTS.md` for icon variant names and generation rules before changing packaged icons.
 - Packaging assets include `electron-builder.yml`, `electron-builder.sign.yml`, `electron-builder.adhoc.yml`, and `entitlements.mac*.plist`.
 - `electron-builder.yml` excludes proven build-only toolchains (`@rslib`, `@rspack`, `@ast-grep`); keep that aligned with `scripts/verify-packaged-dependency-closure.js`.
+- Before removing a runtime dependency, package the app and run `bun scripts/verify-packaged-dependency-closure.js --artifact dist/mac-arm64/GogChat.app` and `bun scripts/verify-packaged-preload.js --dist dist`. Both read `app.asar` with `app.asar.unpacked`. A pass means that the files are in the package, not that the app runs, so still smoke-test it.
 - Both arches share the same `resources/icons/normal/mac.icns` and entitlements.
 - Do not set `minimumSystemVersion` in any builder config. The packaged app keeps the value of the Electron bundle it is built from.
 - Do not edit files inside a mounted DMG as the source of truth.

@@ -111,7 +111,6 @@ export default defineConfig({
       'electron-log',
       'electron-store',
       'electron-unhandled',
-      'electron-update-notifier',
       'electron-context-menu',
 
       // Other native/platform-specific modules

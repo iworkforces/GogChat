@@ -4,10 +4,12 @@
  * Packaged runtime dependency closure verifier (performance-remediation Todo 5).
  *
  * Derives external runtime packages from:
- *   1. Emitted main/preload bundle import statements (static + dynamic)
+ *   1. Emitted main/preload bundle import statements (static + dynamic). With --artifact
+ *      they come from the lib folder inside the package, otherwise from lib/ in the repo
  *   2. Rsbuild output.externals string entries
  * and compares that set with packages present under a packaged app artifact
- * (or a fixture tree). Never modifies package.json / lockfile / builder rules.
+ * (app.asar with app.asar.unpacked, or a loose app folder) or a fixture tree. Presence
+ * is not execution: a pass does not show that the app starts. Never modifies package.json / lockfile / builder rules.
  *
  * Usage:
  *   bun scripts/verify-packaged-dependency-closure.js [--artifact path] [--fixture path]
@@ -22,6 +24,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { openPackagedAsar } from './packaged-asar.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -98,9 +102,9 @@ export function extractExternalPackagesFromSource(source) {
   const found = new Set();
   const patterns = [
     // import ... from 'x' / import 'x'
-    /\bimport\s+(?:[^'"\n]+?\s+from\s+)?['"]([^'"]+)['"]/g,
+    /\bimport\s*(?:[^'"();]+?\bfrom\s*)?['"]([^'"]+)['"]/g,
     // export ... from 'x'
-    /\bexport\s+(?:[^'"\n]+?\s+from\s+)['"]([^'"]+)['"]/g,
+    /\bexport\s*[^'"();]+?\bfrom\s*['"]([^'"]+)['"]/g,
     // require('x')
     /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
     // import('x') dynamic
@@ -172,23 +176,70 @@ export function parseRsbuildStringExternals(configSource) {
   return found;
 }
 
+/** Folders that hold app.asar: macOS .app, Windows layout, or the resources folder itself. */
+const ARCHIVE_FOLDERS = [path.join('Contents', 'Resources'), 'resources', '.'];
+
+/** Loose app folders: unpacked macOS .app, Windows layout, or an extracted archive. */
+const LOOSE_FOLDERS = [
+  path.join('Contents', 'Resources', 'app'),
+  path.join('resources', 'app'),
+  '.',
+];
+
+function findLooseApps(artifactRoot) {
+  return LOOSE_FOLDERS.map((folder) => path.join(artifactRoot, folder)).filter((app) =>
+    ['lib', 'node_modules'].some((name) => fs.existsSync(path.join(app, name)))
+  );
+}
+
+function openArchives(artifactRoot) {
+  return ARCHIVE_FOLDERS.map((folder) => path.join(artifactRoot, folder, 'app.asar'))
+    .filter((archive) => fs.existsSync(archive) || fs.existsSync(`${archive}.unpacked`))
+    .map((archive) => ({ archive, ...openPackagedAsar(archive) }));
+}
+
 /**
- * List top-level package directories present under a packaged app or fixture.
+ * Collect external package names from the lib folder inside a packaged app.
+ */
+export function extractExternalPackagesFromArtifact(artifactRoot) {
+  const found = new Set();
+  for (const app of findLooseApps(artifactRoot)) {
+    for (const pkg of extractExternalPackagesFromDir(path.join(app, 'lib'))) found.add(pkg);
+  }
+  for (const { archive, files, read } of openArchives(artifactRoot)) {
+    const bundle = files.filter((file) => file.startsWith('lib/') && file.endsWith('.js'));
+    if (bundle.length === 0) throw new Error(`no lib bundle in ${archive}`);
+    for (const file of bundle) {
+      for (const pkg of extractExternalPackagesFromSource(read(file))) found.add(pkg);
+    }
+  }
+  return found;
+}
+
+/**
+ * List top-level packages present under a packaged app or fixture.
  * Supports:
- *   - macOS .app: Contents/Resources/app/node_modules or app.asar.unpacked
+ *   - macOS .app and Windows layout: app.asar with app.asar.unpacked, or a loose app folder
  *   - plain fixture: node_modules/
  *   - asar-extracted tree
+ * Throws when the archive is missing or unreadable.
  */
 export function listPackagedPackages(artifactRoot) {
-  const candidates = [
-    path.join(artifactRoot, 'Contents', 'Resources', 'app', 'node_modules'),
-    path.join(artifactRoot, 'Contents', 'Resources', 'app.asar.unpacked', 'node_modules'),
-    path.join(artifactRoot, 'resources', 'app', 'node_modules'),
-    path.join(artifactRoot, 'resources', 'app.asar.unpacked', 'node_modules'),
-    path.join(artifactRoot, 'node_modules'),
-  ];
+  const looseApps = findLooseApps(artifactRoot);
+  const archives = openArchives(artifactRoot);
+  if (looseApps.length === 0 && archives.length === 0) {
+    throw new Error(`no app.asar and no loose app folder under ${artifactRoot}`);
+  }
+
   const present = new Set();
-  for (const nm of candidates) {
+  for (const { files } of archives) {
+    for (const file of files) {
+      const match = file.match(/^node_modules\/(@[^/]+\/[^/]+|[^@/][^/]*)\/(?!node_modules\/)/);
+      if (match) present.add(match[1]);
+    }
+  }
+  for (const app of looseApps) {
+    const nm = path.join(app, 'node_modules');
     if (!fs.existsSync(nm)) continue;
     for (const entry of fs.readdirSync(nm, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -274,7 +325,9 @@ export function buildClosureReport(options = {}) {
   const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
   const rsbuildSource = fs.existsSync(rsbuildPath) ? fs.readFileSync(rsbuildPath, 'utf8') : '';
 
-  const fromEmitted = extractExternalPackagesFromDir(libDir);
+  const fromEmitted = artifact
+    ? extractExternalPackagesFromArtifact(artifact)
+    : extractExternalPackagesFromDir(libDir);
   const fromExternals = parseRsbuildStringExternals(rsbuildSource);
   const runtimeExternals = new Set([...fromEmitted, ...fromExternals]);
 
@@ -359,10 +412,13 @@ function main() {
     process.exit(0);
   }
 
-  const report = buildClosureReport({
-    artifact: args.artifact,
-    fixture: args.fixture,
-  });
+  let report;
+  try {
+    report = buildClosureReport({ artifact: args.artifact, fixture: args.fixture });
+  } catch (error) {
+    process.stderr.write(`[closure] FAIL: ${error.message}\n`);
+    process.exit(1);
+  }
 
   const reportPath =
     args.report ||
