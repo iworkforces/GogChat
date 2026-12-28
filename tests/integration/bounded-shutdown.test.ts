@@ -8,7 +8,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { _electron, type ElectronApplication, type TestInfo } from '@playwright/test';
 import { createProfileHome } from '../../scripts/profile-home.js';
-import { closeElectronApp, expect, test } from '../helpers/electron-test';
+import { closeElectronApp, expect, launchArgs, test } from '../helpers/electron-test';
 
 const OVERALL_MS = 8_000;
 const HARNESS_SLACK_MS = 2_000;
@@ -110,7 +110,7 @@ await import(${JSON.stringify(pathToFileURL(MAIN_ENTRY).href)});
         };
         delete env['GOGCHAT_TEST_HANG_SHUTDOWN'];
         app = await _electron.launch({
-          args: [entry, `--user-data-dir=${profileDir}`],
+          args: launchArgs(entry, profileDir),
           cwd: PROJECT_ROOT,
           env,
           timeout: 20_000,

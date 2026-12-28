@@ -24,6 +24,7 @@ import {
   closeElectronApp,
   ELECTRON_FIRST_WINDOW_TIMEOUT_MS,
   expect,
+  launchArgs,
   launchElectronAppWithWindow,
   test,
   wrapEvaluateWithGcRetry,
@@ -116,7 +117,7 @@ async function launchExact(userDataDir: string): Promise<LaunchedElectronApp> {
     try {
       app = await electron.launch({
         cwd: projectRoot,
-        args: [projectRoot, `--user-data-dir=${userDataDir}`],
+        args: launchArgs(projectRoot, userDataDir),
         env: { ...launchEnv(), HOME: createProfileHome(userDataDir) },
         timeout: 45_000,
       });

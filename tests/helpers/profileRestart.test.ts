@@ -124,7 +124,7 @@ describe('relaunchProfile', () => {
     fs.rmSync(profileDir, { recursive: true, force: true });
   });
 
-  it('starts every attempt with the HOME that belongs to the profile', async () => {
+  it('starts every attempt with the profile, its HOME and no reopen prompt', async () => {
     const app = {
       firstWindow: vi
         .fn()
@@ -140,5 +140,13 @@ describe('relaunchProfile', () => {
     const home = path.join(profileDir, 'home');
     expect(launch.mock.calls.map(([options]) => options?.env?.['HOME'])).toEqual([home, home]);
     expect(fs.statSync(home).isDirectory()).toBe(true);
+    for (const [options] of launch.mock.calls) {
+      expect(options?.args).toEqual([
+        '/app',
+        `--user-data-dir=${profileDir}`,
+        '-ApplePersistenceIgnoreState',
+        'YES',
+      ]);
+    }
   });
 });

@@ -14,6 +14,7 @@ import {
   ELECTRON_FIRST_WINDOW_TIMEOUT_MS,
   electronHarnessFileUrl,
   isChildGone,
+  launchArgs,
   peekElectronChildProcess,
   wrapEvaluateWithGcRetry,
 } from './electron-test.js';
@@ -108,7 +109,7 @@ export async function relaunchProfile(options: {
     try {
       app = await electron.launch({
         cwd: options.cwd,
-        args: [options.appPath, `--user-data-dir=${options.profileDir}`],
+        args: launchArgs(options.appPath, options.profileDir),
         env: { ...launchEnv(), HOME: createProfileHome(options.profileDir) },
         timeout: 45_000,
       });

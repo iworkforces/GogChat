@@ -231,6 +231,16 @@ export function electronHarnessFileUrl(): string {
   return pathToFileURL(join(__dirname, '../fixtures/electron-harness.html')).href;
 }
 
+/**
+ * Arguments that start `entry` on one profile. Without the last two, macOS
+ * sometimes stops a launch before `ready` to ask whether it should reopen the
+ * windows of an app that quit unexpectedly. No window appears until someone
+ * answers, so the test run loses the whole first-window limit.
+ */
+export function launchArgs(entry: string, profileDir: string): string[] {
+  return [entry, `--user-data-dir=${profileDir}`, '-ApplePersistenceIgnoreState', 'YES'];
+}
+
 export async function launchElectronAppWithWindow(options: {
   appPath: string;
   cwd?: string;
@@ -251,7 +261,7 @@ export async function launchElectronAppWithWindow(options: {
     try {
       app = await electron.launch({
         ...(options.cwd ? { cwd: options.cwd } : {}),
-        args: [options.appPath, `--user-data-dir=${attemptUserData}`],
+        args: launchArgs(options.appPath, attemptUserData),
         env: { ...env, HOME: createProfileHome(attemptUserData) },
         timeout: 45_000,
       });

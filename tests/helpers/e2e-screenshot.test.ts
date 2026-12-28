@@ -327,6 +327,19 @@ describe('launchElectronAppWithWindow', () => {
     });
   }
 
+  it('keeps the macOS prompt about reopening windows out of the launch', async () => {
+    const { launch } = fakeLaunches(undefined);
+
+    await launchApp();
+
+    expect(launch.mock.calls[0]?.[0]?.args).toEqual([
+      '/app',
+      `--user-data-dir=${directory}-a1`,
+      '-ApplePersistenceIgnoreState',
+      'YES',
+    ]);
+  });
+
   it('retries once in a new profile and prints why the first attempt failed', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { apps, launch } = fakeLaunches(new Error('window one is missing'), undefined);
