@@ -62,6 +62,7 @@ describe('macOS release signing preflight', () => {
 
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('Apple notarization credentials are required');
+    expect(result.stderr).toContain('Missing: APPLE_APP_PASSWORD.');
     expect(combinedOutput(result)).not.toContain('fixture-signing-password');
     expect(combinedOutput(result)).not.toContain('fixture-apple-id');
   });

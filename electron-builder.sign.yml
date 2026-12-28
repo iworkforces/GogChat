@@ -1,7 +1,19 @@
 # Electron Builder Configuration - Code Signing Extensions
 extends: electron-builder.yml
 
+# Fail instead of skipping the signature. scripts/notarize.cjs submits only builds that set this.
+forceCodeSigning: true
+# Notarizes and staples the DMG. The afterSign hook of the base file does the same for the app.
+artifactBuildCompleted: scripts/notarize.cjs
+
 mac:
   hardenedRuntime: true
   entitlements: entitlements.mac.plist
   entitlementsInherit: entitlements.mac.inherit.plist
+  # electron-builder's own notarization expects a password variable that this repo does not use.
+  notarize: false
+
+dmg:
+  sign: true
+  # Stapling changes the DMG, which would make a block map written before it wrong.
+  writeUpdateInfo: false

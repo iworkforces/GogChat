@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
@@ -212,7 +213,7 @@ describe('unsigned macOS packages', () => {
   it('seals and checks the local DMG only without --enable-code-sign', () => {
     const script = fs.readFileSync(path.join(PROJECT_ROOT, 'build-macOS-dmg.sh'), 'utf-8');
     const [, signed, unsigned] = script.match(
-      /if \[ "\$\{ENABLE_CODE_SIGN\}" = "true" \]; then\n([\s\S]*?)\nelse\n([\s\S]*?)\nfi\n/
+      /\n( +print_success "Code signing: enabled"\n[\s\S]*?)\nelse\n([\s\S]*?)\nfi\n/
     );
 
     expect(signed).toContain('electron-builder.sign.yml');
@@ -226,6 +227,63 @@ describe('unsigned macOS packages', () => {
       /if \[ "\$\{ENABLE_CODE_SIGN\}" != "true" \]; then\n\s+bash scripts\/verify-mac-adhoc-seal\.sh "\$\{ARCH\}"\nfi\n/
     );
   });
+});
+
+describe('signed macOS packages', () => {
+  it('requires a signature and leaves every submission to scripts/notarize.cjs', () => {
+    const config = readElectronBuilderSigningConfig();
+    const mac = config.match(/^mac:\n((?: {2}.*\n)+)/m)[1];
+    const dmg = config.match(/^dmg:\n((?: {2}.*\n)+)/m)[1];
+
+    expect(config).toMatch(/^forceCodeSigning: true$/m);
+    expect(config).toMatch(/^artifactBuildCompleted: scripts\/notarize\.cjs$/m);
+    expect(mac).toMatch(/^ {2}notarize: false$/m);
+    expect(dmg).toMatch(/^ {2}sign: true$/m);
+    expect(dmg).toMatch(/^ {2}writeUpdateInfo: false$/m);
+    expect(readElectronBuilderConfig()).toMatch(/^afterSign: scripts\/notarize\.cjs$/m);
+    expect(readElectronBuilderConfig()).not.toContain('forceCodeSigning');
+  });
+
+  it('passes one config file to electron-builder in the local script', () => {
+    const script = fs.readFileSync(path.join(PROJECT_ROOT, 'build-macOS-dmg.sh'), 'utf-8');
+
+    expect(script).toContain('    CONFIG_FILE="electron-builder.sign.yml"\n');
+    expect(script).toContain('    CONFIG_FILE="electron-builder.adhoc.yml"\n');
+    expect(script).toContain(
+      'bunx electron-builder --mac --"${ARCH}" --config "${CONFIG_FILE}" --publish never\n'
+    );
+    expect(script.match(/--config /g)).toHaveLength(1);
+  });
+
+  it.each(['APPLE_ID', 'APPLE_TEAM_ID', 'APPLE_APP_PASSWORD'])(
+    'stops the local signed build without %s before it touches the output folders',
+    (missing) => {
+      const credentials = {
+        APPLE_ID: 'fixture-apple-id',
+        APPLE_TEAM_ID: 'fixture-team-id',
+        APPLE_APP_PASSWORD: 'fixture-app-password',
+      };
+      delete credentials[missing];
+      // Without node_modules here, the script cannot get as far as cleaning or building.
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'gogchat-local-sign-'));
+      const result = spawnSync(
+        'bash',
+        [
+          path.join(PROJECT_ROOT, 'build-macOS-dmg.sh'),
+          '--environment',
+          'production',
+          '--enable-code-sign',
+        ],
+        { cwd, env: { PATH: process.env.PATH, ...credentials }, encoding: 'utf-8' }
+      );
+      fs.rmSync(cwd, { recursive: true, force: true });
+
+      expect(result.status).toBe(1);
+      const output = `${result.stdout}${result.stderr}`;
+      expect(output).toContain(missing);
+      for (const value of Object.values(credentials)) expect(output).not.toContain(value);
+    }
+  );
 });
 
 describe('install-electron-binary platform handling', () => {

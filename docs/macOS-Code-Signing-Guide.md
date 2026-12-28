@@ -39,7 +39,9 @@
 | **APPLE_TEAM_ID**                        | 10-character team identifier     | Developer Portal → Membership |
 | **APPLE_APP_PASSWORD**                   | App-specific password            | appleid.apple.com             |
 
-> **Env name:** `scripts/notarize.cjs` and release signing helpers read **`APPLE_APP_PASSWORD` only**. Do not use `APPLE_APP_SPECIFIC_PASSWORD` — that name is obsolete in this repo and will cause notarization to be skipped.
+> **Env name:** `scripts/notarize.cjs` and release signing helpers read **`APPLE_APP_PASSWORD` only**. Do not use `APPLE_APP_SPECIFIC_PASSWORD` — nothing in this repo reads that name, and a signed build stops when `APPLE_APP_PASSWORD` is missing.
+>
+> **GitHub secrets:** the Release workflow reads the certificate from `MAC_CSC_LINK` and `MAC_CSC_KEY_PASSWORD`. `CSC_LINK` and `CSC_KEY_PASSWORD` are the names for local builds.
 
 ### How the Build Pipeline Works
 
@@ -50,20 +52,24 @@
 │                                                                         │
 │  1. Rsbuild compiles TypeScript → lib/                                  │
 │                      ↓                                                  │
-│  2. electron-builder reads:                                             │
-│     - electron-builder.yml (base config)                               │
-│     - electron-builder.sign.yml (signing extensions)                    │
+│  2. electron-builder reads electron-builder.sign.yml,                   │
+│     which extends electron-builder.yml                                  │
 │                      ↓                                                  │
 │  3. Code signing with CSC_LINK + CSC_KEY_PASSWORD                       │
 │     - hardenedRuntime: true                                             │
 │     - entitlements.mac.plist applied                                    │
 │                      ↓                                                  │
 │  4. afterSign hook: scripts/notarize.cjs                                │
-│     - Uploads to Apple using APPLE_ID + APPLE_APP_PASSWORD     │
+│     - Uploads the app using APPLE_ID + APPLE_APP_PASSWORD               │
 │     - Waits for Apple's malware scan                                    │
-│     - Staples the notarization ticket                                   │
+│     - Staples the notarization ticket to the app                        │
 │                      ↓                                                  │
-│  5. Output: Signed & Notarized DMG in dist/                             │
+│  5. DMG is created and signed (dmg.sign)                                │
+│                      ↓                                                  │
+│  6. artifactBuildCompleted hook: scripts/notarize.cjs                   │
+│     - Notarizes and staples the DMG in the same way                     │
+│                      ↓                                                  │
+│  7. Output: Signed & Notarized DMG in dist/                             │
 │                                                                         │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -189,7 +195,7 @@ For GitHub Actions or other CI systems, you need to store the certificate as a b
 # macOS/Linux
 base64 -i developer-id-application.p12 -o certificate-base64.txt
 
-# The output file contains the base64 string for CSC_LINK
+# The output file contains the base64 string for the MAC_CSC_LINK secret
 ```
 
 **Example output:**
@@ -264,13 +270,15 @@ Add the following secrets to your GitHub repository:
 
    | Secret Name                   | Value                                                            |
    | ----------------------------- | ---------------------------------------------------------------- |
-   | `CSC_LINK`                    | Base64-encoded certificate (content of `certificate-base64.txt`) |
-   | `CSC_KEY_PASSWORD`            | Password you set for the .p12 file                               |
+   | `MAC_CSC_LINK`                | Base64-encoded certificate (content of `certificate-base64.txt`) |
+   | `MAC_CSC_KEY_PASSWORD`        | Password you set for the .p12 file                               |
    | `APPLE_ID`                    | Your Apple ID email address                                      |
    | `APPLE_TEAM_ID`               | 10-character Team ID from developer portal                       |
-   | `APPLE_APP_PASSWORD` | App-specific password from appleid.apple.com                     |
+   | `APPLE_APP_PASSWORD`          | App-specific password from appleid.apple.com                     |
 
 ### Step 6.3: Verify Required Variables
+
+These are the names that electron-builder and `notarize.cjs` read. A local build sets them directly; in the Release workflow `scripts/package-mac-arch.sh` fills `CSC_LINK` and `CSC_KEY_PASSWORD` from the `MAC_CSC_*` secrets.
 
 | Variable                      | Used By          | Purpose                                                      |
 | ----------------------------- | ---------------- | ------------------------------------------------------------ |
@@ -293,11 +301,12 @@ Your project already has the infrastructure in place:
 GogChat/
 ├── build-macOS-dmg.sh          # Unified build script (use --enable-code-sign)
 ├── electron-builder.yml         # Base configuration
-├── electron-builder.sign.yml    # Code signing extensions (merged when signing enabled)
+├── electron-builder.sign.yml    # Code signing extensions (extends the base, used when signing is enabled)
+├── electron-builder.adhoc.yml   # Ad-hoc seal for builds without a certificate
 ├── entitlements.mac.plist       # App entitlements
 ├── entitlements.mac.inherit.plist
 └── scripts/
-    └── notarize.cjs           # After-sign notarization hook
+    └── notarize.cjs           # Notarizes and staples the app, then the DMG
 ```
 
 ### Step 7.1: Build with Code Signing
@@ -321,73 +330,59 @@ export APPLE_APP_PASSWORD="xxxx-xxxx-xxxx-xxxx"
 
 When you run with `--enable-code-sign`:
 
-1. **Script sets up signing environment:**
+1. **Script checks the Apple credentials:**
+   - Without `APPLE_ID`, `APPLE_TEAM_ID` or `APPLE_APP_PASSWORD` it names the missing variable and stops before it builds
+
+2. **electron-builder gets one config file:**
 
    ```bash
    # From build-macOS-dmg.sh
    unset CSC_IDENTITY_AUTO_DISCOVERY
-   CONFIG_FILES="electron-builder.yml electron-builder.sign.yml"
+   CONFIG_FILE="electron-builder.sign.yml"
    ```
 
-2. **electron-builder merges configs:**
-   - `electron-builder.yml` — base config
-   - `electron-builder.sign.yml` — adds `hardenedRuntime: true` and entitlements
+   - `electron-builder.sign.yml` extends `electron-builder.yml`. It adds `hardenedRuntime: true`, the entitlements, DMG signing and `forceCodeSigning: true`, which fails the build when no certificate is found
 
 3. **Code signing happens:**
    - electron-builder reads `CSC_LINK` and `CSC_KEY_PASSWORD`
    - Signs the app with your Developer ID certificate
    - Applies hardened runtime and entitlements
 
-4. **Notarization hook runs:**
-   - `scripts/notarize.cjs` is triggered by `afterSign` hook
-   - Uploads signed app to Apple
+4. **The app is notarized:**
+   - `scripts/notarize.cjs` is triggered by the `afterSign` hook
+   - Uploads the signed app to Apple
    - Waits for malware scan (5-15 minutes)
-   - Staples notarization ticket to app
+   - Staples the notarization ticket to the app
 
-5. **DMG is created:**
+5. **The DMG is created, signed and notarized:**
+   - `scripts/notarize.cjs` is triggered again by the `artifactBuildCompleted` hook
+   - Submits and staples the DMG, so a second wait is normal
    - Final signed and notarized DMG in `dist/`
+
+`scripts/notarize.cjs` makes every submission. electron-builder's own notarization is off (`mac.notarize: false`).
 
 ### Step 7.3: Release workflow integration
 
-The current release workflow is split into `prepare-release`, `build-mac`, `build-windows`, `verify-release-artifacts`, and one `publish-release` job. Add macOS signing credentials to the `build-mac` job. Do not add a separate upload step from the macOS signing guide, because publishing happens once after aggregate artifact verification.
+The `build-mac` job of `.github/workflows/release.yml` already reads the five secrets from Step 6.2. You only add the secrets; the workflow needs no edit. The build step looks like this:
 
 ```yaml
-# .github/workflows/release.yml
-jobs:
-  build-mac:
-    needs: prepare-release
-    if: needs.prepare-release.outputs.should_release == 'true'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: "1.5.0"
-
-      - name: Setup Node
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: '24.16.0'
-
-      - run: bun install --frozen-lockfile
-
-      - run: bun run build:prod
-
-      - name: Build macOS DMG
-        env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: bun run package:mac:release
-
-      - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: release-macos-dmg
-          path: dist/*.dmg
-          if-no-files-found: error
+- name: Build macOS ${{ matrix.arch }} DMG
+  run: bun run package:mac:${{ matrix.arch }}
+  env:
+    MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+    MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+    APPLE_ID: ${{ secrets.APPLE_ID }}
+    APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+    APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
 ```
+
+`scripts/package-mac-arch.sh` passes `MAC_CSC_LINK` and `MAC_CSC_KEY_PASSWORD` to electron-builder as `CSC_LINK` and `CSC_KEY_PASSWORD`. What happens depends on the secrets:
+
+- Both `MAC_CSC_*` secrets and all three `APPLE_*` secrets: signed and notarized DMG, checked by `scripts/verify-mac-release-signing.js`.
+- Neither `MAC_CSC_*` secret: unsigned DMG with an ad-hoc seal.
+- Only one `MAC_CSC_*` secret, or a missing `APPLE_*` secret next to them: the job fails.
+
+Do not add a separate upload step, because publishing happens once after aggregate artifact verification.
 
 Windows release engineering/preparation is handled by separate guarded jobs. It is not a public support claim. Windows release publication requires a Windows Authenticode signing route through `WIN_CSC_LINK`/`WIN_CSC_KEY_PASSWORD` or explicit owner opt-in for unsigned Windows assets through the signing policy gate, and support/publication claims require clean packaged smoke on Windows x64 and real Windows arm64.
 
@@ -399,7 +394,7 @@ Windows release engineering/preparation is handled by separate guarded jobs. It 
 
 ```bash
 # Check if app is properly signed
-codesign -vvv --deep --strict dist/mac-arm64/Google\ Chat.app
+codesign -vvv --deep --strict dist/mac-arm64/GogChat.app
 
 # Expected output:
 # dist/mac-arm64/GogChat.app: valid on disk
@@ -410,18 +405,21 @@ codesign -vvv --deep --strict dist/mac-arm64/Google\ Chat.app
 
 ```bash
 # Check notarization status
-spctl --assess --verbose --type execute dist/mac-arm64/Google\ Chat.app
+spctl --assess --verbose --type execute dist/mac-arm64/GogChat.app
 
 # Expected output:
 # dist/mac-arm64/GogChat.app: accepted
 # source=Notarized Developer ID
 
 # Or check the stapled ticket
-stapler validate dist/mac-arm64/Google\ Chat.app
+stapler validate dist/mac-arm64/GogChat.app
 
 # Expected output:
 # Processing: dist/mac-arm64/GogChat.app
 # The validate action worked!
+
+# The DMG has its own ticket
+stapler validate dist/GogChat-*-arm64.dmg
 ```
 
 ### Step 8.3: Test on Another Mac
@@ -435,9 +433,9 @@ stapler validate dist/mac-arm64/Google\ Chat.app
 ### Step 8.4: Test Gatekeeper from Command Line
 
 ```bash
-# Simulate first launch on user's machine
-xattr -cr dist/mac-arm64/Google\ Chat.app
-spctl --assess --verbose --type execute dist/mac-arm64/Google\ Chat.app
+# Ask Gatekeeper for its verdict. Do not remove the quarantine attribute first:
+# macOS would then skip the check that your users get.
+spctl --assess --verbose --type execute dist/mac-arm64/GogChat.app
 ```
 
 ---
@@ -539,25 +537,17 @@ Error: Notarization of MacOS applications using altool has been decommissioned. 
 **Solution:**
 Your `scripts/notarize.cjs` already uses the correct API. Ensure you're using `@electron/notarize` version 3.x+.
 
-### Problem: CSC_LINK in GitHub Actions not working
+### Problem: The GitHub release is still unsigned
 
 **Symptoms:**
 
-- Certificate not found in CI
-- Base64 decode issues
+- The build log says `macOS signing credentials are absent; producing an unsigned DMG.`
+- The step "Verify macOS artifact trust" is skipped
 
 **Solution:**
 
-```yaml
-- name: Prepare certificate
-  env:
-    CSC_LINK: ${{ secrets.CSC_LINK }}
-  run: |
-    # Decode base64 to file
-    echo "$CSC_LINK" | base64 --decode > certificate.p12
-    export CSC_LINK="$(pwd)/certificate.p12"
-    echo "CSC_LINK=$(pwd)/certificate.p12" >> $GITHUB_ENV
-```
+1. Name the secrets `MAC_CSC_LINK` and `MAC_CSC_KEY_PASSWORD`. The workflow never reads secrets named `CSC_LINK` or `CSC_KEY_PASSWORD`
+2. Store the base64 text itself in `MAC_CSC_LINK`. electron-builder decodes it, so the workflow needs no decode step
 
 ---
 
@@ -565,11 +555,12 @@ Your `scripts/notarize.cjs` already uses the correct API. Ensure you're using `@
 
 ### Environment Variables Summary
 
+For local builds. The GitHub secrets for the certificate are `MAC_CSC_LINK` and `MAC_CSC_KEY_PASSWORD`.
+
 ```bash
 # Code Signing
 export CSC_LINK="/path/to/certificate.p12"        # Or base64 string
 export CSC_KEY_PASSWORD="your-password"
-export CSC_IDENTITY_AUTO_DISCOVERY=false          # Disable auto-discovery
 
 # Notarization
 export APPLE_ID="your-apple-id@email.com"
@@ -623,7 +614,8 @@ xcrun notarytool history \
 | `electron-builder.sign.yml`      | Code signing extensions               |
 | `entitlements.mac.plist`         | App entitlements (JIT, network, etc.) |
 | `entitlements.mac.inherit.plist` | Entitlements for child processes      |
-| `scripts/notarize.cjs`           | Notarization after-sign hook          |
+| `electron-builder.adhoc.yml`     | Ad-hoc seal without a certificate     |
+| `scripts/notarize.cjs`           | Notarizes the app and the DMG         |
 
 ---
 

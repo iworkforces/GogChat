@@ -11,10 +11,6 @@ function hasValue(env, name) {
   return typeof env[name] === 'string' && env[name].length > 0;
 }
 
-function hasCredentials(env, names) {
-  return names.every((name) => hasValue(env, name));
-}
-
 function credentialState(env, names) {
   const configuredCount = names.filter((name) => hasValue(env, name)).length;
   if (configuredCount === names.length) {
@@ -31,7 +27,7 @@ export function evaluateMacReleaseSigningPolicy(env) {
   return {
     signingConfigured: signingState === 'complete',
     signingState,
-    notarizationConfigured: hasCredentials(env, NOTARIZATION_CREDENTIALS),
+    missingNotarizationCredentials: NOTARIZATION_CREDENTIALS.filter((name) => !hasValue(env, name)),
   };
 }
 
@@ -73,9 +69,9 @@ function runCli(argv) {
     console.log('macOS signing credentials are absent; producing an unsigned DMG.');
     return;
   }
-  if (!policy.notarizationConfigured) {
+  if (policy.missingNotarizationCredentials.length > 0) {
     console.error(
-      'Apple notarization credentials are required. Configure APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD.'
+      `Apple notarization credentials are required. Missing: ${policy.missingNotarizationCredentials.join(', ')}.`
     );
     process.exit(1);
   }
