@@ -435,4 +435,89 @@ describe('updateWindow', () => {
     expect(win.show).not.toHaveBeenCalled();
     destroyUpdateWindow();
   });
+
+  describe('raiseUpdateWindow', () => {
+    const prompt = {
+      message: 'New release available',
+      buttons: ['Download', 'Later'],
+      cancelId: 1,
+      phase: 'result',
+    } as const;
+    const press = (win: MockBrowserWindow, key: string): void => {
+      const [, handler] = win.webContents.on.mock.calls.find(
+        ([event]: unknown[]) => event === 'before-input-event'
+      ) as [string, (event: unknown, input: { type: string; key: string }) => void];
+      handler({}, { type: 'keyDown', key });
+    };
+
+    it('does not create a window', async () => {
+      const mod = await import('./updateWindow.js');
+      expect(mod.raiseUpdateWindow()).toBe(false);
+      expect(getInstances()).toHaveLength(0);
+    });
+
+    it.each(['checking', 'result'] as const)(
+      'brings an open %s window to the front with its content',
+      async (phase) => {
+        const mod = await import('./updateWindow.js');
+        const shown = mod.presentUpdateDialog({ ...prompt, phase });
+        await vi.waitFor(() => expect(getInstances()[0]?.show).toHaveBeenCalledTimes(1));
+        const win = getInstances()[0]!;
+
+        expect(mod.raiseUpdateWindow()).toBe(true);
+        expect(win.show).toHaveBeenCalledTimes(2);
+        expect(win.focus).toHaveBeenCalledTimes(2);
+        expect(win.loadURL).toHaveBeenCalledTimes(1);
+
+        if (phase === 'result') {
+          press(win, 'Escape');
+          await expect(shown).resolves.toEqual({ response: 1 });
+        }
+        mod.destroyUpdateWindow();
+      }
+    );
+
+    it('leaves a window alone whose content is still loading', async () => {
+      const mod = await import('./updateWindow.js');
+      await mod.presentUpdateDialog({ message: 'Checking for updates…', phase: 'checking' });
+      const win = getInstances()[0]!;
+      const loaded = Promise.withResolvers<void>();
+      win.loadURL.mockReturnValueOnce(loaded.promise);
+      void mod.presentUpdateDialog(prompt);
+
+      expect(mod.raiseUpdateWindow()).toBe(false);
+      expect(win.show).toHaveBeenCalledTimes(1);
+
+      loaded.resolve();
+      await vi.waitFor(() => expect(win.show).toHaveBeenCalledTimes(2));
+      expect(mod.raiseUpdateWindow()).toBe(true);
+      mod.destroyUpdateWindow();
+    });
+
+    it('leaves the hidden window of an answered prompt alone', async () => {
+      const mod = await import('./updateWindow.js');
+      const shown = mod.presentUpdateDialog(prompt);
+      await vi.waitFor(() => expect(getInstances()[0]?.show).toHaveBeenCalledTimes(1));
+      const win = getInstances()[0]!;
+      press(win, 'Escape');
+      await shown;
+
+      expect(mod.raiseUpdateWindow()).toBe(false);
+      expect(win.show).toHaveBeenCalledTimes(1);
+      mod.destroyUpdateWindow();
+    });
+
+    it('reports nothing for a destroyed window', async () => {
+      const mod = await import('./updateWindow.js');
+      void mod.presentUpdateDialog(prompt);
+      await vi.waitFor(() => expect(getInstances()[0]?.show).toHaveBeenCalledTimes(1));
+      const win = getInstances()[0]!;
+      win.isDestroyed.mockReturnValue(true);
+      expect(mod.raiseUpdateWindow()).toBe(false);
+
+      mod.destroyUpdateWindow();
+      expect(mod.raiseUpdateWindow()).toBe(false);
+      expect(win.show).toHaveBeenCalledTimes(1);
+    });
+  });
 });

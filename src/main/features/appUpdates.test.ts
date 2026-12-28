@@ -92,6 +92,7 @@ vi.mock('../utils/platform/updateWindow.js', () => ({
   beginUpdateDialogSession: vi.fn(),
   isUpdateSessionDismissed: vi.fn().mockReturnValue(false),
   presentUpdateDialog: vi.fn().mockResolvedValue({ response: 1 }),
+  raiseUpdateWindow: vi.fn().mockReturnValue(false),
 }));
 
 vi.mock('../utils/security/shellWrapper.js', () => ({
@@ -130,6 +131,7 @@ import {
   beginUpdateDialogSession,
   presentUpdateDialog,
   isUpdateSessionDismissed,
+  raiseUpdateWindow,
 } from '../utils/platform/updateWindow.js';
 import { openExternal } from '../utils/security/shellWrapper.js';
 import { validateExternalURL } from '../../shared/urlValidators.js';
@@ -786,82 +788,117 @@ describe('appUpdates background', () => {
     await manual;
   });
 
-  it('does not let a manual request reset or supersede an in-flight background session', async () => {
-    let release!: (value: { ok: boolean; json: () => Promise<unknown> }) => void;
-    let fetches = 0;
-    electronMock.net.fetch = vi.fn(() => {
-      fetches += 1;
-      if (fetches === 1) {
-        return new Promise((resolve) => {
-          release = resolve;
-        });
-      }
-      return Promise.resolve({ ok: true, json: async () => [STABLE_V9] });
-    });
-
+  it('raises an update window that is already open instead of checking again', async () => {
+    vi.mocked(raiseUpdateWindow).mockReturnValue(true);
+    const prompt = Promise.withResolvers<{ response: number }>();
+    vi.mocked(presentUpdateDialog).mockReturnValueOnce(prompt.promise);
     const background = runBackgroundUpdateCheck();
-    await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalledTimes(1));
-    expect(beginUpdateDialogSession).not.toHaveBeenCalled();
-    expect(presentUpdateDialog).not.toHaveBeenCalled();
-
-    const manual = checkForUpdatesManual();
-    const extraManual = checkForUpdatesManual();
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(beginUpdateDialogSession).not.toHaveBeenCalled();
-    expect(presentUpdateDialog).not.toHaveBeenCalled();
-    expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
-    await extraManual;
-
-    release({ ok: true, json: async () => [STABLE_V9] });
-    await background;
-    await manual;
-
-    const phases = vi.mocked(presentUpdateDialog).mock.calls.map((call) => {
-      const options = call[0] as { phase?: string };
-      return options.phase;
-    });
-    expect(phases[0]).toBe('result');
-    expect(phases).toContain('checking');
-    expect(beginUpdateDialogSession).toHaveBeenCalledTimes(2);
-    expect(
-      vi.mocked(presentUpdateDialog).mock.calls.filter((call) => {
-        const options = call[0] as { phase?: string };
-        return options.phase === 'checking';
-      })
-    ).toHaveLength(1);
-  });
-
-  it('does not reset dismissal or supersede a background prompt that is already up', async () => {
-    let releaseDialog!: (value: { response: number }) => void;
-    vi.mocked(presentUpdateDialog).mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          releaseDialog = resolve;
-        })
-    );
-
-    const background = runBackgroundUpdateCheck();
-    await vi.waitFor(() => expect(beginUpdateDialogSession).toHaveBeenCalledTimes(1));
     await vi.waitFor(() => expect(presentUpdateDialog).toHaveBeenCalledTimes(1));
 
-    const manual = checkForUpdatesManual();
-    await Promise.resolve();
-    await Promise.resolve();
-
+    await checkForUpdatesManual();
+    await checkForUpdatesManual();
+    expect(raiseUpdateWindow).toHaveBeenCalledTimes(2);
+    expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
     expect(beginUpdateDialogSession).toHaveBeenCalledTimes(1);
     expect(presentUpdateDialog).toHaveBeenCalledTimes(1);
-    expect(openExternal).not.toHaveBeenCalled();
+    expect(configSet).not.toHaveBeenCalled();
 
-    releaseDialog({ response: 0 });
+    // The session still belongs to the prompt: Download opens its page, and the gate is free after.
+    prompt.resolve({ response: 0 });
     await background;
-    await manual;
-    expect(openExternal).toHaveBeenCalledTimes(1);
-    expect(openExternal).toHaveBeenCalledWith(STABLE_V9.html_url);
-    expect(beginUpdateDialogSession).toHaveBeenCalledTimes(2);
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith(STABLE_V9.html_url);
+    vi.mocked(raiseUpdateWindow).mockReturnValue(false);
+    await runBackgroundUpdateCheck();
+    expect(electronMock.net.fetch).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    ['Download', 0],
+    ['Later', 1],
+  ])(
+    'takes the prompt as the answer to clicks during the request (%s)',
+    async (_label, response) => {
+      const request = Promise.withResolvers<unknown>();
+      electronMock.net.fetch = vi.fn(() => request.promise);
+      vi.mocked(presentUpdateDialog).mockResolvedValue({ response });
+
+      const background = runBackgroundUpdateCheck();
+      await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalledTimes(1));
+      const clicks = [checkForUpdatesManual(), checkForUpdatesManual()];
+      await Promise.resolve();
+      expect(beginUpdateDialogSession).not.toHaveBeenCalled();
+      expect(presentUpdateDialog).not.toHaveBeenCalled();
+
+      request.resolve({ ok: true, json: async () => [STABLE_V9] });
+      await Promise.all([background, ...clicks]);
+
+      expect(presentUpdateDialog).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ phase: 'result', message: 'New release available' })
+      );
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
+      expect(openExternal).toHaveBeenCalledTimes(response === 0 ? 1 : 0);
+    }
+  );
+
+  it.each<[string, () => unknown]>([
+    ['finds no newer release', () => ({ ok: true, json: async () => [STABLE_CURRENT] })],
+    ['finds no stable release', () => ({ ok: true, json: async () => [] })],
+    ['fails', () => ({ ok: false, status: 503 })],
+    [
+      'is discarded because automatic checks were switched off',
+      () => {
+        vi.mocked(configGet).mockReturnValue(false);
+        return { ok: true, json: async () => [STABLE_V9] };
+      },
+    ],
+    [
+      'cannot show its prompt',
+      () => {
+        vi.mocked(presentUpdateDialog).mockRejectedValueOnce(new Error('no window'));
+        return { ok: true, json: async () => [STABLE_V9] };
+      },
+    ],
+  ])('runs one manual check for the waiting clicks when the check %s', async (_label, answer) => {
+    const request = Promise.withResolvers<unknown>();
+    electronMock.net.fetch = vi.fn(() => request.promise);
+    const background = runBackgroundUpdateCheck();
+    await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalledTimes(1));
+    const clicks = [checkForUpdatesManual(), checkForUpdatesManual(), checkForUpdatesManual()];
+
+    electronMock.net.fetch.mockResolvedValue({ ok: true, json: async () => [STABLE_CURRENT] });
+    request.resolve(answer());
+    await Promise.all([background, ...clicks]);
+
+    expect(electronMock.net.fetch).toHaveBeenCalledTimes(2);
+    const phases = vi.mocked(presentUpdateDialog).mock.calls.map(([options]) => options.phase);
+    expect(phases.filter((phase) => phase === 'checking')).toHaveLength(1);
+    expect(presentUpdateDialog).toHaveBeenLastCalledWith(
+      expect.objectContaining({ message: 'GogChat is up to date (v3.0.0)' })
+    );
+  });
+
+  it('checks again for a click after the user closed the window of a running manual check', async () => {
+    const request = Promise.withResolvers<unknown>();
+    electronMock.net.fetch = vi.fn(() => request.promise);
+    const first = checkForUpdatesManual();
+    await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalledTimes(1));
+    vi.mocked(isUpdateSessionDismissed).mockReturnValue(true);
+    const second = checkForUpdatesManual();
+    vi.mocked(beginUpdateDialogSession).mockImplementationOnce(() => {
+      vi.mocked(isUpdateSessionDismissed).mockReturnValue(false);
+    });
+
+    electronMock.net.fetch.mockResolvedValue({ ok: true, json: async () => [STABLE_CURRENT] });
+    request.resolve({ ok: true, json: async () => [STABLE_V9] });
+    await Promise.all([first, second]);
+
+    expect(presentUpdateDialog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ message: 'New release available' })
+    );
+    expect(presentUpdateDialog).toHaveBeenLastCalledWith(
+      expect.objectContaining({ message: 'GogChat is up to date (v3.0.0)' })
+    );
+  });
   it('logs a sanitized open failure and still settles', async () => {
     vi.mocked(presentUpdateDialog).mockResolvedValue({ response: 0 });
     vi.mocked(openExternal).mockRejectedValueOnce(
