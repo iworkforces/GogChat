@@ -181,7 +181,9 @@ async function runOnce(runIndex, totalRuns) {
   const metricsPathInUserData = path.join(userDataDir, 'performance-metrics.json');
 
   const electron = resolveElectronBinary();
-  const args = ['.', `--user-data-dir=${userDataDir}`];
+  // The last two keep macOS from asking, before `ready`, whether to reopen the windows of an app
+  // that quit unexpectedly. Nobody answers here, so the run would time out.
+  const args = ['.', `--user-data-dir=${userDataDir}`, '-ApplePersistenceIgnoreState', 'YES'];
 
   log(`Run ${runIndex}/${totalRuns}: Spawning Electron: ${electron} ${args.join(' ')}`);
   log(`Run ${runIndex}/${totalRuns}: User data dir: ${userDataDir}`);
