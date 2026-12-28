@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { _electron as electron } from '@playwright/test';
 import Conf from 'conf';
+import { createProfileHome } from '../../scripts/profile-home.js';
 import { schema } from '../../src/main/utils/config/configSchema.js';
 import { APP_IDENTITY } from '../../src/shared/appIdentity.js';
 import { asAccountIndex } from '../../src/shared/types/branded.js';
@@ -116,7 +117,7 @@ async function launchExact(userDataDir: string): Promise<LaunchedElectronApp> {
       app = await electron.launch({
         cwd: projectRoot,
         args: [projectRoot, `--user-data-dir=${userDataDir}`],
-        env: launchEnv(),
+        env: { ...launchEnv(), HOME: createProfileHome(userDataDir) },
         timeout: 45_000,
       });
       await app.firstWindow({ timeout: ELECTRON_FIRST_WINDOW_TIMEOUT_MS });

@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { _electron as electron } from '@playwright/test';
 import Conf from 'conf';
+import { createProfileHome } from '../../scripts/profile-home.js';
 import { APP_IDENTITY } from '../../src/shared/appIdentity.js';
 import {
   closeElectronApp,
@@ -92,7 +93,7 @@ export async function relaunchProfile(options: {
       app = await electron.launch({
         cwd: options.cwd,
         args: [options.appPath, `--user-data-dir=${options.profileDir}`],
-        env: launchEnv(),
+        env: { ...launchEnv(), HOME: createProfileHome(options.profileDir) },
         timeout: 45_000,
       });
       await app.firstWindow({ timeout: ELECTRON_FIRST_WINDOW_TIMEOUT_MS });

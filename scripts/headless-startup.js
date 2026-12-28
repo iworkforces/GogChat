@@ -27,6 +27,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { createProfileHome } from './profile-home.js';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const repoRoot = path.resolve(__dirname, '..');
@@ -187,7 +189,7 @@ async function runOnce(runIndex, totalRuns) {
 
   const child = spawn(electron, args, {
     cwd: repoRoot,
-    env: buildRunEnv(process.env),
+    env: { ...buildRunEnv(process.env), HOME: createProfileHome(userDataDir) },
     stdio: ['ignore', 'inherit', 'inherit'],
   });
 

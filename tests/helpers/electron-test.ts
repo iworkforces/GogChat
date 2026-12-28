@@ -35,8 +35,10 @@ const __dirname = import.meta.dirname;
 
 import { join } from 'path';
 import { existsSync, mkdirSync, mkdtempSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
+import { createProfileHome } from '../../scripts/profile-home.js';
 
 /**
  * Test fixtures for Electron testing
@@ -80,23 +82,27 @@ export const test = base.extend<ElectronTestFixtures>({
       if (!extraElectronEnv['GOGCHAT_TEST_HANG_SHUTDOWN']) {
         delete env['GOGCHAT_TEST_HANG_SHUTDOWN'];
       }
-      const { app } = await launchElectronAppWithWindow({
-        appPath,
-        cwd: projectRoot,
-        userDataDir,
-        env,
-      });
+      try {
+        const { app } = await launchElectronAppWithWindow({
+          appPath,
+          cwd: projectRoot,
+          userDataDir,
+          env,
+        });
 
-      // Product windows start show:false and only show() on ready-to-show.
-      // Unauthenticated Chat often never paints on macos-latest, so that
-      // event never fires. Force-show is best-effort: Playwright Electron
-      // evaluate can throw "Resulting promise was garbage collected" after
-      // many sequential launches. Do not fail the fixture for that.
-      wrapEvaluateWithGcRetry(app);
-      await showMainWindowBestEffort(app);
+        // Product windows start show:false and only show() on ready-to-show.
+        // Unauthenticated Chat often never paints on macos-latest, so that
+        // event never fires. Force-show is best-effort: Playwright Electron
+        // evaluate can throw "Resulting promise was garbage collected" after
+        // many sequential launches. Do not fail the fixture for that.
+        wrapEvaluateWithGcRetry(app);
+        await showMainWindowBestEffort(app);
 
-      await use(app);
-      await closeElectronApp(app);
+        await use(app);
+        await closeElectronApp(app);
+      } finally {
+        await removeLaunchProfiles(userDataDir);
+      }
     },
     { timeout: 120_000 },
   ],
@@ -242,7 +248,7 @@ export async function launchElectronAppWithWindow(options: {
       app = await electron.launch({
         ...(options.cwd ? { cwd: options.cwd } : {}),
         args: [options.appPath, `--user-data-dir=${attemptUserData}`],
-        env,
+        env: { ...env, HOME: createProfileHome(attemptUserData) },
         timeout: 45_000,
       });
       await app.firstWindow({ timeout: ELECTRON_FIRST_WINDOW_TIMEOUT_MS });
@@ -257,6 +263,17 @@ export async function launchElectronAppWithWindow(options: {
   throw new Error(
     `Electron fixture: firstWindow timed out or failed — BrowserWindow never appeared after ${ELECTRON_LAUNCH_ATTEMPTS} attempts: ${formatUnknownError(lastError)}`
   );
+}
+
+/** Delete the profiles of all launch attempts, with the HOME and log inside each. */
+export async function removeLaunchProfiles(userDataDir: string): Promise<void> {
+  const directories = [userDataDir];
+  for (let attempt = 1; attempt <= ELECTRON_LAUNCH_ATTEMPTS; attempt++) {
+    directories.push(`${userDataDir}-a${attempt}`);
+  }
+  for (const directory of directories) {
+    await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+  }
 }
 
 export async function closeElectronApp(

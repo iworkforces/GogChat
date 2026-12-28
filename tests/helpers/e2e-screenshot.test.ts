@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { _electron } from '@playwright/test';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   E2E_SCREENSHOT_TIMEOUT_MS,
@@ -14,7 +16,9 @@ import {
   isCiScreenshotDisabled,
   isEvaluateGarbageCollectedError,
   isMainWindowVisible,
+  launchElectronAppWithWindow,
   peekElectronChildProcess,
+  removeLaunchProfiles,
   showMainWindowBestEffort,
   takeScreenshot,
   wrapEvaluateWithGcRetry,
@@ -289,6 +293,48 @@ describe('Electron fixture evaluate safety', () => {
     expect(source).toContain('closeElectronApp');
     expect(source).not.toMatch(/await app\.firstWindow\(\s*\)/);
     expect(source).not.toMatch(/await app\.close\(\)/);
+  });
+});
+
+describe('launchElectronAppWithWindow', () => {
+  let directory: string;
+
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gogchat-launch-unit-'));
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await removeLaunchProfiles(directory);
+  });
+
+  it('gives every attempt its own HOME inside its profile and removes them together', async () => {
+    const app = {
+      firstWindow: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('no window'))
+        .mockResolvedValueOnce(undefined),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+    const launch = vi.spyOn(_electron, 'launch').mockResolvedValue(app as never);
+
+    await launchElectronAppWithWindow({
+      appPath: '/app',
+      userDataDir: directory,
+      env: { ...process.env, HOME: os.homedir() },
+    });
+
+    const homes = launch.mock.calls.map(([options]) => options?.env?.['HOME']);
+    expect(homes).toEqual([`${directory}-a1/home`, `${directory}-a2/home`]);
+    expect(homes).not.toContain(os.homedir());
+    expect(launch.mock.calls.map(([options]) => options?.args?.[1])).toEqual([
+      `--user-data-dir=${directory}-a1`,
+      `--user-data-dir=${directory}-a2`,
+    ]);
+    expect(homes.every((home) => fs.existsSync(String(home)))).toBe(true);
+
+    await removeLaunchProfiles(directory);
+    expect([directory, `${directory}-a1`, `${directory}-a2`].filter(fs.existsSync)).toEqual([]);
   });
 });
 

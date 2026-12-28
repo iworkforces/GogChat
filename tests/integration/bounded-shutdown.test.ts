@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { _electron, type ElectronApplication, type TestInfo } from '@playwright/test';
+import { createProfileHome } from '../../scripts/profile-home.js';
 import { closeElectronApp, expect, test } from '../helpers/electron-test';
 
 const OVERALL_MS = 8_000;
@@ -98,8 +99,10 @@ registerHooks({ load(url, context, nextLoad) {
 await import(${JSON.stringify(pathToFileURL(appPath).href)});
 `
         );
+        const profileDir = path.join(root, 'profile');
         const env: NodeJS.ProcessEnv = {
           ...process.env,
+          HOME: createProfileHome(profileDir),
           TESTING: 'true',
           NODE_ENV: 'test',
           GOGCHAT_DISABLE_PRECONNECT: '1',
@@ -109,7 +112,7 @@ await import(${JSON.stringify(pathToFileURL(appPath).href)});
         };
         delete env['GOGCHAT_TEST_HANG_SHUTDOWN'];
         app = await _electron.launch({
-          args: [entry, `--user-data-dir=${path.join(root, 'profile')}`],
+          args: [entry, `--user-data-dir=${profileDir}`],
           cwd: PROJECT_ROOT,
           env,
           timeout: 20_000,

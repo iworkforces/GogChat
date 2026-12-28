@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,6 +9,7 @@ import {
   evaluateWithRequire,
   launchElectronAppWithWindow,
   closeElectronApp,
+  removeLaunchProfiles,
 } from '../helpers/electron-test';
 import type { IAccountWindowManager } from '../../src/shared/types/window';
 
@@ -245,6 +246,6 @@ test('built connectivity routes and cancels locally for both real account backen
     }
   } finally {
     if (launched) await closeElectronApp(launched.app);
-    await rm(profile, { recursive: true, force: true });
+    await removeLaunchProfiles(profile);
   }
 });

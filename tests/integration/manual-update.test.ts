@@ -6,7 +6,7 @@
  * network access is required.
  */
 
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -14,6 +14,7 @@ import { expect, test } from '@playwright/test';
 import {
   closeElectronApp,
   launchElectronAppWithWindow,
+  removeLaunchProfiles,
   wrapEvaluateWithGcRetry,
   type LaunchedElectronApp,
 } from '../helpers/electron-test';
@@ -397,7 +398,7 @@ test.describe('manual update liveness', () => {
         await closeElectronApp(app);
         teardown.push('electron-app-closed');
       }
-      await rm(userData, { recursive: true, force: true });
+      await removeLaunchProfiles(userData);
       teardown.push(`userData-removed:${userData}`);
       console.log(JSON.stringify({ teardown }));
     }
@@ -491,9 +492,7 @@ test.describe('manual update during a snooze', () => {
         await closeElectronApp(app);
         teardown.push('electron-app-closed');
       }
-      await rm(userData, { recursive: true, force: true });
-      await rm(`${userData}-a1`, { recursive: true, force: true });
-      await rm(`${userData}-a2`, { recursive: true, force: true });
+      await removeLaunchProfiles(userData);
       teardown.push(`userData-removed:${userData}`);
       console.log(JSON.stringify({ teardown }));
     }
