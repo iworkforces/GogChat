@@ -54,7 +54,9 @@ async function openSecondAccount(app: LaunchedElectronApp): Promise<void> {
       const manager = (
         Reflect.get(globalThis, '__gogchatGetAccountWindowManager') as () => Manager
       )();
+      // As a link does: a new window stays hidden until its account is brought forward.
       manager.createAccountWindow(input.url, 1);
+      manager.focusAccount(1);
       const page = manager.getAccountWebContents(1);
       if (!page) throw new Error('account 1 has no page');
       const watched: Watched = { loads: 0, gone: [], prompts: [] };
@@ -76,7 +78,6 @@ async function openSecondAccount(app: LaunchedElectronApp): Promise<void> {
     },
     { url: `${electronHarnessFileUrl()}#second`, answer: RELOAD }
   );
-  // A window opens with its first frame, which may follow the load and never comes from a frozen page.
   await expect.poll(() => isOnScreen(app, 1)).toBe(true);
   // The mark is lost when the page loads again.
   await mark(app, 0);
