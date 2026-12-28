@@ -44,7 +44,7 @@ Use `defineIPC({ kind: 'on' | 'reply' | 'invoke' })` for handlers. Live features
 
 - Renderer → main (`IPC_CHANNELS`): `UNREAD_COUNT`, `FAVICON_CHANGED`, `NOTIFICATION_SHOW`, `NOTIFICATION_CLICKED`, `CHECK_IF_ONLINE`, `PASSKEY_AUTH_FAILED`.
 - Main → renderer: `SEARCH_SHORTCUT`, `ONLINE_STATUS`.
-- Notification show handlers must validate payloads (including icon allowlist via shared validators), then use `nativeNotification` / `notificationFocus`. Known exceptions: `notificationAccess` permission probe and `inOnline.showOfflineNotification`. Unread/favicon use `registerFastHandler`, not `defineIPC`.
+- Notification show handlers must validate payloads (including icon allowlist via shared validators; when an icon is rejected, only the icon is dropped), then use `nativeNotification` / `notificationFocus`. Known exceptions: `notificationAccess` permission probe and `inOnline.showOfflineNotification`. Unread/favicon use `registerFastHandler`, not `defineIPC`.
 
 ## Anti-patterns
 

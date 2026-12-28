@@ -136,10 +136,40 @@ describe('notificationBridge', () => {
     expect(document.querySelectorAll('script')).toHaveLength(0);
   });
 
+  it('sends a notification whose icon is rejected without the address', async () => {
+    const { notify, deliver } = await loadDocument();
+    const events: string[] = [];
+    const created = notify('Alice', {
+      body: 'New message',
+      icon: 'https://evil.example/icon.png',
+      tag: 'room',
+    });
+    for (const type of ['click', 'close']) {
+      created.addEventListener(type, () => events.push(type));
+    }
+    await Promise.resolve();
+
+    expect(mockSend).toHaveBeenCalledTimes(1);
+    expect(mockSend).toHaveBeenCalledWith('notificationShow', {
+      title: 'Alice',
+      body: 'New message',
+      tag: 'room',
+      documentId: documentIdOf(),
+      instanceId: 'n0',
+    });
+    expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain('evil.example');
+
+    const ref = { documentId: documentIdOf(), instanceId: 'n0' };
+    deliver({ ...ref, type: 'click' });
+    created.close();
+    expect(events).toEqual(['click', 'close']);
+    expect(sentRefs('notificationClose')).toEqual([ref]);
+  });
+
   it('settles a payload that fails validation once without claiming a display', async () => {
     const { notify } = await loadDocument();
     const closed = vi.fn();
-    const created = notify('Alice', { icon: 'https://evil.example/icon.png' });
+    const created = notify('A'.repeat(501));
     created.addEventListener('close', closed);
 
     await Promise.resolve();

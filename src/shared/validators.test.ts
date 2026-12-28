@@ -21,6 +21,7 @@ import {
   validateDeepLinkURL,
   isAuthenticatedChatUrl,
   isGoogleAuthUrl,
+  validateNotificationIconURL,
 } from './urlValidators';
 describe('validateUnreadCount', () => {
   it('should accept valid counts within range', () => {
@@ -749,8 +750,7 @@ describe('validateNotificationData', () => {
     expect(validateNotificationData({ title: 'T', body: maxBody }).body).toBe(maxBody);
   });
 
-  it('should validate icon as a favicon URL', () => {
-    expect(() => validateNotificationData({ title: 'T', icon: 'javascript:alert(1)' })).toThrow();
+  it('should pass an embedded image through', () => {
     const dataUrl = 'data:image/png;base64,iVBORw0KGgo=';
     expect(validateNotificationData({ title: 'T', icon: dataUrl }).icon).toBe(dataUrl);
   });
@@ -821,8 +821,18 @@ describe('validateNotificationData', () => {
     );
   });
 
-  it('should throw when icon is a non-string truthy value', () => {
-    expect(() => validateNotificationData({ title: 'T', icon: 42 })).toThrow();
+  it.each([
+    ['a foreign host', 'https://evil.example/track.png'],
+    ['plain HTTP', 'http://ssl.gstatic.com/icon.png'],
+    ['a malformed address', 'https://'],
+    ['a script address', 'javascript:alert(1)'],
+    ['embedded data that is not an image', 'data:text/html;base64,PGI+'],
+    ['an address that is too long', `https://ssl.gstatic.com/${'a'.repeat(2048)}`],
+    ['a number', 42],
+    ['an object', { href: 'https://ssl.gstatic.com/icon.png' }],
+  ])('should drop %s as icon and keep the notification', (_kind, icon) => {
+    const result = validateNotificationData({ title: 'T', body: 'B', tag: 'room', icon });
+    expect(result).toEqual({ title: 'T', body: 'B', tag: 'room', timestamp: expect.any(Number) });
   });
 
   it('should accept data URL icons', () => {
@@ -837,9 +847,9 @@ describe('validateNotificationData', () => {
     expect(result.icon).toBe(icon);
   });
 
-  it('should reject arbitrary remote notification icons', () => {
-    expect(() =>
-      validateNotificationData({ title: 'T', icon: 'https://evil.example/track.png' })
-    ).toThrow(/Notification icon must be/);
+  it('should leave validateNotificationIconURL strict for direct callers', () => {
+    expect(() => validateNotificationIconURL('https://evil.example/track.png')).toThrow(
+      /Notification icon must be/
+    );
   });
 });

@@ -441,14 +441,45 @@ describe('validateNotificationData', () => {
     expect(result.tag).toBeUndefined();
   });
 
-  it('propagates errors from validateNotificationIconURL', () => {
+  it('drops an icon that validateNotificationIconURL rejects and keeps the rest', () => {
     vi.mocked(validateNotificationIconURL).mockImplementationOnce(() => {
       throw new Error('bad favicon');
     });
-    expect(() => validateNotificationData({ title: 'T', icon: 'javascript:alert(1)' })).toThrow(
-      'bad favicon'
-    );
+    const result = validateNotificationData({
+      title: 'T',
+      body: 'B',
+      icon: 'https://evil.example/icon.png',
+      tag: 'tag-1',
+      documentId: 'doc-1',
+      instanceId: 'n0',
+    });
+    expect(result).toEqual({
+      title: 'T',
+      body: 'B',
+      tag: 'tag-1',
+      documentId: 'doc-1',
+      instanceId: 'n0',
+      timestamp: expect.any(Number),
+    });
   });
+
+  it.each([
+    [{ title: 123 }],
+    [{ title: 'T', body: 'B'.repeat(5001) }],
+    [{ title: 'T', tag: 'x'.repeat(201) }],
+    [{ title: 'T', documentId: 'doc-1' }],
+    [{ title: 'T', documentId: 'doc-1', instanceId: '' }],
+  ])(
+    'still rejects a payload whose other fields are invalid when its icon is bad: %#',
+    (fields) => {
+      vi.mocked(validateNotificationIconURL).mockImplementation(() => {
+        throw new Error('bad favicon');
+      });
+      expect(() =>
+        validateNotificationData({ ...fields, icon: 'https://evil.example/icon.png' })
+      ).toThrow(/^(?!bad favicon)/);
+    }
+  );
 
   it('throws when body is not a string', () => {
     expect(() => validateNotificationData({ title: 'T', body: 123 })).toThrow('must be a string');

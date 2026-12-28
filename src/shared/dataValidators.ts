@@ -214,8 +214,13 @@ export function validateNotificationData(data: unknown): {
   }
 
   if (data['icon'] !== undefined && data['icon'] !== null && data['icon'] !== '') {
-    // Allowlist: data:image/* or Google static HTTPS hosts only
-    result.icon = validateNotificationIconURL(data['icon']);
+    // Allowlist: data:image/* or Google static HTTPS hosts only. The icon is decoration, so a
+    // rejected one is left out instead of discarding the message with it.
+    try {
+      result.icon = validateNotificationIconURL(data['icon']);
+    } catch {
+      delete result.icon;
+    }
   }
 
   if (data['tag'] !== undefined && data['tag'] !== null && data['tag'] !== '') {
