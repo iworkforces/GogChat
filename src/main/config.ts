@@ -28,7 +28,7 @@ export async function initializeStore(): Promise<Store<StoreType> | CachedStore<
 
   const { schema, CACHE_VERSION } = await import('./utils/config/configSchema.js');
   const { openSettings } = await import('./utils/config/openSettings.js');
-  const opened = openSettings(
+  const opened = await openSettings(
     (cwd, encryptionKey) => new Store<StoreType>({ cwd, schema, encryptionKey })
   );
   let store: Store<StoreType> | CachedStore<StoreType> = opened.store;

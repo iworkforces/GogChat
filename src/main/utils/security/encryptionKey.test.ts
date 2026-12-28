@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import log from 'electron-log';
-import { fakeSafeStorage } from '../../../../tests/mocks/safeStorage.js';
+import { encryptedByKeychain as encrypt } from '../../../../tests/mocks/safeStorage.js';
 import {
   createEncryptionKey,
   deriveLegacyKey,
@@ -32,7 +32,6 @@ vi.mock('electron-log', () => ({
 }));
 
 const KEY = 'ab'.repeat(32);
-const encrypt = (value: string): Buffer => fakeSafeStorage({ keychain: true }).encryptString(value);
 
 let keyFile: string;
 
@@ -48,33 +47,43 @@ afterEach(() => {
 });
 
 describe('readKeyFile', () => {
-  it('returns the stored key', () => {
+  it('returns the stored key', async () => {
     writeFileSync(keyFile, encrypt(KEY));
 
-    expect(readKeyFile(keyFile, isKeychainAvailable())).toEqual({ status: 'valid', key: KEY });
+    expect(await readKeyFile(keyFile, await isKeychainAvailable())).toEqual({
+      status: 'valid',
+      key: KEY,
+      isOutdated: false,
+    });
   });
 
-  it('reports a missing file', () => {
-    expect(readKeyFile(keyFile, true)).toEqual({ status: 'missing' });
+  it('reports a missing file', async () => {
+    expect(await readKeyFile(keyFile, true)).toEqual({ status: 'missing' });
   });
 
-  it('keeps the file while the Keychain is denied and reads it on the next launch', () => {
+  it('keeps the file while the Keychain is denied and reads it on the next launch', async () => {
     const contents = encrypt(KEY);
     writeFileSync(keyFile, contents);
 
     h.keychain = false;
-    expect(readKeyFile(keyFile, isKeychainAvailable())).toEqual({ status: 'unavailable' });
+    expect(await readKeyFile(keyFile, await isKeychainAvailable())).toEqual({
+      status: 'unavailable',
+    });
     expect(readFileSync(keyFile)).toEqual(contents);
 
     h.keychain = true;
-    expect(readKeyFile(keyFile, isKeychainAvailable())).toEqual({ status: 'valid', key: KEY });
+    expect(await readKeyFile(keyFile, await isKeychainAvailable())).toEqual({
+      status: 'valid',
+      key: KEY,
+      isOutdated: false,
+    });
   });
 
-  it('treats a file it may not read as unavailable', () => {
+  it('treats a file it may not read as unavailable', async () => {
     writeFileSync(keyFile, encrypt(KEY));
     chmodSync(keyFile, 0o000);
 
-    expect(readKeyFile(keyFile, true)).toEqual({ status: 'unavailable' });
+    expect(await readKeyFile(keyFile, true)).toEqual({ status: 'unavailable' });
     expect(log.warn).toHaveBeenCalledWith(
       '[EncryptionKey] encryption-key.enc cannot be read:',
       expect.objectContaining({ code: 'EACCES' })
@@ -86,10 +95,10 @@ describe('readKeyFile', () => {
     ['was tampered with', Buffer.from('tampered')],
     ['was cut short', encrypt(KEY).subarray(0, 90)],
     ['does not hold 64 hexadecimal characters', encrypt('not a key')],
-  ])('reports damage and keeps the file when it %s', (_label, contents) => {
+  ])('reports damage and keeps the file when it %s', async (_label, contents) => {
     writeFileSync(keyFile, contents);
 
-    expect(readKeyFile(keyFile, true)).toEqual({ status: 'damaged' });
+    expect(await readKeyFile(keyFile, true)).toEqual({ status: 'damaged' });
     expect(readFileSync(keyFile)).toEqual(contents);
   });
 });
@@ -103,19 +112,19 @@ describe('deriveLegacyKey', () => {
 });
 
 describe('createEncryptionKey', () => {
-  it('stores a new random key for later launches', () => {
-    const key = createEncryptionKey();
+  it('stores a new random key for later launches', async () => {
+    const key = await createEncryptionKey();
 
     expect(key).toMatch(/^[0-9a-f]{64}$/);
     expect(key).not.toBe(deriveLegacyKey());
     expect(readFileSync(keyFile)).toEqual(encrypt(key));
-    expect(readKeyFile(keyFile, true)).toEqual({ status: 'valid', key });
+    expect(await readKeyFile(keyFile, true)).toEqual({ status: 'valid', key, isOutdated: false });
   });
 
-  it('falls back to the derived key when the new key cannot be stored', () => {
+  it('falls back to the derived key when the new key cannot be stored', async () => {
     chmodSync(h.dir, 0o500);
 
-    expect(createEncryptionKey()).toBe(deriveLegacyKey());
+    expect(await createEncryptionKey()).toBe(deriveLegacyKey());
 
     chmodSync(h.dir, 0o700);
     expect(existsSync(keyFile)).toBe(false);

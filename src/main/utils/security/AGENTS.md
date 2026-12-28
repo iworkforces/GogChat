@@ -10,6 +10,7 @@ This directory contains main-process security wrappers and SafeStorage-backed ki
 - Secure kill switches live in `secureFlags.ts` using SafeStorage at `<userData>/secure-flags.enc`; they are not electron-store config.
 - Active product kill switch: `disableCdpTelemetry` (consulted by CDP telemetry). Residual storage key `disableCertPinning` remains in the encrypted blob API for compatibility/tests but **no startup path reads it** after pinning removal.
 - `encryptionKey.ts` must be used only after `app.whenReady()`. `readKeyFile` tells a `damaged` key file (the Keychain works, the file does not) from an `unavailable` one (Keychain denied or file unreadable) and never changes the file. Only `openSettings.ts` and `rekeyConfigStore.ts` act on that difference.
+- Use only the asynchronous `safeStorage` calls; Electron 46 removes the others. Decide whether the Keychain is available with `isKeychainAvailable` (a probe encryption), not with `isAsyncEncryptionAvailable()`, which can be true after the user has denied access. Never put a timeout or a fallback around an open Keychain question.
 - Replace an encrypted file with `writeFileAtomic` (`atomicFile.ts`), so that a crash cannot leave half of it.
 - External navigation must pass through `src/shared/urlValidators.ts` and `shellWrapper.ts`.
 - Main code must never call `shell.openExternal()` directly.
@@ -38,6 +39,7 @@ This directory contains main-process security wrappers and SafeStorage-backed ki
 
 ## Secure flags gotchas
 
+- Reads and writes are asynchronous and run one after the other, because each write replaces the whole blob.
 - Kill-switch reads default to safe `false` (flag unset / no-op) on missing file, decrypt failure, or unavailable SafeStorage. Residual `disableCertPinning` is **not** “pinning enabled when false” — pinning is product-gone.
 - Do not move kill switches into electron-store (no MAC on that path).
 - Dual-arch packaging and performance work must not reintroduce silent TLS MITM bypasses.

@@ -28,12 +28,14 @@ import { app } from 'electron';
 import log from 'electron-log';
 import type Store from 'electron-store';
 import type { StoreType } from '../../../shared/types/config.js';
+import type { KeyFile } from '../security/encryptionKey.js';
 import {
   createEncryptionKey,
   deriveLegacyKey,
   ENCRYPTION_KEY_FILE,
   isKeychainAvailable,
   readKeyFile,
+  renewKeyFile,
 } from '../security/encryptionKey.js';
 import {
   exists,
@@ -65,10 +67,14 @@ function openWithAny(open: OpenStore, directory: string, keys: string[]): Store<
   return null;
 }
 
-function migrate(open: OpenStore, directory: string, legacy: Store<StoreType>): Outcome {
+async function migrate(
+  open: OpenStore,
+  directory: string,
+  legacy: Store<StoreType>
+): Promise<Outcome> {
   const saved = legacy.store;
   try {
-    return { store: rekeyConfigStore(legacy) ?? legacy };
+    return { store: (await rekeyConfigStore(legacy)) ?? legacy };
   } catch (error: unknown) {
     log.error('[Config] Migration failed, continuing with legacy key:', error);
     // Opening a file that was not restored would create defaults in its place.
@@ -78,20 +84,15 @@ function migrate(open: OpenStore, directory: string, legacy: Store<StoreType>): 
   }
 }
 
-function openSavedSettings(open: OpenStore): Outcome {
-  const directory = app.getPath('userData');
+async function openWithKeyFile(
+  open: OpenStore,
+  directory: string,
+  keyFile: KeyFile,
+  keychainAvailable: boolean
+): Promise<Outcome> {
   const settingsFile = path.join(directory, SETTINGS_FILE);
   const keyPath = path.join(directory, ENCRYPTION_KEY_FILE);
   const derivedKey = deriveLegacyKey();
-  const keychainAvailable = isKeychainAvailable();
-  const recovery = recoverRekey(directory, {
-    live: readKeyFile(keyPath, keychainAvailable),
-    staged: readKeyFile(path.join(directory, STAGED_KEY_FILE), keychainAvailable),
-    derived: derivedKey,
-  });
-  if (!recovery.settled) return { store: null, saved: recovery.saved };
-
-  const keyFile = recovery.live;
   const hasSettings = exists(settingsFile);
   if (hasSettings) {
     const keys = keyFile.status === 'valid' ? [keyFile.key, derivedKey] : [derivedKey];
@@ -122,14 +123,37 @@ function openSavedSettings(open: OpenStore): Outcome {
   }
   if (keyFile.status === 'damaged') setAside(keyPath);
   if (keyFile.status === 'valid') return { store: open(directory, keyFile.key) };
-  return { store: open(directory, keychainAvailable ? createEncryptionKey() : derivedKey) };
+  return { store: open(directory, keychainAvailable ? await createEncryptionKey() : derivedKey) };
 }
 
-/** MUST be called AFTER app.whenReady(), see {@link isKeychainAvailable}. */
-export function openSettings(open: OpenStore): OpenedSettings {
+async function openSavedSettings(open: OpenStore): Promise<Outcome> {
+  const directory = app.getPath('userData');
+  const keyPath = path.join(directory, ENCRYPTION_KEY_FILE);
+  const keychainAvailable = await isKeychainAvailable();
+  const recovery = recoverRekey(directory, {
+    live: await readKeyFile(keyPath, keychainAvailable),
+    staged: await readKeyFile(path.join(directory, STAGED_KEY_FILE), keychainAvailable),
+    derived: deriveLegacyKey(),
+  });
+  if (!recovery.settled) return { store: null, saved: recovery.saved };
+
+  const { live } = recovery;
+  const outcome = await openWithKeyFile(open, directory, live, keychainAvailable);
+  if (outcome.store && live.status === 'valid' && live.isOutdated) {
+    await renewKeyFile(keyPath, live.key);
+  }
+  return outcome;
+}
+
+/**
+ * MUST be called AFTER app.whenReady(), see {@link isKeychainAvailable}. Waits
+ * for an open Keychain question: an early answer would show defaults to a user
+ * who is about to allow access.
+ */
+export async function openSettings(open: OpenStore): Promise<OpenedSettings> {
   let saved: StoreType | undefined;
   try {
-    const outcome = openSavedSettings(open);
+    const outcome = await openSavedSettings(open);
     if (outcome.store) return { store: outcome.store, sessionOnly: false };
     saved = outcome.saved;
   } catch (error: unknown) {

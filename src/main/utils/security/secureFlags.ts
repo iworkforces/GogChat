@@ -13,8 +13,7 @@
  * and no startup path consults this flag for TLS trust (Chromium is sole
  * trust authority).
  *
- * `safeStorage.encryptString()` provides authenticated encryption (the
- * payload is bound to the OS credential-store entry), so any tampering causes
+ * The payload is bound to the OS credential-store entry, so tampering causes
  * decryption to fail and we fall back to the safest default (`false`).
  *
  * Storage location: `<userData>/secure-flags.enc` — a single encrypted JSON
@@ -22,20 +21,31 @@
  * reading, otherwise an attacker could simply edit the plaintext-MAC-less
  * mirror.
  *
- * Lifecycle: read/write are synchronous. All filesystem operations are
- * wrapped in try/catch and default to `false` on any failure.
+ * Lifecycle: use only after `app.whenReady()`. Reads and writes run one after
+ * the other, because every write replaces the whole blob. A read defaults to
+ * `false` on any failure; a write rejects.
  */
 
 import { safeStorage, app } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import log from 'electron-log';
+import { writeFileAtomic } from './atomicFile.js';
 
 const SECURE_FLAGS_FILE = 'secure-flags.enc';
 
 interface SecureFlags {
   disableCertPinning?: boolean;
   disableCdpTelemetry?: boolean;
+}
+
+/** The last read or write that was started. Never rejects. */
+let lastOperation: Promise<unknown> = Promise.resolve();
+
+function runInOrder<T>(operation: () => Promise<T>): Promise<T> {
+  const result = lastOperation.then(operation);
+  lastOperation = result.catch(() => undefined);
+  return result;
 }
 
 function getSecureFlagsPath(): string {
@@ -47,24 +57,20 @@ function getSecureFlagsPath(): string {
  * Returns an empty object on any failure (missing file, decrypt failure,
  * malformed JSON, safeStorage unavailable).
  */
-function readSecureFlags(): SecureFlags {
+async function readSecureFlags(): Promise<SecureFlags> {
   try {
     const filePath = getSecureFlagsPath();
     if (!fs.existsSync(filePath)) {
       return {};
     }
 
-    if (!safeStorage.isEncryptionAvailable()) {
-      log.warn('[SecureFlags] safeStorage unavailable — refusing to read encrypted flags');
-      return {};
-    }
-
-    const encrypted = fs.readFileSync(filePath);
-    const plaintext = safeStorage.decryptString(encrypted);
-    const parsed: unknown = JSON.parse(plaintext);
-
+    const decrypted = await safeStorage.decryptStringAsync(fs.readFileSync(filePath));
+    const parsed: unknown = JSON.parse(decrypted.result);
     if (parsed === null || typeof parsed !== 'object') {
       return {};
+    }
+    if (decrypted.shouldReEncrypt) {
+      await renewSecureFlags(parsed);
     }
     return parsed;
   } catch (error: unknown) {
@@ -73,20 +79,35 @@ function readSecureFlags(): SecureFlags {
   }
 }
 
-/**
- * Encrypt and persist the secure flags blob.
- * Throws if safeStorage is unavailable so callers learn that the value
- * could not be securely persisted.
- */
-function writeSecureFlags(flags: SecureFlags): void {
-  if (!safeStorage.isEncryptionAvailable()) {
-    throw new Error('[SecureFlags] safeStorage unavailable — cannot persist secure flag');
+/** Encrypt and replace the secure flags blob. */
+async function writeSecureFlags(flags: SecureFlags): Promise<void> {
+  let encrypted: Buffer;
+  try {
+    encrypted = await safeStorage.encryptStringAsync(JSON.stringify(flags));
+  } catch (cause: unknown) {
+    throw new Error('[SecureFlags] safeStorage unavailable — cannot persist secure flag', {
+      cause,
+    });
   }
+  writeFileAtomic(getSecureFlagsPath(), encrypted);
+}
 
-  const filePath = getSecureFlagsPath();
-  const plaintext = JSON.stringify(flags);
-  const encrypted = safeStorage.encryptString(plaintext);
-  fs.writeFileSync(filePath, encrypted);
+/** Encrypt the same flags again, as the OS asked. The old file stays when that fails. */
+async function renewSecureFlags(flags: SecureFlags): Promise<void> {
+  try {
+    await writeSecureFlags(flags);
+  } catch (error: unknown) {
+    log.warn('[SecureFlags] Cannot encrypt the flags again, keeping the old file:', error);
+  }
+}
+
+async function readFlag(name: keyof SecureFlags): Promise<boolean> {
+  const flags = await runInOrder(readSecureFlags);
+  return flags[name] === true;
+}
+
+function writeFlag(name: keyof SecureFlags, value: boolean): Promise<void> {
+  return runInOrder(async () => writeSecureFlags({ ...(await readSecureFlags()), [name]: value }));
 }
 
 /**
@@ -96,22 +117,17 @@ function writeSecureFlags(flags: SecureFlags): void {
  * only and is not consulted for TLS trust. Defaults to `false` (flag unset /
  * no-op) on any error, including missing file, decryption failure, or
  * unavailable safeStorage.
- *
- * Safe to call before `app.whenReady` — `safeStorage` is queried
- * lazily and a missing file simply returns the default.
  */
-export function getDisableCertPinning(): boolean {
-  return readSecureFlags().disableCertPinning === true;
+export function getDisableCertPinning(): Promise<boolean> {
+  return readFlag('disableCertPinning');
 }
 
 /**
  * Persist the `disableCertPinning` flag using authenticated encryption.
- * Throws if safeStorage is unavailable.
+ * Rejects if the flag cannot be encrypted or written.
  */
-export function setDisableCertPinning(value: boolean): void {
-  const current = readSecureFlags();
-  current.disableCertPinning = value;
-  writeSecureFlags(current);
+export function setDisableCertPinning(value: boolean): Promise<void> {
+  return writeFlag('disableCertPinning', value);
 }
 
 /**
@@ -123,16 +139,14 @@ export function setDisableCertPinning(value: boolean): void {
  * cannot be silently flipped via tampering with the plaintext-MAC-less
  * electron-store mirror.
  */
-export function getDisableCdpTelemetry(): boolean {
-  return readSecureFlags().disableCdpTelemetry === true;
+export function getDisableCdpTelemetry(): Promise<boolean> {
+  return readFlag('disableCdpTelemetry');
 }
 
 /**
  * Persist the `disableCdpTelemetry` flag using authenticated encryption.
- * Throws if safeStorage is unavailable.
+ * Rejects if the flag cannot be encrypted or written.
  */
-export function setDisableCdpTelemetry(value: boolean): void {
-  const current = readSecureFlags();
-  current.disableCdpTelemetry = value;
-  writeSecureFlags(current);
+export function setDisableCdpTelemetry(value: boolean): Promise<void> {
+  return writeFlag('disableCdpTelemetry', value);
 }

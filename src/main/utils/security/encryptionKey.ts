@@ -13,16 +13,31 @@ const KEY_PATTERN = /^[0-9a-f]{64}$/i;
 /**
  * What a key file says about the settings beside it.
  *
+ * - `isOutdated`: the OS asks to encrypt the key again, see {@link renewKeyFile}.
  * - `damaged`: the Keychain works, but this file will never yield a key.
  * - `unavailable`: the file or the Keychain cannot be read right now. The key
  *   may be fine, so nothing that depends on it may be replaced.
  */
 export type KeyFile =
-  { status: 'valid'; key: string } | { status: 'missing' | 'damaged' | 'unavailable' };
+  | { status: 'valid'; key: string; isOutdated: boolean }
+  | { status: 'missing' | 'damaged' | 'unavailable' };
 
-/** MUST be called AFTER app.whenReady() so the OS credential-store identity is stable. */
-export function isKeychainAvailable(): boolean {
-  return safeStorage.isEncryptionAvailable();
+/**
+ * Whether the Keychain answers with our key. Waits as long as macOS asks the user.
+ *
+ * Encrypts a probe, because `isAsyncEncryptionAvailable()` can also be true
+ * after the user has denied access. An empty probe would always succeed.
+ *
+ * MUST be called AFTER app.whenReady() so the OS credential-store identity is stable.
+ */
+export async function isKeychainAvailable(): Promise<boolean> {
+  try {
+    await safeStorage.encryptStringAsync('probe');
+    return true;
+  } catch (error: unknown) {
+    log.warn('[EncryptionKey] The Keychain is unavailable:', error);
+    return false;
+  }
 }
 
 /**
@@ -35,7 +50,7 @@ export function deriveLegacyKey(): string {
 }
 
 /** Read and decrypt a key file. Never changes the file. */
-export function readKeyFile(file: string, keychainAvailable: boolean): KeyFile {
+export async function readKeyFile(file: string, keychainAvailable: boolean): Promise<KeyFile> {
   const name = path.basename(file);
   let encrypted: Buffer;
   try {
@@ -50,36 +65,47 @@ export function readKeyFile(file: string, keychainAvailable: boolean): KeyFile {
     return { status: 'unavailable' };
   }
 
-  let key: string;
+  let decrypted: Electron.DecryptStringAsyncReturnValue;
   try {
-    key = safeStorage.decryptString(encrypted);
+    decrypted = await safeStorage.decryptStringAsync(encrypted);
   } catch {
     log.warn(`[EncryptionKey] The Keychain works but cannot decrypt ${name}`);
     return { status: 'damaged' };
   }
-  if (!KEY_PATTERN.test(key)) {
+  if (!KEY_PATTERN.test(decrypted.result)) {
     log.warn(`[EncryptionKey] ${name} does not hold a 256-bit key`);
     return { status: 'damaged' };
   }
   log.info(`[EncryptionKey] Retrieved encryption key from SafeStorage (${name})`);
-  return { status: 'valid', key };
+  return { status: 'valid', key: decrypted.result, isOutdated: decrypted.shouldReEncrypt };
 }
 
-/** Store a new random key in `file` and return it. */
-export function writeNewKey(file: string): string {
+/** A new random key, and the same key encrypted for a key file. */
+export async function encryptNewKey(): Promise<{ key: string; encrypted: Buffer }> {
   const key = randomBytes(32).toString('hex');
-  writeFileAtomic(file, safeStorage.encryptString(key));
-  return key;
+  return { key, encrypted: await safeStorage.encryptStringAsync(key) };
 }
 
 /** Create the settings key. Returns the derived key when a new one cannot be stored. */
-export function createEncryptionKey(): string {
+export async function createEncryptionKey(): Promise<string> {
   try {
-    const key = writeNewKey(path.join(app.getPath('userData'), ENCRYPTION_KEY_FILE));
+    const { key, encrypted } = await encryptNewKey();
+    writeFileAtomic(path.join(app.getPath('userData'), ENCRYPTION_KEY_FILE), encrypted);
     log.info('[EncryptionKey] Generated new encryption key, stored in SafeStorage');
     return key;
   } catch (error: unknown) {
     log.warn('[EncryptionKey] A new key cannot be stored, using the derived key:', error);
     return deriveLegacyKey();
+  }
+}
+
+/** Encrypt the same key again, as the OS asked. The old file stays when that fails. */
+export async function renewKeyFile(file: string, key: string): Promise<void> {
+  const name = path.basename(file);
+  try {
+    writeFileAtomic(file, await safeStorage.encryptStringAsync(key));
+    log.info(`[EncryptionKey] Encrypted ${name} again`);
+  } catch (error: unknown) {
+    log.warn(`[EncryptionKey] ${name} cannot be encrypted again, keeping the old file:`, error);
   }
 }

@@ -63,11 +63,6 @@ function flattenMetrics(reply: PerformanceGetMetricsReply): Record<string, numbe
  * (either by us or by an open DevTools window).
  */
 async function setupCdpTelemetry(accountWC: WebContents): Promise<boolean> {
-  if (getDisableCdpTelemetry()) {
-    log.debug('[CdpTelemetry] Disabled via secure flag — skipping');
-    return false;
-  }
-
   if (accountWC.debugger.isAttached()) {
     log.warn('[CdpTelemetry] Debugger already attached (DevTools open?) — skipping');
     return false;
@@ -166,6 +161,10 @@ export function teardownCdpTelemetry(): void {
 export default async function initCdpTelemetry(
   accountWindowManager: IAccountWindowManager | undefined
 ): Promise<(() => void) | undefined> {
+  if (await getDisableCdpTelemetry()) {
+    log.debug('[CdpTelemetry] Disabled via secure flag — skipping');
+    return undefined;
+  }
   if (!accountWindowManager) {
     log.debug('[CdpTelemetry] No account window manager — skipping');
     return undefined;

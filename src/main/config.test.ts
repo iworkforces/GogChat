@@ -14,23 +14,32 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import type { Mock } from 'vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Store from 'electron-store';
 import log from 'electron-log';
-import { fakeSafeStorage } from '../../tests/mocks/safeStorage.js';
+import type { FakeKeychain } from '../../tests/mocks/safeStorage.js';
+import { decryptedByKeychain, encryptedByKeychain } from '../../tests/mocks/safeStorage.js';
 import type * as ConfigModule from './config.js';
 
 type FileHook = (target: string, destination?: string) => void;
 
-const h = vi.hoisted(() => ({
+interface TestState extends FakeKeychain {
+  dir: string;
+  beforeRename: FileHook | null;
+  beforeWrite: FileHook | null;
+}
+
+const h = vi.hoisted((): TestState => ({
   dir: '',
   keychain: true,
-  beforeRename: null as FileHook | null,
-  beforeWrite: null as FileHook | null,
+  beforeRename: null,
+  beforeWrite: null,
 }));
 
 vi.mock('electron', async () => {
@@ -81,7 +90,6 @@ const KEY_FILE = 'encryption-key.enc';
 
 const inProfile = (name: string): string => join(h.dir, name);
 const contents = (name: string): Buffer => readFileSync(inProfile(name));
-const encryptKey = (key: string): Buffer => fakeSafeStorage({ keychain: true }).encryptString(key);
 const derivedKey = (): string => createHash('sha256').update(`gogchat-${h.dir}`).digest('hex');
 
 /** Write settings without the product schema, the way an older version left them. */
@@ -94,7 +102,7 @@ function readSettings(encryptionKey: string): Record<string, unknown> {
 }
 
 function storedKey(): string {
-  return fakeSafeStorage({ keychain: true }).decryptString(contents(KEY_FILE));
+  return decryptedByKeychain(contents(KEY_FILE));
 }
 
 function filesSetAside(): string[] {
@@ -120,6 +128,9 @@ beforeEach(() => {
   vi.resetModules();
   h.dir = mkdtempSync(join(tmpdir(), 'gogchat-config-'));
   h.keychain = true;
+  h.question = undefined;
+  h.onAsk = undefined;
+  h.isOutdated = false;
   h.beforeRename = null;
   h.beforeWrite = null;
 });
@@ -370,7 +381,7 @@ describe('initializeStore', () => {
 describe('settings that cannot be read right now', () => {
   function seedPair(): { settings: Buffer; key: Buffer } {
     seedSettings(STORED_KEY, { app: { startHidden: true, accountLabels: { 0: 'Payroll' } } });
-    writeFileSync(inProfile(KEY_FILE), encryptKey(STORED_KEY));
+    writeFileSync(inProfile(KEY_FILE), encryptedByKeychain(STORED_KEY));
     return { settings: contents(SETTINGS), key: contents(KEY_FILE) };
   }
 
@@ -426,7 +437,7 @@ describe('settings that cannot be read right now', () => {
 
   it('creates no settings beside a key file it cannot decrypt', async () => {
     h.keychain = false;
-    writeFileSync(inProfile(KEY_FILE), encryptKey(STORED_KEY));
+    writeFileSync(inProfile(KEY_FILE), encryptedByKeychain(STORED_KEY));
 
     const { getStore, isSessionOnlyStore } = await launch();
 
@@ -454,7 +465,7 @@ describe('settings that cannot be read right now', () => {
     rmSync(dirname((await launch()).getStore().path), { recursive: true });
     h.keychain = true;
     await launch();
-    writeFileSync(inProfile(KEY_FILE), encryptKey('0123'));
+    writeFileSync(inProfile(KEY_FILE), encryptedByKeychain('0123'));
     await launch();
 
     expect(logText()).not.toContain(STORED_KEY);
@@ -464,11 +475,96 @@ describe('settings that cannot be read right now', () => {
   });
 });
 
+describe('an open Keychain question', () => {
+  /** Start the app, and let one timer pass while macOS waits for the user. */
+  async function launchWhileAsking(): Promise<{
+    config: typeof ConfigModule;
+    opened: Promise<unknown>;
+    onOpened: Mock;
+    answer: () => void;
+  }> {
+    let answer = (): void => undefined;
+    h.question = new Promise((resolve) => (answer = resolve));
+    const asked = new Promise<void>((resolve) => (h.onAsk = resolve));
+    const config = await import('./config.js');
+    const onOpened = vi.fn();
+    const opened = config.initializeStore().then(onOpened);
+    await asked;
+    // Only runs when startup leaves the main process free.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return { config, opened, onOpened, answer };
+  }
+
+  beforeEach(() => {
+    seedSettings(STORED_KEY, { app: { startHidden: true } });
+    writeFileSync(inProfile(KEY_FILE), encryptedByKeychain(STORED_KEY));
+  });
+
+  it('holds back the store, not the main process, until the user allows access', async () => {
+    const { config, opened, onOpened, answer } = await launchWhileAsking();
+
+    expect(onOpened).not.toHaveBeenCalled();
+    expect(() => config.getStore()).toThrow('Store not initialized');
+
+    answer();
+    await opened;
+    expect(config.configGet('app.startHidden')).toBe(true);
+    expect(config.isSessionOnlyStore()).toBe(false);
+  });
+
+  it('leads to a temporary store when the user denies access', async () => {
+    const { config, opened, answer } = await launchWhileAsking();
+
+    h.keychain = false;
+    answer();
+    await opened;
+
+    expect(config.isSessionOnlyStore()).toBe(true);
+    expect(readdirSync(h.dir).sort()).toEqual([SETTINGS, KEY_FILE]);
+    rmSync(dirname(config.getStore().path), { recursive: true });
+  });
+});
+
+describe('a key encrypted under an outdated Keychain key', () => {
+  beforeEach(() => {
+    seedSettings(STORED_KEY, { app: { startHidden: true } });
+    writeFileSync(inProfile(KEY_FILE), encryptedByKeychain(STORED_KEY));
+    h.isOutdated = true;
+  });
+
+  it('is encrypted again once the settings are open', async () => {
+    const before = statSync(inProfile(KEY_FILE)).ino;
+
+    const { configGet } = await launch();
+
+    expect(configGet('app.startHidden')).toBe(true);
+    expect(statSync(inProfile(KEY_FILE)).ino).not.toBe(before);
+    expect(storedKey()).toBe(STORED_KEY);
+    expect(readdirSync(h.dir).sort()).toEqual([SETTINGS, KEY_FILE]);
+  });
+
+  it('stays as it is when that fails', async () => {
+    const key = contents(KEY_FILE);
+    h.beforeWrite = () => {
+      throw new Error('disk full');
+    };
+
+    const { configGet, isSessionOnlyStore } = await launch();
+
+    expect(configGet('app.startHidden')).toBe(true);
+    expect(isSessionOnlyStore()).toBe(false);
+    expect(contents(KEY_FILE)).toEqual(key);
+    expect(log.warn).toHaveBeenCalledWith(
+      '[EncryptionKey] encryption-key.enc cannot be encrypted again, keeping the old file:',
+      expect.objectContaining({ message: 'disk full' })
+    );
+  });
+});
 describe('damaged settings or key', () => {
   it.each([
     ['is empty', (): Buffer => Buffer.alloc(0)],
     ['cannot be decrypted', (): Buffer => Buffer.from('damaged')],
-    ['does not hold 64 hexadecimal characters', (): Buffer => encryptKey('not a key')],
+    ['does not hold 64 hexadecimal characters', (): Buffer => encryptedByKeychain('not a key')],
   ])('starts over with a new pair when the key file %s', async (_label, damage) => {
     seedSettings(STORED_KEY, { app: { startHidden: true } });
     writeFileSync(inProfile(KEY_FILE), damage());
@@ -539,7 +635,7 @@ describe('damaged settings or key', () => {
     ['does not match the schema', (): void => seedSettings(STORED_KEY, { window: 'wide' })],
   ])('replaces only the settings file when it %s', async (_label, damage) => {
     seedSettings(STORED_KEY, { app: { startHidden: true } });
-    writeFileSync(inProfile(KEY_FILE), encryptKey(STORED_KEY));
+    writeFileSync(inProfile(KEY_FILE), encryptedByKeychain(STORED_KEY));
     damage();
     const settings = contents(SETTINGS);
     const key = contents(KEY_FILE);
@@ -570,7 +666,7 @@ describe('damaged settings or key', () => {
 
   it('leaves the legacy file in place when a key file already exists', async () => {
     seedSettings(derivedKey(), { app: { startHidden: true } });
-    writeFileSync(inProfile(KEY_FILE), encryptKey(STORED_KEY));
+    writeFileSync(inProfile(KEY_FILE), encryptedByKeychain(STORED_KEY));
     const key = contents(KEY_FILE);
 
     const { configGet, isSessionOnlyStore } = await launch();
@@ -587,7 +683,7 @@ describe('damaged settings or key', () => {
 
 describe('validateAndUpdateCacheVersion', () => {
   const seedMeta = (meta: Record<string, unknown>): void => {
-    writeFileSync(inProfile(KEY_FILE), encryptKey(STORED_KEY));
+    writeFileSync(inProfile(KEY_FILE), encryptedByKeychain(STORED_KEY));
     seedSettings(STORED_KEY, { _meta: meta });
   };
 

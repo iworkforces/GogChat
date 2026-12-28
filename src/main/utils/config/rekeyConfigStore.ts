@@ -27,9 +27,9 @@ import type { StoreType } from '../../../shared/types/config.js';
 import { writeFileAtomic } from '../security/atomicFile.js';
 import type { KeyFile } from '../security/encryptionKey.js';
 import {
+  encryptNewKey,
   ENCRYPTION_KEY_FILE,
   isKeychainAvailable,
-  writeNewKey,
 } from '../security/encryptionKey.js';
 import { schema } from './configSchema.js';
 
@@ -131,6 +131,7 @@ function flush(file: string): void {
     fs.closeSync(descriptor);
   }
 }
+
 /** Leftovers cost a check on the next launch, never a setting. */
 function removeLeftovers(files: string[]): void {
   try {
@@ -247,6 +248,7 @@ export function recoverRekey(directory: string, keys: RekeyKeys): Recovery {
     return { settled: false, saved: found?.saved };
   }
 }
+
 /** Put the old settings back. The key goes first: beside it no new migration would start. */
 function rollback(paths: RekeyPaths, isMovedAside: boolean): void {
   try {
@@ -263,23 +265,26 @@ function rollback(paths: RekeyPaths, isMovedAside: boolean): void {
  * When it throws, the derived key opens the settings again unless the log says
  * that restoring them failed too.
  */
-export function rekeyConfigStore(store: Store<StoreType>): Store<StoreType> | null {
+export async function rekeyConfigStore(store: Store<StoreType>): Promise<Store<StoreType> | null> {
   log.info('[Config] Starting migration from legacy to SafeStorage encryption');
-  if (!isKeychainAvailable()) return null;
+  if (!(await isKeychainAvailable())) return null;
 
   const paths = rekeyPaths(app.getPath('userData'));
   if (exists(paths.key)) return null;
+  const newKey = await encryptNewKey();
+
+  // No await from here on: a pause between two steps would add states to recover from.
   const recordStep = (step: RekeyStep): void => writeFileAtomic(paths.journal, step);
 
   let isMovedAside = false;
   let next: Store<StoreType>;
   try {
     remove(paths.stagedSettings);
-    const newKey = writeNewKey(paths.stagedKey);
+    writeFileAtomic(paths.stagedKey, newKey.encrypted);
 
     // Conf reserves __internal__ and throws if a caller sets it.
     const saved = Object.entries(store.store).filter(([key]) => key !== '__internal__');
-    openEncryptedStore(paths.stagedSettings, newKey).set(Object.fromEntries(saved));
+    openEncryptedStore(paths.stagedSettings, newKey.key).set(Object.fromEntries(saved));
     flush(paths.stagedSettings);
     recordStep('prepared');
 
@@ -292,7 +297,7 @@ export function rekeyConfigStore(store: Store<StoreType>): Store<StoreType> | nu
     recordStep('installed');
     fs.renameSync(paths.stagedKey, paths.key);
     recordStep('keyed');
-    next = openEncryptedStore(paths.settings, newKey);
+    next = openEncryptedStore(paths.settings, newKey.key);
   } catch (error: unknown) {
     rollback(paths, isMovedAside);
     throw error;
