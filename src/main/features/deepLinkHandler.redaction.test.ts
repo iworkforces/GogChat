@@ -154,7 +154,7 @@ describe('deep links and single instance — log redaction', () => {
       expect(wc.listenerCount('destroyed')).toBe(1);
 
       mocks.getAccountURL.mockReturnValue('https://chat.google.com/u/2/');
-      wc.emit('did-navigate', {}, 'https://chat.google.com/u/2/P2_PATH?token=P2_QUERY');
+      wc.emit('did-navigate', {}, 'https://chat.google.com/u/2/P2_PATH?token=P2_QUERY', 200);
 
       expect(wc.listenerCount('did-navigate')).toBe(0);
       expect(mocks.loadAccountURL).toHaveBeenCalledExactlyOnceWith(manager, 2, VALIDATED_DEEP_LINK);

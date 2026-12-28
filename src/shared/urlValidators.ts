@@ -20,11 +20,6 @@ function tryParseURL(input: string): URL | null {
   }
 }
 
-// Authenticated Chat path patterns. Hoisted to module scope so the regex
-// literals are compiled once instead of on every navigation check.
-const AUTH_PATH_RE = /^\/u\/\d+(\/|$)/;
-const MAIL_CHAT_PATH_RE = /^\/chat\/u\/\d+(\/|$)/;
-
 /**
  * Validates and sanitizes favicon URL
  * @param href - Favicon URL from renderer
@@ -298,58 +293,16 @@ export function isChatUrl(url: string): boolean {
 }
 
 /**
- * Internal: check if an already-parsed URL represents an authenticated Chat session.
+ * Whether a main-frame navigation shows that the user is signed in. Google sends signed-out users
+ * to other hosts, so any Chat address will do, but only with a status from 200 to 399: an error
+ * page says nothing about the login.
+ *
+ * @param url - Address from the `did-navigate` event. `getURL()` already shows the target of a
+ *   failed load.
+ * @param httpStatus - Status from the same event
  */
-function isAuthenticatedChatUrlInternal(parsed: URL): boolean {
-  // Must be HTTPS
-  if (parsed.protocol !== 'https:') {
-    return false;
-  }
-
-  const { hostname, pathname } = parsed;
-
-  // Accepted host + path combinations:
-  //   chat.google.com  — path starts with /u/<digits>
-  //   mail.google.com  — path starts with /chat/u/<digits>
-  if (hostname === 'chat.google.com') {
-    return AUTH_PATH_RE.test(pathname);
-  }
-
-  if (hostname === 'mail.google.com') {
-    return MAIL_CHAT_PATH_RE.test(pathname);
-  }
-
-  return false;
-}
-
-/**
- * Detects whether a URL represents an authenticated Google Chat session.
- *
- * Returns true only when the URL contains an account-index path segment (`/u/N`)
- * on either `chat.google.com` or `mail.google.com` (the latter hosting Chat at
- * `/chat`).  Bare landing pages, `accounts.google.com` login URLs, non-Chat paths,
- * and anything that cannot be parsed as a valid URL all return false.
- *
- * @param url - URL to inspect (string or unknown; non-strings return false)
- * @returns true if the URL looks like an authenticated Chat session
- *
- * @example
- * isAuthenticatedChatUrl('https://chat.google.com/u/0/')          // true
- * isAuthenticatedChatUrl('https://mail.google.com/chat/u/1/r/abc') // true
- * isAuthenticatedChatUrl('https://chat.google.com/')               // false (no /u/N)
- * isAuthenticatedChatUrl('https://accounts.google.com/signin')     // false (login page)
- */
-export function isAuthenticatedChatUrl(url: unknown): boolean {
-  if (typeof url !== 'string') {
-    return false;
-  }
-
-  const parsed = tryParseURL(url);
-  if (parsed === null) {
-    return false;
-  }
-
-  return isAuthenticatedChatUrlInternal(parsed);
+export function isFinishedSignIn(url: string, httpStatus: number | undefined): boolean {
+  return httpStatus !== undefined && httpStatus >= 200 && httpStatus < 400 && isChatUrl(url);
 }
 
 /**

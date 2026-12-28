@@ -4,21 +4,12 @@
  * Detects when a bootstrap account window completes first-time authentication
  * and promotes it to a real authenticated session.
  *
- * On cold start without a saved session, Google serves the public landing page
- * in the bootstrap window.  After the user logs in, `did-navigate` fires with
- * an authenticated Chat URL.  This feature:
- *
- *  1. Attaches a `did-navigate` listener to the account window's webContents.
- *  2. On each navigation, checks `isAuthenticatedChatUrl()`.
- *  3. If authenticated AND the account is still marked as bootstrap:
- *     - Calls `promoteBootstrap(accountIndex)` to clear the bootstrap flag.
- *     - Removes itself (self-cleaning, no dangling listeners).
- *  4. Handles the child-window (popup) auth path:
- *     - Listens for `did-create-window` on the account window's webContents.
- *     - On the child window's `did-navigate`, checks the same condition.
- *     - On auth completion in the child, promotes the account and closes the
- *       child window if it is still open.  For account-0 it also reloads the
- *       main window to the authenticated Chat URL.
+ * On cold start without a saved session, Google serves a login or landing page
+ * in the bootstrap window. `watchBootstrapAccount` waits for the page that ends
+ * the login: Chat with a successful status (`isFinishedSignIn`), in the window
+ * of the account or in a popup that the login has opened. It then promotes the
+ * account and removes its listeners. After a login in a popup, the window of the
+ * account loads Chat and the popup is closed.
  *
  * `init()` is called once and attaches watchers for every account currently
  * registered as bootstrap (account-0, account-1, …).

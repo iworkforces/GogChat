@@ -167,7 +167,7 @@ describe('bootstrapPromotion feature', () => {
     feature.default();
 
     // Simulate navigation to an authenticated Chat URL.
-    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
     expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
     expect(mgr.promoteBootstrap).toHaveBeenCalledWith(0);
@@ -177,16 +177,25 @@ describe('bootstrapPromotion feature', () => {
     const feature = await import('./bootstrapPromotion.js');
     feature.default();
 
-    account0Win.webContents.emit('did-navigate', {}, 'https://accounts.google.com/signin');
+    account0Win.webContents.emit('did-navigate', {}, 'https://accounts.google.com/signin', 200);
 
     expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
   });
 
-  it('does NOT promote on bare chat.google.com/ (no /u/ segment)', async () => {
+  it('promotes at the plain Chat address, where a login ends', async () => {
     const feature = await import('./bootstrapPromotion.js');
     feature.default();
 
-    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/');
+    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/', 200);
+
+    expect(mgr.promoteBootstrap).toHaveBeenCalledExactlyOnceWith(0);
+  });
+
+  it.each([503, 404, -1, undefined])('does NOT promote on Chat with status %s', async (status) => {
+    const feature = await import('./bootstrapPromotion.js');
+    feature.default();
+
+    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/', status);
 
     expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
   });
@@ -196,11 +205,11 @@ describe('bootstrapPromotion feature', () => {
     feature.default();
 
     // First auth navigation — should promote.
-    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
     expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
 
     // Second navigation — listener must have been removed, so no second call.
-    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/r/room');
+    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/r/room', 200);
     expect(mgr.promoteBootstrap).toHaveBeenCalledOnce(); // still just 1
   });
 
@@ -208,7 +217,7 @@ describe('bootstrapPromotion feature', () => {
     const feature = await import('./bootstrapPromotion.js');
     feature.default();
 
-    account0Win.webContents.emit('did-navigate', {}, 'https://mail.google.com/chat/u/1/');
+    account0Win.webContents.emit('did-navigate', {}, 'https://mail.google.com/chat/u/1/', 200);
 
     expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
   });
@@ -225,7 +234,7 @@ describe('bootstrapPromotion feature', () => {
     account0Win.webContents.emit('did-create-window', childWin, {});
 
     // Child navigates to an authenticated URL.
-    childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+    childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
     expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
     expect(mgr.promoteBootstrap).toHaveBeenCalledWith(0);
@@ -238,7 +247,7 @@ describe('bootstrapPromotion feature', () => {
     const childWin = makeFakeWindow();
     account0Win.webContents.emit('did-create-window', childWin, {});
 
-    childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+    childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
     expect(childWin._destroyed).toBe(true);
   });
@@ -249,7 +258,7 @@ describe('bootstrapPromotion feature', () => {
 
     const childWin = makeFakeWindow();
     account0Win.webContents.emit('did-create-window', childWin, {});
-    childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+    childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
     const { loadAccountURL } = await import('../utils/account/accountNavigation.js');
     expect(loadAccountURL).toHaveBeenCalled();
@@ -263,11 +272,11 @@ describe('bootstrapPromotion feature', () => {
     account0Win.webContents.emit('did-create-window', childWin, {});
 
     // First auth navigation in child — promotes.
-    childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+    childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
     expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
 
     // Even if the (destroyed) child somehow emits again, no second call.
-    childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+    childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
     expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
   });
 
@@ -283,7 +292,7 @@ describe('bootstrapPromotion feature', () => {
     // Second popup — user logs in.
     const child2 = makeFakeWindow();
     account0Win.webContents.emit('did-create-window', child2, {});
-    child2.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+    child2.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
     expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
   });
@@ -307,7 +316,7 @@ describe('bootstrapPromotion feature', () => {
     // Simulate closure then a stale navigate event.
     account0Win.destroy();
     expect(() => {
-      account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
     }).not.toThrow();
 
     // The listener should have been removed, so promote is not called.
@@ -329,7 +338,7 @@ describe('bootstrapPromotion feature', () => {
     cleanupBootstrapPromotion();
 
     // Navigation after cleanup — listener must be gone.
-    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
     expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
   });
 
@@ -356,12 +365,12 @@ describe('bootstrapPromotion feature', () => {
     // ...then clear it again before the navigate fires.
     bootstrapAccounts.clear();
 
-    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+    account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
 
     // promoteBootstrap is still called but the underlying set is already empty,
     // so the mock's `was` will be false — the key point is no crash.
     expect(() =>
-      account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/')
+      account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200)
     ).not.toThrow();
   });
 
@@ -401,7 +410,7 @@ describe('bootstrapPromotion feature', () => {
     it('promotes account-1 when did-navigate fires with an authenticated URL', async () => {
       watchBootstrapAccount(1);
 
-      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/');
+      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/', 200);
 
       expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
       expect(mgr.promoteBootstrap).toHaveBeenCalledWith(1);
@@ -410,7 +419,7 @@ describe('bootstrapPromotion feature', () => {
     it('does NOT promote account-1 on a non-authenticated URL', async () => {
       watchBootstrapAccount(1);
 
-      account1Win.webContents.emit('did-navigate', {}, 'https://accounts.google.com/signin');
+      account1Win.webContents.emit('did-navigate', {}, 'https://accounts.google.com/signin', 200);
 
       expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
     });
@@ -418,11 +427,11 @@ describe('bootstrapPromotion feature', () => {
     it('self-cleans after account-1 promotion (no double-fire)', async () => {
       watchBootstrapAccount(1);
 
-      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/');
+      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/', 200);
       expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
 
       // Second navigation — listener must be gone.
-      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/r/room');
+      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/r/room', 200);
       expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
     });
 
@@ -432,7 +441,7 @@ describe('bootstrapPromotion feature', () => {
       // Detach before any auth.
       detach();
 
-      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/');
+      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/', 200);
       expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
     });
 
@@ -450,7 +459,7 @@ describe('bootstrapPromotion feature', () => {
 
       const childWin = makeFakeWindow();
       account1Win.webContents.emit('did-create-window', childWin, {});
-      childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/');
+      childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/', 200);
 
       expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
       expect(mgr.promoteBootstrap).toHaveBeenCalledWith(1);
@@ -461,20 +470,37 @@ describe('bootstrapPromotion feature', () => {
 
       const childWin = makeFakeWindow();
       account1Win.webContents.emit('did-create-window', childWin, {});
-      childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/');
+      childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/', 200);
 
       expect(childWin._destroyed).toBe(true);
     });
 
-    it('does NOT reload the account-1 main window after popup auth (account-0 only behavior)', async () => {
+    it('loads Chat in the account-1 window after popup auth', async () => {
       watchBootstrapAccount(1);
 
       const childWin = makeFakeWindow();
       account1Win.webContents.emit('did-create-window', childWin, {});
-      childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/');
+      childWin.webContents.emit('did-navigate', {}, 'https://chat.google.com/', 200);
 
-      // account-1 window must NOT be reloaded — that behaviour is account-0-only.
-      expect(account1Win.loadURL).not.toHaveBeenCalled();
+      const { loadAccountURL } = await import('../utils/account/accountNavigation.js');
+      expect(loadAccountURL).toHaveBeenCalledExactlyOnceWith(mgr, 1, 'https://chat.google.com/');
+    });
+
+    it.each(['the window', 'a popup'])('leaves no listener after a login in %s', (place) => {
+      watchBootstrapAccount(1);
+      const [open, closed] = [makeFakeWindow(), makeFakeWindow()];
+      account1Win.webContents.emit('did-create-window', closed, {});
+      closed.destroy();
+      account1Win.webContents.emit('did-create-window', open, {});
+      const page = place === 'a popup' ? open : account1Win;
+
+      page.webContents.emit('did-navigate', {}, 'https://chat.google.com/', 200);
+
+      const leftovers = [account1Win, open, closed].flatMap((window) => [
+        ...window.eventNames(),
+        ...window.webContents.eventNames(),
+      ]);
+      expect(leftovers).toEqual([]);
     });
 
     it('does nothing if account-1 window closes before auth completes', async () => {
@@ -491,12 +517,12 @@ describe('bootstrapPromotion feature', () => {
       feature.default(); // also watch account-0 via init
 
       // Account-1 authenticates first.
-      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/');
+      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/', 200);
       expect(mgr.promoteBootstrap).toHaveBeenCalledTimes(1);
       expect(mgr.promoteBootstrap).toHaveBeenCalledWith(1);
 
       // Account-0 authenticates later.
-      account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
       expect(mgr.promoteBootstrap).toHaveBeenCalledTimes(2);
       expect(mgr.promoteBootstrap).toHaveBeenCalledWith(0);
     });
@@ -518,11 +544,11 @@ describe('bootstrapPromotion feature', () => {
       feature.default(); // both account-0 and account-1 are bootstrap
 
       // Account-1 authenticates.
-      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/');
+      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/', 200);
       expect(mgr.promoteBootstrap).toHaveBeenCalledWith(1);
 
       // Account-0 still has its watcher.
-      account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
+      account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
       expect(mgr.promoteBootstrap).toHaveBeenCalledWith(0);
 
       expect(mgr.promoteBootstrap).toHaveBeenCalledTimes(2);
@@ -535,8 +561,8 @@ describe('bootstrapPromotion feature', () => {
       cleanupBootstrapPromotion();
 
       // Neither account should promote after cleanup.
-      account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/');
-      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/');
+      account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
+      account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/', 200);
       expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
     });
   });
@@ -601,7 +627,7 @@ describe('bootstrapPromotion feature — log redaction', () => {
     const feature = await import('./bootstrapPromotion.js');
     feature.default();
 
-    account0Win.webContents.emit('did-navigate', {}, AUTHENTICATED_SECRET_URL);
+    account0Win.webContents.emit('did-navigate', {}, AUTHENTICATED_SECRET_URL, 200);
 
     expect(mgr.promoteBootstrap).toHaveBeenCalledExactlyOnceWith(0);
     expect(messagesAt(spies, 'info')).toEqual([

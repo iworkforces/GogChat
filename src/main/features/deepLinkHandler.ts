@@ -3,7 +3,7 @@ import log from 'electron-log';
 import { DEEP_LINK } from '../../shared/constants.js';
 import { sanitizeLogError } from '../../shared/logSanitizer.js';
 import {
-  isAuthenticatedChatUrl,
+  isFinishedSignIn,
   isGoogleAuthUrl,
   validateDeepLinkURL,
   validateExternalURL,
@@ -53,8 +53,8 @@ function detachPendingReplay(): void {
 }
 
 /**
- * Replay a buffered deep link once the account reaches authenticated Chat.
- * One-shot: the first `isAuthenticatedChatUrl` `did-navigate` drains the buffer.
+ * Replay a buffered deep link once the sign-in of the account has finished.
+ * One-shot: the first `isFinishedSignIn` navigation drains the buffer.
  */
 function armPendingReplay(manager: IAccountWindowManager, accountIndex: AccountIndex): void {
   detachPendingReplay();
@@ -63,8 +63,8 @@ function armPendingReplay(manager: IAccountWindowManager, accountIndex: AccountI
     return;
   }
 
-  const onNavigate = (_event: Electron.Event, nextUrl: string): void => {
-    if (!isAuthenticatedChatUrl(nextUrl)) {
+  const onNavigate = (_event: Electron.Event, nextUrl: string, httpStatus: number): void => {
+    if (!isFinishedSignIn(nextUrl, httpStatus)) {
       return;
     }
     detachPendingReplay();
