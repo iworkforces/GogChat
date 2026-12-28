@@ -30,6 +30,10 @@ import { getMenuAction, registerMenuAction } from './menuActionRegistry.js';
 
 let interval: ReturnType<typeof setInterval> | null = null;
 let initialCheck: ReturnType<typeof setTimeout> | null = null;
+/** Waits after the first, second and third failed attempt; the daily check starts over. */
+const RETRY_DELAYS_MS = [5 * 60_000, 30 * 60_000, 2 * 60 * 60_000];
+/** The next attempt of a failed automatic check. It does not hold the session gate. */
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
 /**
  * One update session at a time. Taken before `beginUpdateDialogSession()` and
  * held through Download so another entry cannot clear that session's dismissal
@@ -364,6 +368,7 @@ export function isVersionNewer(latest: string, current: string): boolean {
   return false;
 }
 
+/** Ask GitHub for its releases. An answer to any check ends a waiting retry; a failure throws. */
 async function fetchLatestRelease(repo: string): Promise<StableGithubRelease | null> {
   const response = await net.fetch(`https://api.github.com/repos/${repo}/releases`, {
     headers: {
@@ -378,6 +383,10 @@ async function fetchLatestRelease(repo: string): Promise<StableGithubRelease | n
     throw new Error(`GitHub releases HTTP ${response.status}`);
   }
   const payload: unknown = await response.json();
+  if (!Array.isArray(payload)) {
+    throw new Error('GitHub releases answer is not a list');
+  }
+  cancelRetry();
   return selectFirstStableGithubRelease(payload, repo);
 }
 
@@ -544,26 +553,43 @@ export async function checkForUpdatesManual(): Promise<void> {
   }
 }
 
+function mayCheckInBackground(): boolean {
+  return (
+    Boolean(configGet('app.autoCheckForUpdates')) && !shutdownBlocksUpdateUi() && !isUpdateSnoozed()
+  );
+}
+
+function cancelRetry(): void {
+  if (retryTimer) cancelTrackedTimeout(retryTimer);
+  retryTimer = null;
+}
+
+/** Plan the attempt that follows `attempt`, which has just failed. */
+function planRetry(attempt: number): void {
+  cancelRetry();
+  const delay = RETRY_DELAYS_MS[attempt];
+  if (delay === undefined || !mayCheckInBackground()) {
+    return;
+  }
+  retryTimer = createTrackedTimeout(
+    () => {
+      retryTimer = null;
+      void runBackgroundUpdateCheck(attempt + 1);
+    },
+    delay,
+    'appUpdates-retry'
+  );
+}
+
 /**
  * Scheduled update check. Silent unless a newer stable release exists:
  * no checking, up-to-date, or error window, and no rejected promise.
+ * A request without a readable answer is repeated after {@link RETRY_DELAYS_MS}.
  */
-export async function runBackgroundUpdateCheck(): Promise<void> {
+export async function runBackgroundUpdateCheck(attempt = 0): Promise<void> {
   let acquired = false;
   try {
-    if (!configGet('app.autoCheckForUpdates')) {
-      return;
-    }
-    if (!canRunUpdateFetch()) {
-      return;
-    }
-    if (shutdownBlocksUpdateUi()) {
-      return;
-    }
-    if (isUpdateSnoozed()) {
-      return;
-    }
-    if (updateSessionGate) {
+    if (!mayCheckInBackground() || !canRunUpdateFetch() || updateSessionGate) {
       return;
     }
     updateSessionGate = true;
@@ -583,15 +609,11 @@ export async function runBackgroundUpdateCheck(): Promise<void> {
       latest = await fetchLatestRelease(repo);
     } catch (err: unknown) {
       log.error('[Updates] Background check failed:', sanitizeLogError(err));
+      planRetry(attempt);
       return;
     }
 
-    if (
-      !configGet('app.autoCheckForUpdates') ||
-      shutdownBlocksUpdateUi() ||
-      fetchEpoch !== snoozeEpoch ||
-      isUpdateSnoozed()
-    ) {
+    if (!mayCheckInBackground() || fetchEpoch !== snoozeEpoch) {
       return;
     }
     if (!latest) {
@@ -632,6 +654,7 @@ export async function runBackgroundUpdateCheck(): Promise<void> {
 export default () => {
   if (initialCheck) cancelTrackedTimeout(initialCheck);
   if (interval) cancelTrackedInterval(interval);
+  cancelRetry();
 
   const runScheduledBackgroundCheck = (): void => {
     reconcileSnooze(false);

@@ -416,7 +416,7 @@ describe('appUpdates background', () => {
     }
   });
 
-  it('stays silent for draft-only, malformed, empty, and non-GitHub release lists', async () => {
+  it('stays silent for draft-only, empty, and non-GitHub release lists', async () => {
     const payloads: unknown[] = [
       [{ ...STABLE_V9, draft: true }],
       [
@@ -427,7 +427,6 @@ describe('appUpdates background', () => {
           html_url: 'https://github.com/iworkforces/GogChat/releases/tag/v10.0.0-rc.1',
         },
       ],
-      { not: 'an-array', html_url: 'https://evil.example/secret-token' },
       [],
       [
         {
@@ -1501,6 +1500,216 @@ describe('checkForUpdatesManual', () => {
   });
 });
 
+describe('retry of a failed automatic check', () => {
+  const MINUTE = 60_000;
+  const DAY = 24 * 60 * MINUTE;
+  const RETRY_TIMER = 'appUpdates-retry';
+  const config: Record<string, unknown> = {};
+  const plainTimeout = mockCreateTrackedTimeout.getMockImplementation();
+  const plainInterval = mockCreateTrackedInterval.getMockImplementation();
+
+  type Answer = () => Promise<unknown>;
+  const answers =
+    (body: unknown): Answer =>
+    async () => ({ ok: true, status: 200, json: async () => body });
+  const refused: Answer = () => Promise.reject(new Error('net::ERR_INTERNET_DISCONNECTED'));
+
+  const FAILURES: ReadonlyArray<readonly [string, Answer]> = [
+    ['no network', refused],
+    ['an error status', async () => ({ ok: false, status: 503, json: async () => [STABLE_V9] })],
+    [
+      'an answer that is not JSON',
+      async () => ({ ok: true, json: () => Promise.reject(new SyntaxError('Unexpected token <')) }),
+    ],
+    ['an answer that is not a list', answers({ message: 'https://evil.example/secret-token' })],
+  ];
+
+  /** Every request from now on gets this answer. */
+  function respond(answer: Answer): ReturnType<typeof vi.fn> {
+    const fetchMock = vi.fn(answer);
+    electronMock.net.fetch = fetchMock;
+    return fetchMock;
+  }
+
+  const waitingRetries = (): number =>
+    (mockCreateTrackedTimeout.mock.calls as unknown as unknown[][]).filter(
+      (call) => call[2] === RETRY_TIMER
+    ).length;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    config['app.autoCheckForUpdates'] = true;
+    config['app.updateSnoozedUntil'] = 0;
+    vi.mocked(configGet).mockImplementation(((key: string) => config[key]) as never);
+    vi.mocked(configSet).mockImplementation(((key: string, value: unknown) => {
+      config[key] = value;
+    }) as never);
+    mockCreateTrackedTimeout.mockImplementation(((fn: () => void, ms: number) =>
+      setTimeout(fn, ms)) as never);
+    mockCreateTrackedInterval.mockImplementation(((fn: () => void, ms: number) =>
+      setInterval(fn, ms)) as never);
+    mockCancelTrackedTimeout.mockImplementation((id: ReturnType<typeof setTimeout>) =>
+      clearTimeout(id)
+    );
+    mockCancelTrackedInterval.mockImplementation((id: ReturnType<typeof setInterval>) =>
+      clearInterval(id)
+    );
+    vi.mocked(isUpdateSessionDismissed).mockReturnValue(false);
+    vi.mocked(presentUpdateDialog).mockResolvedValue({ response: 1 });
+    appUpdates();
+  });
+
+  afterEach(async () => {
+    // An answer ends the series, so no retry leaks into the next case.
+    resetManualUpdateGateForTests();
+    resetBackgroundShutdownForTests();
+    config['app.autoCheckForUpdates'] = true;
+    config['app.updateSnoozedUntil'] = 0;
+    respond(answers([STABLE_CURRENT]));
+    await runBackgroundUpdateCheck();
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    if (plainTimeout) mockCreateTrackedTimeout.mockImplementation(plainTimeout);
+    if (plainInterval) mockCreateTrackedInterval.mockImplementation(plainInterval);
+    mockCancelTrackedTimeout.mockReset();
+    mockCancelTrackedInterval.mockReset();
+    vi.mocked(configGet).mockReset();
+    vi.mocked(configGet).mockReturnValue(true);
+    vi.mocked(configSet).mockReset();
+    electronMock.net.reset();
+  });
+
+  it.each(FAILURES)(
+    'repeats a check that met %s after 5 minutes, 30 minutes and 2 hours, then waits for the next day',
+    async (_label, failure) => {
+      const fetchMock = respond(failure);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      for (const [index, wait] of [5 * MINUTE, 30 * MINUTE, 120 * MINUTE].entries()) {
+        await vi.advanceTimersByTimeAsync(wait - 1);
+        expect(fetchMock).toHaveBeenCalledTimes(index + 1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(fetchMock).toHaveBeenCalledTimes(index + 2);
+      }
+      expect(log.error).toHaveBeenCalledTimes(4);
+      expect(loggedText()).not.toMatch(/evil\.example|ERR_INTERNET|503|Unexpected token/);
+      expectNoUpdateUi();
+
+      // The daily check starts a new series.
+      await vi.advanceTimersByTimeAsync(DAY - 155 * MINUTE - 5000);
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+      await vi.advanceTimersByTimeAsync(5 * MINUTE);
+      expect(fetchMock).toHaveBeenCalledTimes(6);
+    }
+  );
+
+  it('repeats a check that ran into the ten second limit', async () => {
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException('timed out', 'TimeoutError')), ms);
+      return controller.signal;
+    });
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => hungFetch(init));
+    electronMock.net.fetch = fetchMock;
+    await vi.advanceTimersByTimeAsync(5000 + 10_000);
+    expect(log.error).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    timeoutSpy.mockRestore();
+  });
+
+  it.each([
+    ['a newer release', [STABLE_V9], 1],
+    ['no newer release', [STABLE_CURRENT], 0],
+    ['no stable release', [], 0],
+  ])('stops after an attempt that is answered with %s', async (_label, body, prompts) => {
+    respond(refused);
+    await vi.advanceTimersByTimeAsync(5000);
+    const fetchMock = respond(answers(body));
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(presentUpdateDialog).toHaveBeenCalledTimes(prompts);
+    await vi.advanceTimersByTimeAsync(200 * MINUTE);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['automatic checks are switched off', () => (config['app.autoCheckForUpdates'] = false)],
+    ['prompts are snoozed', () => snoozeUpdatePrompts()],
+    ['the app quits', () => fireBeforeQuit()],
+  ])('asks and shows nothing when %s between two attempts', async (_label, change) => {
+    respond(refused);
+    await vi.advanceTimersByTimeAsync(5000);
+    const fetchMock = respond(answers([STABLE_V9]));
+    change();
+    await vi.advanceTimersByTimeAsync(200 * MINUTE);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expectNoUpdateUi();
+  });
+
+  it.each([
+    ['automatic checks are switched off', () => (config['app.autoCheckForUpdates'] = false)],
+    ['prompts are snoozed', () => snoozeUpdatePrompts()],
+    ['the app quits', () => latchCleanupTask()],
+  ])('plans no retry when %s during the failing request', async (_label, change) => {
+    const failing = Promise.withResolvers<unknown>();
+    respond(() => failing.promise);
+    await vi.advanceTimersByTimeAsync(5000);
+    change();
+    failing.reject(new Error('offline'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(log.error).toHaveBeenCalledTimes(1);
+    expect(waitingRetries()).toBe(0);
+  });
+
+  it('plans no retry when another check holds the session or nothing was asked', async () => {
+    const held = Promise.withResolvers<unknown>();
+    respond(() => held.promise);
+    const manual = checkForUpdatesManual();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(waitingRetries()).toBe(0);
+    held.resolve({ ok: true, json: async () => [STABLE_CURRENT] });
+    await manual;
+
+    vi.mocked(getPackageInfo).mockReturnValueOnce({ repository: '' } as never);
+    await runBackgroundUpdateCheck();
+    expect(waitingRetries()).toBe(0);
+  });
+
+  it('lets a manual check start at once and drops the retry when it is answered', async () => {
+    respond(refused);
+    await vi.advanceTimersByTimeAsync(5000);
+    const fetchMock = respond(answers([STABLE_CURRENT]));
+    await checkForUpdatesManual();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(presentUpdateDialog).toHaveBeenLastCalledWith(
+      expect.objectContaining({ message: 'GogChat is up to date (v3.0.0)' })
+    );
+    await vi.advanceTimersByTimeAsync(200 * MINUTE);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the retry when the manual check fails too', async () => {
+    const fetchMock = respond(refused);
+    await vi.advanceTimersByTimeAsync(5000);
+    await checkForUpdatesManual();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('drops the waiting retry when appUpdates starts again', async () => {
+    const fetchMock = respond(refused);
+    await vi.advanceTimersByTimeAsync(5000);
+    config['app.autoCheckForUpdates'] = false;
+    appUpdates();
+    await vi.advanceTimersByTimeAsync(6000);
+    config['app.autoCheckForUpdates'] = true;
+    await vi.advanceTimersByTimeAsync(200 * MINUTE);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
 describe('update prompt snooze', () => {
   const NOW = Date.parse('2026-03-01T12:00:00Z');
   const DAY = 86_400_000;
