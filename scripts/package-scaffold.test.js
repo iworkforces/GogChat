@@ -175,3 +175,23 @@ describe('install-electron-binary platform handling', () => {
     expect(result.stdout).toContain('upstream Electron install behavior');
   });
 });
+
+describe('production dependencies', () => {
+  // electron-builder refuses to package an app that lists one of these as a runtime dependency.
+  it.each(['electron', 'electron-builder', 'electron-prebuilt', 'electron-rebuild'])(
+    'keeps %s out of dependencies',
+    (name) => {
+      expect(
+        readPackageJson().dependencies,
+        `package.json lists "${name}" under dependencies. It belongs in devDependencies.`
+      ).not.toHaveProperty([name]);
+    }
+  );
+
+  it.each(['electron', 'electron-builder'])('declares %s in devDependencies', (name) => {
+    expect(
+      readPackageJson().devDependencies,
+      `package.json must list "${name}" in devDependencies.`
+    ).toHaveProperty([name]);
+  });
+});
