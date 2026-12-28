@@ -15,9 +15,29 @@ import { constants as fsConstants } from 'node:fs';
 import { accessSync, existsSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 
 const LOG_PREFIX = '[install-electron-binary]';
 const PLATFORM_PATH = 'Electron.app/Contents/MacOS/Electron';
+// One pause before each new attempt, so a download runs at most three times.
+const RETRY_PAUSES_MS = [5_000, 15_000];
+// Dropped connections, timeouts and the lookup failures of a network that is briefly down.
+const TRANSIENT_NETWORK_CODES = new Set([
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETDOWN',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EPIPE',
+  'ETIMEDOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_SOCKET',
+]);
 
 const require = createRequire(import.meta.url);
 
@@ -121,6 +141,66 @@ function smokeTest(launcherPath) {
   }
 }
 
+/** Names a failure that another attempt can get past, or returns null for a permanent one. */
+function transientFailureReason(err) {
+  const status = err?.response?.status;
+  if (status === 429 || status >= 500) {
+    return `HTTP ${status}`;
+  }
+  // fetch reports every network failure as a TypeError and keeps the code in its cause.
+  for (let cause = err; cause; cause = cause.cause) {
+    if (TRANSIENT_NETWORK_CODES.has(cause.code)) {
+      return cause.code;
+    }
+  }
+  return null;
+}
+
+async function downloadWithRetry({ download, pause }) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await download();
+    } catch (err) {
+      const reason = transientFailureReason(err);
+      const pauseMs = RETRY_PAUSES_MS[attempt - 1];
+      if (reason === null || pauseMs === undefined) {
+        throw err;
+      }
+      log(
+        `Download attempt ${attempt} of ${RETRY_PAUSES_MS.length + 1} failed (${reason}); retrying in ${pauseMs / 1000}s`
+      );
+      await pause(pauseMs);
+    }
+  }
+}
+
+export async function installElectron({ electronDir, download, pause }) {
+  const distPath = path.join(electronDir, 'dist');
+  const pathTxtPath = path.join(electronDir, 'path.txt');
+  const launcherPath = path.join(distPath, PLATFORM_PATH);
+
+  log(`Target dist: ${distPath}`);
+
+  log('Downloading Electron artifact via @electron/get');
+  const zipPath = await downloadWithRetry({ download, pause });
+  log(`Downloaded zip: ${zipPath}`);
+
+  // @electron/get has verified the checksum, so the installed copy can go now.
+  log('Removing previous dist and path.txt');
+  rmSync(distPath, { recursive: true, force: true });
+  rmSync(pathTxtPath, { force: true });
+
+  extractWithDitto(zipPath, distPath);
+
+  log(`Writing path.txt: ${pathTxtPath}`);
+  writeFileSync(pathTxtPath, PLATFORM_PATH);
+
+  verifyInstall(electronDir, launcherPath);
+  smokeTest(launcherPath);
+
+  log('Install complete.');
+}
+
 async function main() {
   const platform = process.env.npm_config_platform || process.platform;
   if (platform !== 'darwin') {
@@ -141,20 +221,11 @@ async function main() {
   const cacheRoot = resolveCacheRoot();
 
   const electronDir = path.dirname(require.resolve('../node_modules/electron/package.json'));
-  const distPath = path.join(electronDir, 'dist');
-  const pathTxtPath = path.join(electronDir, 'path.txt');
-  const launcherPath = path.join(distPath, PLATFORM_PATH);
 
   log(`Electron version: ${version}`);
   log(`Platform: ${platform}, arch: ${arch}`);
   log(`Cache root: ${cacheRoot ?? '(unset; @electron/get default)'}`);
-  log(`Target dist: ${distPath}`);
 
-  log('Removing previous dist and path.txt');
-  rmSync(distPath, { recursive: true, force: true });
-  rmSync(pathTxtPath, { force: true });
-
-  log('Downloading Electron artifact via @electron/get');
   const downloadOptions = {
     version,
     artifactName: 'electron',
@@ -165,21 +236,20 @@ async function main() {
   if (cacheRoot !== undefined) {
     downloadOptions.cacheRoot = cacheRoot;
   }
-  const zipPath = await downloadArtifact(downloadOptions);
-  log(`Downloaded zip: ${zipPath}`);
-
-  extractWithDitto(zipPath, distPath);
-
-  log(`Writing path.txt: ${pathTxtPath}`);
-  writeFileSync(pathTxtPath, PLATFORM_PATH);
-
-  verifyInstall(electronDir, launcherPath);
-  smokeTest(launcherPath);
-
-  log('Install complete.');
+  await installElectron({
+    electronDir,
+    download: () => downloadArtifact(downloadOptions),
+    pause: sleep,
+  });
 }
 
-main().catch((err) => {
-  console.error(`${LOG_PREFIX} ERROR: ${err && err.stack ? err.stack : err}`);
-  process.exit(1);
-});
+const isCli = process.argv[1]
+  ? path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  : false;
+
+if (isCli) {
+  main().catch((err) => {
+    console.error(`${LOG_PREFIX} ERROR: ${err && err.stack ? err.stack : err}`);
+    process.exit(1);
+  });
+}

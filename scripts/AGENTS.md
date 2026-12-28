@@ -10,7 +10,7 @@ Scripts drive the dual Rsbuild pipeline, feature-plan generation, packaging, not
 
 - `build-rsbuild.js` - builds ESM main, CJS preload, then a separate classic web offline script; copies offline HTML/CSS/logo and verifies local references. Preserves preload `cleanDistPath: false`, records `buildTimeMs` and `lib/chunks/*.js` counts in `.build-history.json`. With `ANALYZE=true`, writes machine-readable stats under the evidence root.
 - `featurePlanPlugin.js` / `featureSpecParser.js` - parse initializer specs with the installed TypeScript 6.x compiler API (`createSourceFile`; typecheck still uses `@typescript/native` / TS 7), unwrap `as const satisfies` / parens, fail closed on unsupported array elements, topologically batch dependencies, reject forward-phase deps (`security < critical < ui < deferred`), and write `src/main/generated/featurePlan.ts` only after the full source is built. Unsupported expressions are rejected with file, element index, and property.
-- `install-electron-binary.js` - repo-controlled Electron zip extract for macOS CI (ditto); respects `npm_config_arch` and Rosetta detection. Pin target arch when packaging non-host arches.
+- `install-electron-binary.js` - repo-controlled Electron zip extract for macOS CI (ditto); respects `npm_config_arch` and Rosetta detection. Pin target arch when packaging non-host arches. Retries a 429, a 5xx, a timeout or a dropped connection up to three attempts in total with a longer pause each time; any other 4xx and a checksum mismatch end it at once. `dist` and `path.txt` are removed only after a verified archive is on disk, so a failed download leaves the installed Electron usable. Workflows call it without a retry loop.
 
 ### Performance (CI unauthenticated path)
 
