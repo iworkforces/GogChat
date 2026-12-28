@@ -27,13 +27,15 @@ This directory owns runtime lifecycle mechanics: feature execution, shared featu
 - Memory is always **MB**; time is always **ms**. Embed `units` on every export.
 - `PERF_EXPORT_SCHEMA_VERSION` must stay in lockstep with `scripts/headless-startup.js` and `scripts/check-perf-budget.js`. Packaging arch (arm64 vs x64) does not change the schema.
 - Required unauthenticated markers include `app-start`, `app-ready`, `account-0-ready`, `account-0-content-loaded`, `features-loaded`, `all-features-loaded`.
-- `account-0-ready` is native window readiness only. `account-0-content-loaded` is account-0 **document** load (`did-finish-load` on `getAccountWebContents(0)`, not WCV host-only). Neither is first paint nor first interaction.
+- `account-0-ready` is native window readiness only. `account-0-content-loaded` is account-0 **document** load on `getAccountWebContents(0)`, not WCV host-only: the first finished document that came over HTTP with a status from 200 to 399. Neither is first paint nor first interaction.
 
 ### Final export ownership
 
 - Development/CI export is owned by `performanceFinalizer.ts`, armed from `registerAppReady.ts`.
-- Export runs exactly once when deferred phase has signaled complete **and** account-0 document load has completed (or failed/timed out), after an immediate `sampleAllRenderers`.
-- Production path: account-0 WC `did-finish-load` → `notifyDocumentLoadComplete()`. Hard `did-fail-load` is logged in `registerAppReady` and is **not** treated as terminal (auth redirects). `notifyDocumentLoadFailed(reason)` remains available for tests/explicit callers and still forces an invalid export when used.
+- Export runs exactly once when deferred phase has signaled complete **and** a good account-0 document has finished, after an immediate `sampleAllRenderers`.
+- Production path: `registerAppReady` pairs `did-finish-load` with the status from `did-navigate` before it calls `notifyDocumentLoadComplete()`, because `did-finish-load` fires for error pages too. A refused connection, a 4xx or 5xx answer and local pages never count.
+- A failed or cancelled load does **not** end the capture (the way to the sign-in page can cancel one). `noteDocumentLoad(outcome)` remembers the last status or network error code, and the capture timeout adds it to its reason. Never pass an address or error text.
+- An outage of Google Chat therefore fails the startup gate on purpose: a run that never showed Chat has no load time. Do not retry runs to hide it.
 - Capture timeout or missing required markers produces `capture.complete=false` / `valid=false`, not a silent incomplete median.
 - `cacheWarmer.runDevPostDeferred()` may profile config; it must **not** write metrics JSON.
 - Use `getPerformanceMonitor()` inside the finalizer (not a stale module-level singleton after destroy).

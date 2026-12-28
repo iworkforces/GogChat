@@ -220,7 +220,7 @@ perfMonitor.logSummary();
 | `app-start` | App initialization started |
 | `app-ready` | Electron app ready event |
 | `account-0-ready` | Account-0 native window readiness |
-| `account-0-content-loaded` | Account-0 document load (not first paint/interaction) |
+| `account-0-content-loaded` | First account-0 document with HTTP status 200 to 399 (not first paint) |
 | `features-loaded` | Critical features initialized |
 | `all-features-loaded` | Deferred phase features loaded |
 

@@ -9,16 +9,15 @@ type WcListener = (...args: unknown[]) => void;
 
 const mocks = vi.hoisted(() => {
   const order: string[] = [];
-  const didFinishLoadListeners: WcListener[] = [];
-  const didFailLoadListeners: WcListener[] = [];
+  const wcListeners = new Map<string, Set<WcListener>>();
 
   const account0Wc = {
     isDestroyed: vi.fn(() => false),
-    once: vi.fn((event: string, listener: WcListener) => {
-      if (event === 'did-finish-load') didFinishLoadListeners.push(listener);
-    }),
     on: vi.fn((event: string, listener: WcListener) => {
-      if (event === 'did-fail-load') didFailLoadListeners.push(listener);
+      wcListeners.set(event, (wcListeners.get(event) ?? new Set()).add(listener));
+    }),
+    removeListener: vi.fn((event: string, listener: WcListener) => {
+      wcListeners.get(event)?.delete(listener);
     }),
   };
 
@@ -43,8 +42,7 @@ const mocks = vi.hoisted(() => {
 
   return {
     order,
-    didFinishLoadListeners,
-    didFailLoadListeners,
+    wcListeners,
     account0Wc,
     hostOnlyWc,
     preconnect,
@@ -89,9 +87,7 @@ const mocks = vi.hoisted(() => {
     notifyDocumentLoadComplete: vi.fn(() => {
       order.push('notify-document-load-complete');
     }),
-    notifyDocumentLoadFailed: vi.fn(() => {
-      order.push('notify-document-load-failed');
-    }),
+    noteDocumentLoad: vi.fn(),
     warmInitialIcons: vi.fn(() => {
       order.push('warm-initial-icons');
     }),
@@ -163,6 +159,7 @@ vi.mock('../utils/lifecycle/featureContextStore.js', () => ({
 vi.mock('../utils/lifecycle/performanceFinalizer.js', () => ({
   armPerformanceFinalizer: mocks.armPerformanceFinalizer,
   notifyDocumentLoadComplete: mocks.notifyDocumentLoadComplete,
+  noteDocumentLoad: mocks.noteDocumentLoad,
 }));
 
 import log from 'electron-log';
@@ -213,6 +210,13 @@ async function runReady(): Promise<void> {
   });
 }
 
+function emitAccount0(event: string, ...args: unknown[]): void {
+  for (const listener of [...(mocks.wcListeners.get(event) ?? [])]) listener(...args);
+}
+
+function account0ListenerCount(): number {
+  return [...mocks.wcListeners.values()].reduce((sum, listeners) => sum + listeners.size, 0);
+}
 describe('registerAppReady characterization', () => {
   const originalPreconnect = process.env['GOGCHAT_DISABLE_PRECONNECT'];
 
@@ -221,8 +225,7 @@ describe('registerAppReady characterization', () => {
     ({ registerAppReady } = await import('./registerAppReady.js'));
     ({ closeStartupAdmission } = await import('../utils/lifecycle/startupAdmission.js'));
     mocks.order.length = 0;
-    mocks.didFinishLoadListeners.length = 0;
-    mocks.didFailLoadListeners.length = 0;
+    mocks.wcListeners.clear();
     scheduledImmediates.length = 0;
     vi.spyOn(global, 'setImmediate').mockImplementation(((fn: (...args: unknown[]) => void) => {
       scheduledImmediates.push(fn);
@@ -299,7 +302,7 @@ describe('registerAppReady characterization', () => {
     mocks.listRetainedAccountIndices.mockReturnValue([0, 2, 7]);
     mocks.accountWindowManager.createAccountWindow.mockImplementation(() => {
       expect(mocks.accountWindowManager.markAsBootstrap).toHaveBeenCalledWith(asAccountIndex(0));
-      expect(mocks.didFinishLoadListeners).toHaveLength(1);
+      expect(account0ListenerCount()).toBe(3);
     });
     await runReady();
     await vi.waitFor(() => expect(mocks.runPhase).toHaveBeenCalledWith('ui', expect.anything()));
@@ -349,53 +352,143 @@ describe('registerAppReady characterization', () => {
     expect(mocks.runPhase).not.toHaveBeenCalledWith('ui', expect.anything());
   });
 
-  it('attaches load markers to account WebContents, not a WCV host, and treats hard fail-load as non-terminal', async () => {
-    await runReady();
-    await vi.waitFor(() =>
+  describe('account-0-content-loaded', () => {
+    const CHAT = 'https://mail.google.com/chat/u/0';
+    const SIGN_IN = 'https://accounts.google.com/v3/signin/identifier';
+
+    const answers = (url: string, status: number): void =>
+      emitAccount0('did-navigate', {}, url, status, '');
+    const finishes = (): void => emitAccount0('did-finish-load');
+    const fails = (code: number, isMainFrame = true): void =>
+      emitAccount0(
+        'did-fail-load',
+        {},
+        code,
+        `failed '${SECRET_AUTH_URL}'`,
+        SECRET_AUTH_URL,
+        isMainFrame
+      );
+    const contentLoadedMarks = (): number =>
+      mocks.order.filter((entry) => entry === 'mark:account-0-content-loaded').length;
+    const outcomes = (): unknown[] => mocks.noteDocumentLoad.mock.calls.map(([outcome]) => outcome);
+
+    beforeEach(async () => {
+      await runReady();
+      await vi.waitFor(() => expect(account0ListenerCount()).toBe(3));
+    });
+
+    it('listens on the account page, not on a WebContentsView host', () => {
       expect(mocks.accountWindowManager.getAccountWebContents).toHaveBeenCalledWith(
         asAccountIndex(0)
-      )
+      );
+      expect(mocks.hostOnlyWc.on).not.toHaveBeenCalled();
+      expect(mocks.hostOnlyWc.once).not.toHaveBeenCalled();
+    });
+
+    it.each([200, 204, 304, 399])(
+      'is set once a document with status %i has finished',
+      (status) => {
+        answers(CHAT, status);
+        expect(contentLoadedMarks()).toBe(0);
+        finishes();
+        expect(contentLoadedMarks()).toBe(1);
+        expect(mocks.notifyDocumentLoadComplete).toHaveBeenCalledTimes(1);
+      }
     );
 
-    expect(mocks.account0Wc.once).toHaveBeenCalledWith('did-finish-load', expect.any(Function));
-    expect(mocks.account0Wc.on).toHaveBeenCalledWith('did-fail-load', expect.any(Function));
-    expect(mocks.hostOnlyWc.once).not.toHaveBeenCalled();
-    expect(mocks.hostOnlyWc.on).not.toHaveBeenCalled();
+    it('is set once and leaves no listener on the page', () => {
+      answers(CHAT, 200);
+      finishes();
+      expect(account0ListenerCount()).toBe(0);
+      answers(CHAT, 200);
+      finishes();
+      expect(contentLoadedMarks()).toBe(1);
+    });
 
-    const finish = mocks.didFinishLoadListeners[0];
-    expect(finish).toBeTypeOf('function');
-    finish?.();
-    expect(mocks.notifyDocumentLoadComplete).toHaveBeenCalledTimes(1);
-    expect(mocks.order).toContain('mark:account-0-content-loaded');
-    expect(mocks.order).toContain('notify-document-load-complete');
+    it('is not set for a refused connection', () => {
+      fails(-102);
+      finishes();
+      expect(contentLoadedMarks()).toBe(0);
+      expect(mocks.notifyDocumentLoadComplete).not.toHaveBeenCalled();
+      expect(outcomes()).toEqual(['network error -102']);
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+    });
 
-    const fail = mocks.didFailLoadListeners[0];
-    expect(fail).toBeTypeOf('function');
-    fail?.(undefined, -2, 'ERR_FAILED', 'https://mail.google.com/chat/u/0', true);
-    expect(mocks.notifyDocumentLoadComplete).toHaveBeenCalledTimes(1);
-    expect(mocks.order).not.toContain('notify-document-load-failed');
-    expect(mocks.app.quit).not.toHaveBeenCalled();
-  });
+    it.each([199, 400, 404, 503])('is not set for an answer with status %i', (status) => {
+      answers(CHAT, status);
+      finishes();
+      expect(contentLoadedMarks()).toBe(0);
+      expect(outcomes()).toEqual([`status ${status}`]);
+    });
 
-  it('logs a hard main-frame load failure without its description or URL', async () => {
-    await runReady();
-    await vi.waitFor(() => expect(mocks.didFailLoadListeners).toHaveLength(1));
-    const fail = mocks.didFailLoadListeners[0];
-
-    fail?.(
-      undefined,
-      -102,
-      `ERR_CONNECTION_REFUSED loading '${SECRET_AUTH_URL}'`,
-      SECRET_AUTH_URL,
-      true
+    it.each(['file:///Applications/GogChat.app/offline.html', 'data:text/html,hi', 'about:blank'])(
+      'is not set for the local page %s, which keeps the earlier outcome',
+      (url) => {
+        fails(-106);
+        answers(url, 200);
+        finishes();
+        expect(contentLoadedMarks()).toBe(0);
+        expect(outcomes()).toEqual(['network error -106']);
+      }
     );
 
-    expect(messagesAt(spiesOf(log), 'warn')).toEqual([
-      '[Main] Account-0 did-fail-load (non-terminal for metrics): code=-102',
-    ]);
-    expectNoSentinels(spiesOf(log));
-  });
+    it('is not set for the error page that follows a good answer', () => {
+      answers(CHAT, 200);
+      fails(-105);
+      finishes();
+      expect(contentLoadedMarks()).toBe(0);
+      expect(outcomes()).toEqual(['status 200', 'network error -105']);
+    });
 
+    it('is set by the sign-in page after a cancelled and a failed load', () => {
+      fails(-3);
+      fails(-102);
+      finishes();
+      answers(SIGN_IN, 200);
+      finishes();
+      expect(contentLoadedMarks()).toBe(1);
+    });
+
+    it('keeps the document in place when a later navigation is cancelled', () => {
+      answers(CHAT, 200);
+      fails(-3);
+      finishes();
+      expect(contentLoadedMarks()).toBe(1);
+      expect(outcomes()).toEqual(['status 200']);
+    });
+
+    it('reports a cancelled load when nothing else is known', () => {
+      fails(-3);
+      expect(outcomes()).toEqual(['network error -3']);
+    });
+
+    it('ignores failures inside a frame of the page', () => {
+      answers(CHAT, 200);
+      fails(-102, false);
+      finishes();
+      expect(contentLoadedMarks()).toBe(1);
+      expect(outcomes()).toEqual(['status 200']);
+    });
+
+    it('does nothing once a quit has started', () => {
+      closeStartupAdmission();
+      answers(CHAT, 200);
+      fails(-102);
+      answers(CHAT, 200);
+      finishes();
+      expect(contentLoadedMarks()).toBe(0);
+      expect(outcomes()).toEqual([]);
+      expect(log.warn).not.toHaveBeenCalled();
+    });
+
+    it('logs a failed load without its description or URL', () => {
+      fails(-102);
+      expect(messagesAt(spiesOf(log), 'warn')).toEqual([
+        '[Main] Account-0 did-fail-load (non-terminal for metrics): code=-102',
+      ]);
+      expectNoSentinels(spiesOf(log));
+    });
+  });
   it('logs an error-handler initialization failure without its Error and keeps starting', async () => {
     mocks.initializeErrorHandler.mockImplementationOnce(() => {
       throw makeSecretError();
@@ -619,7 +712,7 @@ describe('registerAppReady characterization', () => {
     }
   );
 
-  it('guards document-load and renderer sampling callbacks after quit', async () => {
+  it('guards the renderer sampling callback after quit', async () => {
     mocks.app.isPackaged = false;
     await runReady();
     await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
@@ -627,9 +720,7 @@ describe('registerAppReady characterization', () => {
     await vi.waitFor(() => expect(mocks.createTrackedInterval).toHaveBeenCalled());
     const sample = mocks.createTrackedInterval.mock.calls[0]?.[0];
     closeStartupAdmission();
-    mocks.didFinishLoadListeners[0]?.();
     sample();
-    expect(mocks.notifyDocumentLoadComplete).not.toHaveBeenCalled();
     expect(mocks.sampleAllRenderers).not.toHaveBeenCalled();
   });
 

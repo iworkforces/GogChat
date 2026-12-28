@@ -8,7 +8,7 @@
  * The initialization order is security-critical — do not reorder phases.
  */
 
-import { app, session, type BrowserWindow } from 'electron';
+import { app, session, type BrowserWindow, type WebContents } from 'electron';
 import log from 'electron-log';
 import { sanitizeLogError } from '../../shared/logSanitizer.js';
 import { perfMonitor } from '../utils/lifecycle/performanceMonitor.js';
@@ -33,6 +33,7 @@ import type { WindowFactory } from '../../shared/types/window.js';
 import { asAccountIndex } from '../../shared/types/branded.js';
 import {
   armPerformanceFinalizer,
+  noteDocumentLoad,
   notifyDocumentLoadComplete,
 } from '../utils/lifecycle/performanceFinalizer.js';
 
@@ -180,29 +181,10 @@ export function registerAppReady(options: AppReadyOptions): void {
 
       // Account-0 content-loaded marker — must listen on the **account**
       // WebContents (not host-only under WebContentsView). account-0-ready only
-      // reflects window construction. One-shot so navigations don't re-mark.
+      // reflects window construction.
       const account0Wc = accountWindowManager.getAccountWebContents(asAccountIndex(0));
       if (account0Wc && !account0Wc.isDestroyed()) {
-        account0Wc.once('did-finish-load', () => {
-          if (!isStartupAdmissionOpen()) return;
-          perfMonitor.mark('account-0-content-loaded');
-          notifyDocumentLoadComplete();
-        });
-        // do not force-fail the capture on did-fail-load: Google auth and
-        // error pages still emit did-finish-load for the final document, and
-        // intermediate redirects often surface as fail-load events. Hard
-        // timeouts still mark the run invalid via the finalizer.
-        account0Wc.on(
-          'did-fail-load',
-          (_event, errorCode, _errorDescription, _validatedURL, isMainFrame) => {
-            if (!isStartupAdmissionOpen()) return;
-            if (!isMainFrame) return;
-            if (errorCode === -3 /* ERR_ABORTED */) return;
-            log.warn(
-              `[Main] Account-0 did-fail-load (non-terminal for metrics): code=${errorCode}`
-            );
-          }
-        );
+        markFirstGoodDocument(account0Wc);
       } else {
         log.warn('[Main] No account-0 WebContents');
       }
@@ -268,4 +250,60 @@ export function registerAppReady(options: AppReadyOptions): void {
       log.error('[Main] Failed to initialize application');
       app.quit();
     });
+}
+
+const ERR_ABORTED = -3;
+
+/**
+ * Mark `account-0-content-loaded` for the first document that has finished and came over HTTP with
+ * a status from 200 to 399. `did-finish-load` alone proves nothing: it fires for error pages too.
+ *
+ * A failed load does not end the measurement, because the way to the sign-in page can cancel one
+ * load and finish another. Without a good document the finalizer's time limit invalidates the run,
+ * and its reason names the last outcome noted here.
+ */
+function markFirstGoodDocument(webContents: WebContents): void {
+  let isGoodDocument = false;
+  let hasOutcome = false;
+  const note = (outcome: string): void => {
+    hasOutcome = true;
+    noteDocumentLoad(outcome);
+  };
+
+  const onNavigate = (_event: unknown, url: string, status: number): void => {
+    if (!isStartupAdmissionOpen()) return;
+    // Local pages report a status of 200 as well.
+    const isRemote = /^https?:/i.test(url);
+    isGoodDocument = isRemote && status >= 200 && status < 400;
+    if (isRemote) note(`status ${status}`);
+  };
+  const onFailLoad = (
+    _event: unknown,
+    errorCode: number,
+    _errorDescription: string,
+    _validatedURL: string,
+    isMainFrame: boolean
+  ): void => {
+    if (!isStartupAdmissionOpen() || !isMainFrame) return;
+    if (errorCode === ERR_ABORTED) {
+      // The page keeps its document, so an outcome that is already known says more.
+      if (!hasOutcome) note(`network error ${errorCode}`);
+      return;
+    }
+    isGoodDocument = false;
+    note(`network error ${errorCode}`);
+    log.warn(`[Main] Account-0 did-fail-load (non-terminal for metrics): code=${errorCode}`);
+  };
+  const onFinishLoad = (): void => {
+    if (!isStartupAdmissionOpen() || !isGoodDocument) return;
+    webContents.removeListener('did-navigate', onNavigate);
+    webContents.removeListener('did-fail-load', onFailLoad);
+    webContents.removeListener('did-finish-load', onFinishLoad);
+    perfMonitor.mark('account-0-content-loaded');
+    notifyDocumentLoadComplete();
+  };
+
+  webContents.on('did-navigate', onNavigate);
+  webContents.on('did-fail-load', onFailLoad);
+  webContents.on('did-finish-load', onFinishLoad);
 }

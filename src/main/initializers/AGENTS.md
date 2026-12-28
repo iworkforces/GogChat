@@ -38,8 +38,8 @@ In `registerAppReady.ts`, after account-0 window construction:
 
 1. Call `armPerformanceFinalizer({ getAccountManager })`.
 2. Mark `account-0-ready` for native window readiness only.
-3. On **account-0 WebContents** `did-finish-load` (`getAccountWebContents(0)`, not WCV host-only), mark `account-0-content-loaded` and `notifyDocumentLoadComplete()`.
-4. On hard `did-fail-load` (not ERR_ABORTED): **log only**. Intermediate Google auth redirects often surface as fail-load events; do not treat them as terminal. Incomplete captures still fail via finalizer timeout / missing required markers. `notifyDocumentLoadFailed` exists on the finalizer for tests or explicit callers but is not wired from production `registerAppReady` today.
+3. On **account-0 WebContents** (`getAccountWebContents(0)`, not WCV host-only), `markFirstGoodDocument` marks `account-0-content-loaded` and calls `notifyDocumentLoadComplete()` at the first `did-finish-load` whose document came over HTTP with a status from 200 to 399, then removes its listeners.
+4. On hard `did-fail-load` (not ERR_ABORTED): log it and note the code with `noteDocumentLoad`. Intermediate Google auth redirects often surface as fail-load events; do not treat them as terminal. A run without a good document fails via the finalizer timeout, whose reason names the last status or error code.
 
 Before account-0 creation, optional session preconnect warms Google Chat/auth/CDN hosts unless `GOGCHAT_DISABLE_PRECONNECT=1`.
 
