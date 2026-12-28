@@ -65,6 +65,10 @@ This directory owns multi-account window/view backends and per-account session p
   - Account 0 and bootstrap accounts are never parked on WCV.
   - Parking a frontmost non-0 account promotes a visible fallback (prefer account-0). Refuse to park the last visible account when no fallback exists.
 - The BW idle timer and closing the main window (`closeToTray`) **never** park account-0 or an account in its first sign-in.
+- Only `hide` starts the BW idle timer, never `blur`: a window can lose focus and stay in view. Each `hide` starts the full delay again, and `show` or `focus` cancels it.
+- When the timer fires, it parks a window only if `isVisible()` and `isMinimized()` are both false. macOS sends `hide` for a window that another one covers, and a minimized window is only reachable through its Dock tile. This check belongs to the timer: closing the main window parks visible accounts on purpose.
+- BW `dehydrateAccount` itself refuses an HTTPS page outside Chat (`isChatUrl`), which is a login, and a page with sound, which may be a call. Every refusal starts the timer again, because hiding the app sends no second `hide` for a covered window.
+- The WebContentsView backend has no idle timer. Its accounts are parked only through `dehydrateAccount`, which keeps their pages.
 - Keep backend-specific behavior behind the shared manager contract whenever possible.
 - BW `routeAccountWindow` hydrates only when `isDehydrated===true`. WCV does not use the router; `switchToAccount` also fronts hidden-live.
 

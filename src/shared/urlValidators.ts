@@ -286,6 +286,18 @@ export function validateDeepLinkURL(url: unknown): ValidatedURL {
 }
 
 /**
+ * Whether a URL is Google Chat: `https://chat.google.com` with any path, or Chat inside Gmail
+ * (`https://mail.google.com/chat`). Login pages, other Gmail pages, plain HTTP and look-alike
+ * hosts are not.
+ */
+export function isChatUrl(url: string): boolean {
+  const parsed = tryParseURL(url);
+  if (parsed?.protocol !== 'https:') return false;
+  if (parsed.hostname === 'chat.google.com') return true;
+  return parsed.hostname === 'mail.google.com' && /^\/chat(\/|$)/.test(parsed.pathname);
+}
+
+/**
  * Internal: check if an already-parsed URL represents an authenticated Chat session.
  */
 function isAuthenticatedChatUrlInternal(parsed: URL): boolean {

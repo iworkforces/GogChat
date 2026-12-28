@@ -140,7 +140,8 @@ export interface IAccountWindowManager {
    * URL/bounds/maximized state for later rehydration. The
    * `persist:account-N` partition is preserved (cookies/localStorage/IDB
    * survive). No-op for bootstrap accounts, unknown indices, or accounts
-   * that are already dehydrated.
+   * that are already dehydrated. The BrowserWindow backend also refuses a page
+   * on a login site or with sound, and tries again after the idle delay.
    */
   dehydrateAccount(accountIndex: AccountIndex): void;
   /**

@@ -11,6 +11,7 @@ import {
   isWhitelistedHost,
   validateDeepLinkURL,
   isAuthenticatedChatUrl,
+  isChatUrl,
   isGoogleAuthUrl,
 } from './urlValidators.js';
 
@@ -341,6 +342,39 @@ describe('isWhitelistedHost', () => {
         isWhitelistedHost('https://accounts.google.com/o/oauth2?client_id=123#token', 'other.com')
       ).toBe(true);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// isChatUrl
+// ---------------------------------------------------------------------------
+describe('isChatUrl', () => {
+  it.each([
+    'https://chat.google.com',
+    'https://chat.google.com/',
+    'https://chat.google.com/u/1/app',
+    'https://chat.google.com/room/AAAA?cls=10#top',
+    'https://mail.google.com/chat',
+    'https://mail.google.com/chat/u/0/#chat/home',
+  ])('accepts %s', (url) => {
+    expect(isChatUrl(url)).toBe(true);
+  });
+
+  it.each([
+    'https://accounts.google.com/v3/signin/identifier?continue=https://chat.google.com/',
+    'https://login.example.com/saml',
+    'https://workspace.google.com/products/chat/',
+    'https://mail.google.com/mail/u/0/',
+    'https://mail.google.com/chatter',
+    'http://chat.google.com/',
+    'https://chat.google.com.example.com/',
+    'https://sub.chat.google.com/',
+    'https://chat.google.com@example.com/',
+    'file:///offline.html',
+    'about:blank',
+    '',
+  ])('rejects %s', (url) => {
+    expect(isChatUrl(url)).toBe(false);
   });
 });
 

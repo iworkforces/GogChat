@@ -10,7 +10,7 @@
  * @module accountWindowManager
  */
 
-import type { BrowserWindow } from 'electron';
+import type { BrowserWindow, WebContents } from 'electron';
 import log from 'electron-log';
 import { configGet } from '../../config.js';
 import type {
@@ -23,6 +23,7 @@ import type {
 import type { AccountIndex, WebContentsId } from '../../../shared/types/branded.js';
 import { asWebContentsId, toPartition } from '../../../shared/types/branded.js';
 import { asType } from '../../../shared/typeUtils.js';
+import { isChatUrl } from '../../../shared/urlValidators.js';
 import { AccountForgetter, retainAccount } from './retainedAccounts.js';
 import { markAsBootstrap as _markAsBootstrap, clearAllBootstrap } from './bootstrapTracker.js';
 import { bootstrapDelegates } from './accountLifecycleHelpers.js';
@@ -52,7 +53,7 @@ import {
 } from './accountWebContentsHooks.js';
 
 /**
- * Idle threshold after which a blurred or hidden non-primary
+ * Idle threshold after which a hidden non-primary
  * account window is dehydrated — the BrowserWindow is destroyed while its
  * `persist:account-N` partition (cookies/localStorage/IDB) survives.
  * Account-0 is permanently exempt to keep badges/notifications alive.
@@ -238,12 +239,9 @@ export class AccountWindowManager implements IAccountWindowManager {
     const onClosed = (): void => {
       this.detachActivityListeners(window);
     };
-    // T12/M3 — idle dehydration timer. Bootstrap accounts are excluded:
-    // dehydrating mid-auth would destroy the in-flight Google sign-in flow.
+    // T12/M3 — idle dehydration timer. Only a hidden window starts it: losing focus
+    // says nothing about whether the user still looks at the window.
     const onIdleStart = (): void => {
-      if (this.isBootstrap(accountIndex)) {
-        return;
-      }
       this.scheduleDehydrate(accountIndex);
     };
     const onIdleCancel = (): void => {
@@ -275,7 +273,6 @@ export class AccountWindowManager implements IAccountWindowManager {
     window.on('blur', record);
     window.on('show', record);
     window.on('hide', record);
-    window.on('blur', onIdleStart);
     window.on('hide', onIdleStart);
     window.on('focus', onIdleCancel);
     window.on('show', onIdleCancel);
@@ -304,7 +301,6 @@ export class AccountWindowManager implements IAccountWindowManager {
       window.removeListener('blur', handle.record);
       window.removeListener('show', handle.record);
       window.removeListener('hide', handle.record);
-      window.removeListener('blur', handle.onIdleStart);
       window.removeListener('hide', handle.onIdleStart);
       window.removeListener('focus', handle.onIdleCancel);
       window.removeListener('show', handle.onIdleCancel);
@@ -624,10 +620,18 @@ export class AccountWindowManager implements IAccountWindowManager {
       log.debug(
         `[AccountWindowManager] dehydrateAccount: skipped bootstrap account ${accountIndex}`
       );
+      this.scheduleDehydrate(accountIndex);
       return;
     }
     const window = this.registry.getAccountWindow(accountIndex);
     if (!window || window.isDestroyed()) {
+      return;
+    }
+    if (isPageInUse(window.webContents)) {
+      log.debug(
+        `[AccountWindowManager] dehydrateAccount: kept account ${accountIndex} (login or sound)`
+      );
+      this.scheduleDehydrate(accountIndex);
       return;
     }
     if (!this.isolated && window.isVisible()) {
@@ -716,27 +720,28 @@ export class AccountWindowManager implements IAccountWindowManager {
   }
 
   /**
-   * Schedule a dehydration after {@link AccountWindowManager#dehydrateThresholdMs}. Idempotent:
-   * a pending timer for the same account is left in place so the original
-   * blur/hide moment continues to drive the deadline (resetting on every
-   * blur/hide would let frequent re-blurs delay dehydration indefinitely).
+   * Park the account after {@link AccountWindowManager#dehydrateThresholdMs}, counted from this
+   * call. The window is checked again at that moment, because macOS also reports a window as hidden
+   * when another one covers it, and a minimized window is only reachable through its Dock tile.
+   * Every refusal schedules the next check: hiding the app sends no second `hide` for a window that
+   * was already covered.
    */
   private scheduleDehydrate(accountIndex: AccountIndex): void {
     // Never dehydrate account-0 (keeps notifications/badges alive).
-    // Bootstrap accounts are already guarded in attachActivityListeners.onIdleStart.
     if (accountIndex === 0) {
       return;
     }
-    if (this.dehydrateTimers.has(accountIndex)) {
-      return;
-    }
-    if (this.dehydratedAccounts.has(accountIndex)) {
-      return;
-    }
+    this.cancelDehydrate(accountIndex);
     const timer = createTrackedTimeout(
       () => {
         this.dehydrateTimers.delete(accountIndex);
-        this.dehydrateAccount(accountIndex);
+        const window = this.registry.getAccountWindow(accountIndex);
+        if (!window || window.isDestroyed()) return;
+        if (window.isVisible() || window.isMinimized()) {
+          this.scheduleDehydrate(accountIndex);
+        } else {
+          this.dehydrateAccount(accountIndex);
+        }
       },
       this.dehydrateThresholdMs,
       `dehydrate-account-${accountIndex}`
@@ -752,6 +757,12 @@ export class AccountWindowManager implements IAccountWindowManager {
     cancelTrackedTimeout(timer);
     this.dehydrateTimers.delete(accountIndex);
   }
+}
+
+/** A login (any HTTPS page outside Chat) or a page playing sound, such as a call, must survive. */
+function isPageInUse(page: WebContents): boolean {
+  const url = page.getURL();
+  return page.isCurrentlyAudible() || (url.startsWith('https:') && !isChatUrl(url));
 }
 
 // Singleton instance — typed as the abstract interface so the BrowserWindow
