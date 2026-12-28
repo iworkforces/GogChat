@@ -149,6 +149,25 @@ export function validateRunArtifact(metrics) {
 }
 
 /**
+ * Environment of a measured app. Electron runs without its sandbox as soon as
+ * ELECTRON_DISABLE_SANDBOX exists, even when it is empty or `0`. Users run with the
+ * sandbox, so the variable is only there when the caller has given it a value.
+ */
+export function buildRunEnv(callerEnv) {
+  const env = {
+    ...callerEnv,
+    NODE_ENV: 'development',
+    GOGCHAT_EXPORT_METRICS: '1',
+    GOGCHAT_AUTO_QUIT_AFTER_MS: String(AUTO_QUIT_MS),
+    // Forward the preconnect kill switch verbatim (default unset = enabled).
+    GOGCHAT_DISABLE_PRECONNECT: callerEnv.GOGCHAT_DISABLE_PRECONNECT || '',
+    CI: callerEnv.CI || '1',
+  };
+  if (!env.ELECTRON_DISABLE_SANDBOX) delete env.ELECTRON_DISABLE_SANDBOX;
+  return env;
+}
+
+/**
  * Run a single Electron startup, capture performance-metrics.json from a fresh
  * temp userData dir, and return `{ metrics, valid, reasons }` on parse success.
  *
@@ -168,17 +187,7 @@ async function runOnce(runIndex, totalRuns) {
 
   const child = spawn(electron, args, {
     cwd: repoRoot,
-    env: {
-      ...process.env,
-      NODE_ENV: 'development',
-      GOGCHAT_EXPORT_METRICS: '1',
-      GOGCHAT_AUTO_QUIT_AFTER_MS: String(AUTO_QUIT_MS),
-      // Forward the preconnect kill switch verbatim (default unset = enabled).
-      GOGCHAT_DISABLE_PRECONNECT: process.env.GOGCHAT_DISABLE_PRECONNECT || '',
-      // Headless hints (most of these are no-ops on macOS but harmless)
-      ELECTRON_DISABLE_SANDBOX: process.env.ELECTRON_DISABLE_SANDBOX || '',
-      CI: process.env.CI || '1',
-    },
+    env: buildRunEnv(process.env),
     stdio: ['ignore', 'inherit', 'inherit'],
   });
 
@@ -462,6 +471,12 @@ async function main() {
   log(`PERF_RUNS=${PERF_RUNS} (default 1; set GOGCHAT_PERF_RUNS=N for median aggregation)`);
   if (PRECONNECT_DISABLED) {
     log('GOGCHAT_DISABLE_PRECONNECT=1 — child Electron will skip session.preconnect()');
+  }
+  if (process.env.ELECTRON_DISABLE_SANDBOX) {
+    log(
+      `ELECTRON_DISABLE_SANDBOX=${process.env.ELECTRON_DISABLE_SANDBOX} — ` +
+        'this measurement runs without the sandbox'
+    );
   }
 
   const validRuns = [];

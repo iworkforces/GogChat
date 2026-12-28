@@ -58,7 +58,8 @@ Scripts drive the dual Rsbuild pipeline, feature-plan generation, packaging, not
 
 ## Performance scripts
 
-- Headless startup uses env such as `NODE_ENV=development`, `GOGCHAT_EXPORT_METRICS=1`, `GOGCHAT_AUTO_QUIT_AFTER_MS=12000` (capture timeout), and `CI=1`.
+- Headless startup uses env such as `NODE_ENV=development`, `GOGCHAT_EXPORT_METRICS=1`, `GOGCHAT_AUTO_QUIT_AFTER_MS=12000` (capture timeout), and `CI=1`. `buildRunEnv` builds the environment of the app.
+- The harness keeps the Chromium sandbox on, as for users. Electron switches it off as soon as `ELECTRON_DISABLE_SANDBOX` exists, even empty or `0`, so the app only gets that variable when the caller gives it a value; the harness then prints that the measurement runs without the sandbox. Do not compare numbers taken with and without it.
 - PR/release CI uses `HEADLESS_TIMEOUT_MS=90000` and `GOGCHAT_PERF_RUNS=5`.
 - Optional product env: `GOGCHAT_V8_HEAP_CAP_MB` (default 512, clamp 128–4096); `GOGCHAT_DISABLE_PRECONNECT=1` for A/B cold-start.
 - Metrics come from the main-process finalizer after document load + deferred + renderer sample — not early deferred-phase export.

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  buildRunEnv,
   endApp,
   median,
   mergeMedian,
@@ -508,5 +509,34 @@ describe('endApp', () => {
 
     expect(kill).not.toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('buildRunEnv', () => {
+  it.each([
+    ['unset', {}],
+    ['empty', { ELECTRON_DISABLE_SANDBOX: '' }],
+  ])('leaves ELECTRON_DISABLE_SANDBOX out when the caller has it %s', (_how, callerEnv) => {
+    expect(buildRunEnv(callerEnv)).not.toHaveProperty('ELECTRON_DISABLE_SANDBOX');
+  });
+
+  it.each(['1', '0'])('passes ELECTRON_DISABLE_SANDBOX=%s on unchanged', (value) => {
+    expect(buildRunEnv({ ELECTRON_DISABLE_SANDBOX: value }).ELECTRON_DISABLE_SANDBOX).toBe(value);
+  });
+
+  it('hands over the other variables of the caller and the ones for the metrics', () => {
+    const callerEnv = { PATH: '/bin', CI: 'true', GOGCHAT_DISABLE_PRECONNECT: '1' };
+    const metricsEnv = {
+      NODE_ENV: 'development',
+      GOGCHAT_EXPORT_METRICS: '1',
+      GOGCHAT_AUTO_QUIT_AFTER_MS: expect.stringMatching(/^\d+$/),
+    };
+
+    expect(buildRunEnv(callerEnv)).toMatchObject({ ...callerEnv, ...metricsEnv });
+    expect(buildRunEnv({})).toMatchObject({
+      ...metricsEnv,
+      CI: '1',
+      GOGCHAT_DISABLE_PRECONNECT: '',
+    });
   });
 });
