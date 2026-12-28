@@ -55,8 +55,8 @@ export interface CapturedAccountWindow {
 
 let accountWindowsWriteQueue: Promise<void> = Promise.resolve();
 const watchedWindows = new Map<BrowserWindow, WatchedWindow>();
-/** Saved maximize or full screen of windows that a hidden launch has not shown yet. */
-const unshownStates = new WeakMap<BrowserWindow, AccountWindowState>();
+/** Saved maximize or full screen that a window has not taken on yet, see {@link enlargeOn}. */
+const waitingStates = new WeakMap<BrowserWindow, AccountWindowState>();
 /** True after a failed copy of the legacy `window` value. */
 let legacyCopyPending = false;
 
@@ -175,13 +175,13 @@ export function readAccountWindowState(accountIndex: AccountIndex): AccountWindo
 }
 
 function isOrWillBeMaximized(window: BrowserWindow): boolean {
-  return window.isMaximized() === true || unshownStates.get(window)?.isMaximized === true;
+  return window.isMaximized() === true || waitingStates.get(window)?.isMaximized === true;
 }
 
 function isOrWillBeFullScreen(window: BrowserWindow): boolean {
   return (
     (typeof window.isFullScreen === 'function' && window.isFullScreen()) ||
-    unshownStates.get(window)?.isFullScreen === true
+    waitingStates.get(window)?.isFullScreen === true
   );
 }
 
@@ -347,6 +347,24 @@ function enlarge(window: BrowserWindow, state: AccountWindowState): void {
 }
 
 /**
+ * Leave maximize or full screen to the next `event`. Until then `state` counts as the state of
+ * the window, so call this before anything moves it: the move saves the window at once.
+ */
+export function enlargeOn(
+  event: 'show' | 'focus',
+  window: BrowserWindow,
+  state: AccountWindowState
+): void {
+  waitingStates.set(window, state);
+  const onEvent = (): void => {
+    waitingStates.delete(window);
+    enlarge(window, state);
+  };
+  if (event === 'show') window.once('show', onEvent);
+  else window.once('focus', onEvent);
+}
+
+/**
  * Place `window` on its saved normal bounds, then maximize or fullscreen.
  * `setBounds` before `maximize` is what makes a later unmaximize return
  * to those normal bounds. Null coordinates center at the saved size.
@@ -361,22 +379,14 @@ export function applyAccountWindowState(window: BrowserWindow, accountIndex: Acc
   const height = Math.round(state.bounds.height);
   const { x, y } = state.bounds;
   const waitsForShow = areWindowsHeld() && (state.isMaximized || state.isFullScreen === true);
-  // Recorded before the move below: its listener saves the window at once.
-  if (waitsForShow) unshownStates.set(window, state);
+  if (waitsForShow) enlargeOn('show', window, state);
   if (x === null || y === null) {
     window.setSize(width, height);
     window.center();
   } else {
     window.setBounds(clampOntoADisplay({ x: Math.round(x), y: Math.round(y), width, height }));
   }
-  if (!waitsForShow) {
-    enlarge(window, state);
-    return;
-  }
-  window.once('show', () => {
-    unshownStates.delete(window);
-    enlarge(window, state);
-  });
+  if (!waitsForShow) enlarge(window, state);
 }
 
 function createThrottle(wait: number, fn: () => void): Throttle {
@@ -519,6 +529,7 @@ export async function resetAccountWindowsStoreForTests(): Promise<void> {
 export function accountWindowApi(): {
   migrate: () => Promise<void>;
   apply: (window: BrowserWindow, accountIndex: AccountIndex) => void;
+  enlargeOn: (event: 'show' | 'focus', window: BrowserWindow, state: AccountWindowState) => void;
   watch: (window: BrowserWindow, accountIndex: AccountIndex) => void;
   unwatch: (window: BrowserWindow) => void;
   read: (accountIndex: AccountIndex) => AccountWindowState | null;
@@ -533,6 +544,7 @@ export function accountWindowApi(): {
   return {
     migrate: migrateLegacyWindowToAccountZero,
     apply: applyAccountWindowState,
+    enlargeOn,
     watch: watchAccountWindow,
     unwatch: unwatchAccountWindow,
     read: readAccountWindowState,

@@ -1317,7 +1317,7 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
     expect(w2Mock.setFullScreen).not.toHaveBeenCalled();
   });
 
-  it('hydrateAccount restores fullscreen and does not also maximize', () => {
+  it('hydrateAccount leaves full screen to the first focus and does not also maximize', () => {
     const factory = makeFactory();
     const m = new AccountWindowManager(factory);
     const w = m.createAccountWindow('https://chat.google.com/hello', asAccountIndex(1));
@@ -1328,8 +1328,16 @@ describe('AccountWindowManager — dehydrate / hydrate', () => {
     m.dehydrateAccount(asAccountIndex(1));
     const w2 = m.hydrateAccount(asAccountIndex(1));
     const w2Mock = w2 as unknown as MockBWInstance;
-    expect(w2Mock.setFullScreen).toHaveBeenCalledWith(true);
-    expect(w2Mock.maximize).not.toHaveBeenCalled();
+    // Entering full screen takes the focus. The account may come back behind another window.
+    expect(w2Mock.setFullScreen).not.toHaveBeenCalled();
+
+    // Parked again before the user went to it: the state is not lost.
+    m.dehydrateAccount(asAccountIndex(1));
+    const w3Mock = m.hydrateAccount(asAccountIndex(1)) as unknown as MockBWInstance;
+    expect(w3Mock.setFullScreen).not.toHaveBeenCalled();
+    w3Mock.emit('focus');
+    expect(w3Mock.setFullScreen).toHaveBeenCalledExactlyOnceWith(true);
+    expect(w3Mock.maximize).not.toHaveBeenCalled();
   });
 });
 

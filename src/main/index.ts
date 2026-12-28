@@ -11,7 +11,11 @@ import windowWrapper from './windowWrapper.js';
 import { registerShutdownHandler } from './initializers/registerShutdown.js';
 import { registerAppReady } from './initializers/registerAppReady.js';
 import { APP_IDENTITY } from '../shared/appIdentity.js';
-import { onDockActivate, setDockActivateMainWindowGetter } from './dockActivate.js';
+import {
+  onDockActivate,
+  restoreParkedAccounts,
+  setDockActivateMainWindowGetter,
+} from './dockActivate.js';
 
 // Cap V8 heap per renderer (default 512MB, conservative for Google Chat SPA).
 // Must be set before app.ready per Electron docs. Replaces the previous anti-throttle
@@ -69,3 +73,5 @@ app.setAppUserModelId(APP_IDENTITY.appId);
 // Dock click restores the existing window. The registered function is onDockActivate.
 setDockActivateMainWindowGetter(() => mainWindow);
 app.on('activate', onDockActivate);
+// Any way back to the app, such as Cmd+Tab after Cmd+H, which sends no `activate`.
+app.on('did-become-active', restoreParkedAccounts);

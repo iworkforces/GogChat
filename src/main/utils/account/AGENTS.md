@@ -43,7 +43,7 @@ This directory owns multi-account window/view backends and per-account session p
 ## Hydration / navigation ownership
 
 - Live `windowWrapper` factory calls `loadURL(url)` on create. That factory is the **sole** restored-navigation owner for BrowserWindow hydration _of the snapshot URL_.
-- `hydrateAccount` must pass the snapshot URL into the factory and restore bounds/maximized state only — it must **not** call a second `loadURL`.
+- `hydrateAccount` must pass the snapshot URL into the factory and restore bounds/maximized state only — it must **not** call a second `loadURL`. Full screen waits for the first `focus` of the new window (`enlargeOn` in `accountWindowsStore.ts`), because macOS moves the focus along; the store reports it as the state of the window until then.
 - After hydrate, `routeAccountWindow` may apply a different _requested_ URL (deep link / cross-account open) unless the restored window is a bootstrap Google auth page.
 - Snapshot data is factory input and presentation state, not a second navigation path inside the manager.
 - Do not add fallback navigation paths or change WebContentsView hydration in the same change as BrowserWindow double-nav fixes unless the plan requires it.
@@ -70,6 +70,7 @@ This directory owns multi-account window/view backends and per-account session p
 - When the timer fires, it parks a window only if `isVisible()` and `isMinimized()` are both false. macOS sends `hide` for a window that another one covers, and a minimized window is only reachable through its Dock tile. This check belongs to the timer: closing the main window parks visible accounts on purpose.
 - BW `dehydrateAccount` itself refuses an HTTPS page outside Chat (`isChatUrl`), which is a login, and a page with sound, which may be a call. Every refusal starts the timer again, because hiding the app sends no second `hide` for a covered window.
 - The WebContentsView backend has no idle timer. Its accounts are parked only through `dehydrateAccount`, which keeps their pages.
+- When the user returns to the app, `restoreParkedAccounts` (`src/main/dockActivate.ts`) hydrates every parked BW account, shows it with `showInactive()` and puts the window in use back on top. It runs on `did-become-active` (Dock, Cmd+Tab, notification click) and for a second launch. An account that fails stays parked for the next activation. A parked WCV account still has the shared window, so nothing is restored there: it returns when the user switches to it.
 - Keep backend-specific behavior behind the shared manager contract whenever possible.
 - BW `routeAccountWindow` hydrates only when `isDehydrated===true`. WCV does not use the router; `switchToAccount` also fronts hidden-live.
 

@@ -71,6 +71,7 @@ function makeManager(hasAccount: boolean, webContents: unknown = null) {
     hasAccount: vi.fn().mockReturnValue(hasAccount),
     focusAccount: vi.fn(),
     getAccountWebContents: vi.fn().mockReturnValue(webContents),
+    listAccountIndices: vi.fn().mockReturnValue([]),
   };
 }
 

@@ -37,6 +37,7 @@ import {
 import {
   applyAccountWindowState,
   captureAccountWindowSnapshot,
+  enterFullScreenOnFocus,
   flushAccountWindowPersistence,
   readAccountWindowState,
   submitAccountWindowState,
@@ -690,12 +691,10 @@ export class AccountWindowManager implements IAccountWindowManager {
       this.registerWindow(window, accountIndex);
       // Restore presentation state. setBounds first, then maximize, so that the
       // pre-maximize bounds are remembered for later unmaximize.
+      const isFullScreen = snapshot.isFullScreen === true;
+      if (isFullScreen) enterFullScreenOnFocus(window, presentationState(snapshot));
       window.setBounds(snapshot.bounds);
-      if (snapshot.isFullScreen === true && typeof window.setFullScreen === 'function') {
-        window.setFullScreen(true);
-      } else if (snapshot.isMaximized) {
-        window.maximize();
-      }
+      if (snapshot.isMaximized && !isFullScreen) window.maximize();
       // Navigation is owned solely by the factory (windowWrapper calls loadURL
       // on create). A second loadURL here would double-navigate restored accounts.
       // Snapshot URL is factory input only — do not re-dispatch navigation.
