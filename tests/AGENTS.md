@@ -27,6 +27,7 @@ bun run check:doc-claims
 ## Electron test helpers
 
 - Import fixtures from `tests/helpers/electron-test.ts`, not directly from `@playwright/test`.
+- The fixture's default `appPath` is the project root, so a test without options gets the app that a user starts: the name `GogChat`, the version from `package.json` and `window.gogchat` on the local test page. Do not pass `lib/main/index.js`: Electron then takes `lib/main` for the app folder, calls itself Electron and finds no preload script. Pass another path only when the suite brings its own start script (`tests/integration/bounded-shutdown.test.ts` imports the built main file from its script, `tests/artifact/preload/preload-entry.test.ts` runs a small main script of its own).
 - Use `tests/mocks/electron.ts` for Electron mocks, and `tests/mocks/safeStorage.ts` for a `safeStorage` with a switchable Keychain.
 - Reset with `electronMock.reset()` and `vi.clearAllMocks()` between cases.
 - Keep `tests/polyfill-crypto.cjs` loaded for crypto-dependent unit tests.

@@ -40,6 +40,9 @@ import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { createProfileHome } from '../../scripts/profile-home.js';
 
+const PROJECT_ROOT = join(__dirname, '../..');
+const MAIN_ENTRY = join(PROJECT_ROOT, 'lib/main/index.js');
+
 /**
  * Test fixtures for Electron testing
  */
@@ -55,21 +58,20 @@ export interface ElectronTestFixtures {
  */
 export const test = base.extend<ElectronTestFixtures>({
   appPath: async ({}, use) => {
-    // Path to the compiled Electron app
-    const appPath = join(__dirname, '../../lib/main/index.js');
-    await use(appPath);
+    // The project root, like `electron .`: Electron reads the app name, the
+    // version and the folder of the preload script from its package.json.
+    await use(PROJECT_ROOT);
   },
 
   extraElectronEnv: [{}, { option: true }],
 
   electronApp: [
     async ({ appPath, extraElectronEnv }, use) => {
-      if (!existsSync(appPath)) {
+      if (!existsSync(MAIN_ENTRY)) {
         throw new Error(
-          `Electron fixture: missing built main entry at ${appPath}. Run \`bun scripts/build-rsbuild.js\` before Playwright.`
+          `Electron fixture: missing built main entry at ${MAIN_ENTRY}. Run \`bun scripts/build-rsbuild.js\` before Playwright.`
         );
       }
-      const projectRoot = join(__dirname, '../..');
       const userDataDir = mkdtempSync(join(tmpdir(), 'gogchat-pw-'));
       const env: NodeJS.ProcessEnv = {
         ...process.env,
@@ -85,7 +87,7 @@ export const test = base.extend<ElectronTestFixtures>({
       try {
         const { app } = await launchElectronAppWithWindow({
           appPath,
-          cwd: projectRoot,
+          cwd: PROJECT_ROOT,
           userDataDir,
           env,
         });

@@ -13,6 +13,7 @@ import { closeElectronApp, expect, test } from '../helpers/electron-test';
 const OVERALL_MS = 8_000;
 const HARNESS_SLACK_MS = 2_000;
 const PROJECT_ROOT = path.resolve(import.meta.dirname, '../..');
+const MAIN_ENTRY = path.join(PROJECT_ROOT, 'lib/main/index.js');
 
 async function removeHarness(root: string): Promise<void> {
   await rm(root, { recursive: true, force: true });
@@ -41,7 +42,6 @@ async function observeExit(app: ElectronApplication, quit: () => void): Promise<
 test.describe('bounded shutdown', () => {
   test.describe('normal launch', () => {
     test.use({
-      appPath: PROJECT_ROOT,
       extraElectronEnv: { GOGCHAT_TEST_HANG_SHUTDOWN: 'feature' },
     });
 
@@ -60,9 +60,7 @@ test.describe('bounded shutdown', () => {
   });
 
   for (const settlement of ['held', 'resumed'] as const) {
-    test(`normal pre-window quit is bounded with an admitted ${settlement} initializer`, async ({
-      appPath,
-    }: { appPath: string }, testInfo: TestInfo) => {
+    test(`normal pre-window quit is bounded with an admitted ${settlement} initializer`, async ({}, testInfo: TestInfo) => {
       const root = await mkdtemp(path.join(tmpdir(), 'gogchat-bounded-startup-'));
       const entry = path.join(root, 'entry.mjs');
       const evidencePath = path.join(root, 'startup.json');
@@ -96,7 +94,7 @@ registerHooks({ load(url, context, nextLoad) {
   }
   return nextLoad(url, context);
 } });
-await import(${JSON.stringify(pathToFileURL(appPath).href)});
+await import(${JSON.stringify(pathToFileURL(MAIN_ENTRY).href)});
 `
         );
         const profileDir = path.join(root, 'profile');

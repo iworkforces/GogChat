@@ -6,6 +6,7 @@
 import {
   test,
   expect,
+  getAppInfo,
   pressShortcut,
   goOffline,
   goOnline,
@@ -16,8 +17,21 @@ import {
   waitForLoadStateBounded,
   waitForMainWindowVisible,
 } from '../helpers/electron-test';
+import packageJson from '../../package.json' with { type: 'json' };
+import type {} from '../../src/shared/types/bridge.js';
 
 test.describe('User Workflows', () => {
+  test('should run the app that a user starts', async ({ electronApp, mainWindow }) => {
+    expect(await getAppInfo(electronApp)).toMatchObject({
+      name: 'GogChat',
+      version: packageJson.version,
+    });
+    expect(isHarnessUrl(mainWindow.url())).toBe(true);
+    expect(await mainWindow.evaluate(() => typeof window.gogchat?.sendUnreadCount)).toBe(
+      'function'
+    );
+  });
+
   test.describe('Sign In and Navigation', () => {
     test('should complete sign-in flow', async ({ mainWindow }) => {
       await mainWindow.waitForLoadState('domcontentloaded').catch(() => undefined);

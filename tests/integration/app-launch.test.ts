@@ -13,13 +13,16 @@ import {
   waitForLoadStateBounded,
   waitForMainWindowVisible,
 } from '../helpers/electron-test';
+import packageJson from '../../package.json' with { type: 'json' };
+import { IPC_CHANNELS } from '../../src/shared/constants';
+import type {} from '../../src/shared/types/bridge.js';
 
 test.describe('App Launch', () => {
   test('should launch the application successfully', async ({ electronApp, mainWindow }) => {
     // Check that app launched
     const appInfo = await getAppInfo(electronApp);
-    expect(appInfo.name.toLowerCase()).toMatch(/gogchat|electron/);
-    expect(appInfo.version).toBeTruthy();
+    expect(appInfo.name).toBe('GogChat');
+    expect(appInfo.version).toBe(packageJson.version);
 
     // Product windows start hidden; fixture force-shows when Chat never paints.
     const shown = await waitForMainWindowVisible(electronApp, 5_000);
@@ -29,6 +32,31 @@ test.describe('App Launch', () => {
     // Check window title
     const title = await mainWindow.title();
     expect(title.length).toBeGreaterThan(0);
+  });
+
+  test('should connect the page to main through the built preload script', async ({
+    electronApp,
+    mainWindow,
+  }) => {
+    // The listener is in place before the page sends; the preload observer may send other counts.
+    await electronApp.evaluate(({ ipcMain }, channel) => {
+      const received = new Promise<unknown>((resolve) => {
+        const listener = (_event: unknown, count: unknown) => {
+          if (count !== 7) return;
+          ipcMain.removeListener(channel, listener);
+          resolve(count);
+        };
+        ipcMain.on(channel, listener);
+      });
+      Reflect.set(globalThis, '__testUnreadReceived', received);
+    }, IPC_CHANNELS.UNREAD_COUNT);
+
+    await mainWindow.evaluate(() => {
+      window.gogchat.sendUnreadCount(7);
+    });
+    expect(await electronApp.evaluate(() => Reflect.get(globalThis, '__testUnreadReceived'))).toBe(
+      7
+    );
   });
 
   test('should have correct security settings', async ({ electronApp }) => {

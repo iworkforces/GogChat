@@ -9,8 +9,10 @@ import {
   isSafeObject,
   sanitizeHTML,
   validateBoolean,
+  validateOnlineStatusData,
   validateString,
 } from '../../src/shared/dataValidators';
+import type { OnlineStatusData } from '../../src/shared/types/domain';
 import { validateExternalURL } from '../../src/shared/urlValidators';
 
 test.describe('IPC Communication', () => {
@@ -73,9 +75,7 @@ test.describe('IPC Communication', () => {
         window as unknown as {
           gogchat?: {
             checkIfOnline?: (attemptId: string) => void;
-            onOnlineStatus?: (
-              callback: (status: { attemptId: string; online: boolean }) => void
-            ) => () => void;
+            onOnlineStatus?: (callback: (status: OnlineStatusData) => void) => () => void;
           };
         }
       ).gogchat;
@@ -86,7 +86,7 @@ test.describe('IPC Communication', () => {
       return new Promise<{
         hasBridge: true;
         attemptId: string;
-        status?: { attemptId: string; online: boolean };
+        status?: OnlineStatusData;
       }>((resolve) => {
         const off = bridge.onOnlineStatus((status) => {
           off();
@@ -107,7 +107,7 @@ test.describe('IPC Communication', () => {
     expect(result.attemptId).toEqual(expect.any(String));
     if (result.status) {
       expect(result.status.attemptId).toBe(result.attemptId);
-      expect(typeof result.status.online).toBe('boolean');
+      expect(validateOnlineStatusData(result.status)).toEqual(result.status);
     }
     const stillAlive = await electronApp.evaluate(({ BrowserWindow }) => {
       return BrowserWindow.getAllWindows().length > 0;

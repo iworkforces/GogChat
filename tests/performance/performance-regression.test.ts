@@ -6,12 +6,14 @@
 import {
   test,
   expect,
+  getAppInfo,
   waitForLoadStateBounded,
   waitForMainWindowVisible,
 } from '../helpers/electron-test';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { performance } from 'perf_hooks';
+import packageJson from '../../package.json' with { type: 'json' };
 import type {} from '../../src/shared/types/bridge.js';
 
 /**
@@ -50,6 +52,16 @@ async function measureTime<T>(
 }
 
 test.describe('Performance Regression Tests', () => {
+  test('should measure the app that a user starts', async ({ electronApp, mainWindow }) => {
+    expect(await getAppInfo(electronApp)).toMatchObject({
+      name: 'GogChat',
+      version: packageJson.version,
+    });
+    expect(await mainWindow.evaluate(() => typeof window.gogchat?.sendUnreadCount)).toBe(
+      'function'
+    );
+  });
+
   test.describe('Startup Performance', () => {
     test('should launch within threshold', async ({ electronApp }) => {
       const { duration } = await measureTime('App Launch', async () => {
@@ -187,8 +199,6 @@ test.describe('Performance Regression Tests', () => {
     });
 
     test.describe('Built preload IPC', () => {
-      test.use({ appPath: join(import.meta.dirname, '../..') });
-
       test('should handle rapid IPC messages without degradation', async ({ mainWindow }) => {
         expect(await waitForLoadStateBounded(mainWindow, 'domcontentloaded', 8_000)).toBe(true);
         expect(await mainWindow.evaluate(() => typeof window.gogchat.sendUnreadCount)).toBe(
