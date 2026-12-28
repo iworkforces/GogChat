@@ -61,7 +61,7 @@ This directory owns runtime lifecycle mechanics: feature execution, shared featu
 
 - Consume `src/main/generated/featurePlan.ts`; do not infer ordering at runtime.
 - Preserve phase boundaries and dependency-batch semantics.
-- Required-phase failures rethrow the original reason; do not invent a `{ cause }` wrapper here.
+- Required-phase failures rethrow the original reason; do not invent a `{ cause }` wrapper here. Log only the feature name: `initializers/startupFailure.ts` logs the error class and code.
 
 ## Anti-patterns
 

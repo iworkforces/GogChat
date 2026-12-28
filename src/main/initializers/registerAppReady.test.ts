@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { asAccountIndex } from '../../shared/types/branded.js';
 import type { registerAppReady as RegisterAppReady } from './registerAppReady.js';
-import type { closeStartupAdmission as CloseStartupAdmission } from '../utils/lifecycle/startupAdmission.js';
+import type {
+  closeStartupAdmission as CloseStartupAdmission,
+  isFirstWindowPending as IsFirstWindowPending,
+} from '../utils/lifecycle/startupAdmission.js';
 import type * as StartupReveal from '../utils/account/startupReveal.js';
 
 type ReadyHandler = () => Promise<void> | void;
@@ -69,7 +72,11 @@ const mocks = vi.hoisted(() => {
       quit: vi.fn(),
       isPackaged: true,
       commandLine: { hasSwitch: vi.fn((_name: string) => false) },
+      getPath: vi.fn((_name: string) => ''),
     },
+    showMessageBox: vi.fn(async (_options: { type: string; message: string; detail: string }) => ({
+      response: 0,
+    })),
     sessionFromPartition: vi.fn(() => ({ preconnect })),
     initializeErrorHandler: vi.fn(),
     registerGlobalCleanups: vi.fn(async () => {
@@ -119,6 +126,7 @@ const mocks = vi.hoisted(() => {
 
 vi.mock('electron', () => ({
   app: mocks.app,
+  dialog: { showMessageBox: mocks.showMessageBox },
   session: { fromPartition: mocks.sessionFromPartition },
 }));
 vi.mock('electron-log', () => ({
@@ -180,6 +188,8 @@ vi.mock('../utils/lifecycle/performanceFinalizer.js', () => ({
 import log from 'electron-log';
 import {
   SECRET_AUTH_URL,
+  SENTINELS,
+  collectStrings,
   expectNoSentinels,
   makeSecretError,
   messagesAt,
@@ -187,6 +197,7 @@ import {
 } from '../../../tests/mocks/logCapture';
 let registerAppReady: typeof RegisterAppReady;
 let closeStartupAdmission: typeof CloseStartupAdmission;
+let isFirstWindowPending: typeof IsFirstWindowPending;
 let startupReveal: typeof StartupReveal;
 
 const scheduledImmediates: Array<(...args: unknown[]) => void> = [];
@@ -239,7 +250,8 @@ describe('registerAppReady characterization', () => {
   beforeEach(async () => {
     vi.resetModules();
     ({ registerAppReady } = await import('./registerAppReady.js'));
-    ({ closeStartupAdmission } = await import('../utils/lifecycle/startupAdmission.js'));
+    ({ closeStartupAdmission, isFirstWindowPending } =
+      await import('../utils/lifecycle/startupAdmission.js'));
     startupReveal = await import('../utils/account/startupReveal.js');
     mocks.order.length = 0;
     mocks.wcListeners.clear();
@@ -465,6 +477,234 @@ describe('registerAppReady characterization', () => {
       expect(mocks.runPhase).not.toHaveBeenCalledWith('ui', expect.anything());
     });
   });
+  describe('startup failures', () => {
+    const logFolder = '/Users/example/Library/Logs/GogChat';
+
+    /** What a full disk or a broken file throws: secrets in every field, a code that is safe to show. */
+    function diskError(): Error {
+      return Object.assign(makeSecretError(), { code: 'EACCES' });
+    }
+
+    function failPhase(failing: string): void {
+      mocks.runPhase.mockImplementation(async (phase: string) => {
+        if (phase === failing) throw diskError();
+      });
+    }
+
+    function shownMessages(): Array<{ type: string; message: string; detail: string }> {
+      return mocks.showMessageBox.mock.calls.map(([options]) => options);
+    }
+
+    /** One log entry, equal to the message on screen, with nothing of the original error. */
+    function expectExplained(...parts: string[]): void {
+      const [shown] = shownMessages();
+      expect(shownMessages()).toHaveLength(1);
+      expect(shown?.type).toBe('error');
+      for (const part of parts) expect(shown?.message).toContain(part);
+      expect(shown?.detail).toContain(logFolder);
+      expect(messagesAt(spiesOf(log), 'error')).toEqual([`[Main] ${shown?.message}`]);
+      expectNoSentinels(spiesOf(log));
+      const texts = collectStrings(shownMessages()).join('\n');
+      expect(SENTINELS.filter((sentinel) => texts.includes(sentinel))).toEqual([]);
+    }
+
+    beforeEach(() => {
+      vi.stubEnv('CI', undefined);
+      vi.stubEnv('TESTING', undefined);
+      mocks.app.getPath.mockReturnValue(logFolder);
+      mocks.showMessageBox.mockImplementation(async () => ({ response: 0 }));
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it.each<[string, () => void, string]>([
+      [
+        'the cleanup setup',
+        () => mocks.registerGlobalCleanups.mockRejectedValueOnce(diskError()),
+        'prepare its shutdown',
+      ],
+      ['a required security feature', () => failPhase('security'), 'load its security features'],
+      ['a required critical feature', () => failPhase('critical'), 'load its basic features'],
+      [
+        'the settings store',
+        () => mocks.initializeStore.mockRejectedValueOnce(diskError()),
+        'open its settings',
+      ],
+      [
+        'the account backend',
+        () => mocks.prepareAccountBackend.mockRejectedValueOnce(diskError()),
+        'load its account windows',
+      ],
+      [
+        'the account manager',
+        () =>
+          mocks.getAccountWindowManager.mockImplementationOnce(() => {
+            throw diskError();
+          }),
+        'load its account windows',
+      ],
+      [
+        'the first account window',
+        () =>
+          mocks.createAccountWindow.mockImplementationOnce(() => {
+            throw diskError();
+          }),
+        'open the first account window',
+      ],
+      [
+        'the retained accounts',
+        () =>
+          mocks.listRetainedAccountIndices.mockImplementationOnce(() => {
+            throw diskError();
+          }),
+        'restore the other accounts',
+      ],
+      [
+        'the reveal',
+        () =>
+          mocks.accountWindowManager.focusAccount.mockImplementationOnce(() => {
+            throw diskError();
+          }),
+        'show its windows',
+      ],
+      ['a required interface feature', () => failPhase('ui'), 'load its interface features'],
+    ])('explains a failure of %s, then quits once', async (_name, fail, step) => {
+      const answer = Promise.withResolvers<{ response: number }>();
+      mocks.showMessageBox.mockImplementation(() => answer.promise);
+      fail();
+      await runReady();
+      await vi.waitFor(() => expect(mocks.showMessageBox).toHaveBeenCalled());
+
+      expectExplained(step, 'Error', 'EACCES');
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+      answer.resolve({ response: 0 });
+      await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
+      expect(mocks.runDeferredPhase).not.toHaveBeenCalled();
+    });
+
+    it('names the step that failed first when two parallel steps fail', async () => {
+      const store = Promise.withResolvers<void>();
+      mocks.initializeStore.mockImplementation(() => store.promise);
+      mocks.runPhase.mockImplementation(async (phase: string) => {
+        if (phase !== 'critical') return;
+        void Promise.resolve().then(() => store.reject(new RangeError('second')));
+        throw new TypeError('first');
+      });
+      await runReady();
+      await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
+
+      expectExplained('load its basic features', 'TypeError');
+    });
+
+    it.each<[string, unknown]>([
+      [
+        'a code and a class name that hold free text',
+        Object.assign(makeSecretError(), { name: SECRET_AUTH_URL }),
+      ],
+      ['a thrown string', SECRET_AUTH_URL],
+    ])('leaves out %s', async (_name, thrown) => {
+      mocks.initializeStore.mockRejectedValueOnce(thrown);
+      await runReady();
+      await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
+
+      expectExplained('open its settings', 'unknown error');
+    });
+
+    it.each(['CI', 'TESTING'])('only logs the failure and quits with %s set', async (name) => {
+      vi.stubEnv(name, '1');
+      mocks.initializeStore.mockRejectedValueOnce(diskError());
+      await runReady();
+      await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
+
+      expect(mocks.showMessageBox).not.toHaveBeenCalled();
+      const [entry, ...others] = messagesAt(spiesOf(log), 'error');
+      expect(entry).toContain('open its settings');
+      expect(entry).toContain('EACCES');
+      expect(others).toEqual([]);
+      expectNoSentinels(spiesOf(log));
+    });
+
+    it('logs the failure without a message or a second quit when the user has already quit', async () => {
+      mocks.initializeStore.mockImplementation(async () => {
+        closeStartupAdmission();
+        throw diskError();
+      });
+      await runReady();
+      await vi.waitFor(() => expect(log.error).toHaveBeenCalled());
+      for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+
+      expect(messagesAt(spiesOf(log), 'error')).toEqual([
+        expect.stringContaining('open its settings'),
+      ]);
+      expectNoSentinels(spiesOf(log));
+      expect(mocks.showMessageBox).not.toHaveBeenCalled();
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+    });
+
+    it('does not quit again when the user quits while the message is open', async () => {
+      const answer = Promise.withResolvers<{ response: number }>();
+      mocks.showMessageBox.mockImplementation(() => answer.promise);
+      mocks.initializeStore.mockRejectedValueOnce(diskError());
+      await runReady();
+      await vi.waitFor(() => expect(mocks.showMessageBox).toHaveBeenCalledTimes(1));
+      closeStartupAdmission();
+      answer.resolve({ response: 0 });
+      for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+
+      expectExplained('open its settings');
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+    });
+
+    it('still quits when the message cannot be shown', async () => {
+      mocks.showMessageBox.mockRejectedValueOnce(makeSecretError());
+      mocks.initializeStore.mockRejectedValueOnce(diskError());
+      await runReady();
+      await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
+
+      expect(messagesAt(spiesOf(log), 'error')).toHaveLength(2);
+      expectNoSentinels(spiesOf(log), 2);
+    });
+
+    it('starts with default positions when the saved window position cannot be copied', async () => {
+      mocks.prepareAccountWindows.mockRejectedValueOnce(diskError());
+      await runReady();
+      await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
+
+      expect(mocks.createAccountWindow).toHaveBeenCalledTimes(1);
+      expect(mocks.runPhase).toHaveBeenCalledWith('ui', expect.anything());
+      expect(messagesAt(spiesOf(log), 'error')).toHaveLength(1);
+      expectNoSentinels(spiesOf(log));
+      expect(mocks.showMessageBox).not.toHaveBeenCalled();
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+    });
+
+    it('shows no message when the deferred phase fails', async () => {
+      mocks.runDeferredPhase.mockRejectedValueOnce(diskError());
+      await runReady();
+      await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
+      flushImmediate();
+      await vi.waitFor(() => expect(log.error).toHaveBeenCalled());
+      for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+
+      expect(mocks.showMessageBox).not.toHaveBeenCalled();
+      expect(mocks.app.quit).not.toHaveBeenCalled();
+    });
+
+    it('treats the first window as pending until it has been created', async () => {
+      const pending: boolean[] = [];
+      mocks.createAccountWindow.mockImplementation(() => {
+        pending.push(isFirstWindowPending());
+        return mocks.mainWindow;
+      });
+      await runReady();
+      await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
+
+      expect(pending).toEqual([true]);
+      expect(isFirstWindowPending()).toBe(false);
+    });
+  });
 
   describe('account-0-content-loaded', () => {
     const CHAT = 'https://mail.google.com/chat/u/0';
@@ -615,18 +855,6 @@ describe('registerAppReady characterization', () => {
     ]);
     expect(mocks.app.quit).not.toHaveBeenCalled();
     expectNoSentinels(spiesOf(log));
-  });
-
-  it('logs a store initialization failure and the fatal startup failure without their Errors', async () => {
-    mocks.initializeStore.mockRejectedValueOnce(makeSecretError());
-    await runReady();
-    await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
-
-    expect(messagesAt(spiesOf(log), 'error')).toEqual([
-      '[Main] Failed to initialize critical phase or store',
-      '[Main] Failed to initialize application',
-    ]);
-    expectNoSentinels(spiesOf(log), 2);
   });
 
   it('logs a deferred-phase failure carrying secrets as the fixed placeholder Error', async () => {
@@ -801,16 +1029,6 @@ describe('registerAppReady characterization', () => {
     expect(scheduledImmediates).toHaveLength(0);
   });
 
-  it('ends the startup when the account backend cannot be loaded', async () => {
-    mocks.prepareAccountBackend.mockRejectedValueOnce(makeSecretError());
-    await runReady();
-    await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
-
-    expect(mocks.getAccountWindowManager).not.toHaveBeenCalled();
-    expect(mocks.createAccountWindow).not.toHaveBeenCalled();
-    expect(messagesAt(spiesOf(log), 'error')).toEqual(['[Main] Failed to initialize application']);
-    expectNoSentinels(spiesOf(log));
-  });
   it.each([false, true])(
     'guards detached warming across callback/import boundary (started=%s)',
     async (started) => {

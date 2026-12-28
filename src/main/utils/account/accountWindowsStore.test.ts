@@ -251,6 +251,29 @@ describe('accountWindowsStore migration', () => {
     expect(stored[1]).toEqual(valid(3, 4, 520, 620));
   });
 
+  it('leaves the legacy value for the next launch when the copy cannot be written', async () => {
+    h.store['window'] = valid(5, 6);
+    vi.mocked(configSet).mockImplementationOnce(() => {
+      throw new Error('disk full');
+    });
+    await expect(migrateLegacyWindowToAccountZero()).rejects.toThrow('disk full');
+
+    // Saving account 0 now would make the next launch skip the copy.
+    const win = fakeWindow();
+    watchAccountWindow(asWindow(win), asAccountIndex(0));
+    win.emit('close');
+    await persistAccountWindowState(asAccountIndex(2), valid(1, 2));
+    await flushAccountWindowsWrites();
+    expect(readAccountWindowState(asAccountIndex(0))).toBeNull();
+    expect(readAccountWindowState(asAccountIndex(2))).toEqual(valid(1, 2));
+    expect(h.store['window']).toEqual(valid(5, 6));
+
+    await migrateLegacyWindowToAccountZero();
+    expect(readAccountWindowState(asAccountIndex(0))).toEqual(valid(5, 6));
+    await persistAccountWindowState(asAccountIndex(0), valid(9, 9));
+    expect(readAccountWindowState(asAccountIndex(0))).toEqual(valid(9, 9));
+  });
+
   it('does not write when the legacy window value is also unusable', async () => {
     h.store['window'] = { bounds: { x: 1, y: 1, width: 0, height: 10 }, isMaximized: false };
     await migrateLegacyWindowToAccountZero();

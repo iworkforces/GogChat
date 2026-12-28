@@ -21,6 +21,7 @@ import {
   getWindowForAccount,
 } from '../utils/account/accountWindowManager.js';
 import { registerGlobalCleanups } from './registerGlobalCleanups.js';
+import { endFailedStartup } from './startupFailure.js';
 import { initializeStore } from '../config.js';
 import { prepareAccountWindows } from '../utils/account/accountWindowPersistenceBridge.js';
 import {
@@ -33,7 +34,10 @@ import { getWindowDefaults } from '../utils/platform/windowUtils.js';
 import { createTrackedInterval } from '../utils/lifecycle/resourceCleanup.js';
 import environment from '../../environment.js';
 import { runPhase } from '../utils/lifecycle/featureRunner.js';
-import { isStartupAdmissionOpen } from '../utils/lifecycle/startupAdmission.js';
+import {
+  isStartupAdmissionOpen,
+  setFirstWindowPending,
+} from '../utils/lifecycle/startupAdmission.js';
 import type { FeatureContext, FeatureCallbacks } from '../utils/lifecycle/featureConfigTypes.js';
 import { setSharedFeatureContext } from '../utils/lifecycle/featureContextStore.js';
 import type { WindowFactory } from '../../shared/types/window.js';
@@ -77,6 +81,19 @@ export function registerAppReady(options: AppReadyOptions): void {
   context.callbacks = callbacks;
   setSharedFeatureContext(context);
 
+  // The step in progress, in words that complete "GogChat could not …".
+  let step = 'load its security features';
+  // Parallel steps name themselves. Promise.all reports the first one that fails.
+  let failedParallelStep: string | undefined;
+  const inParallel = async (name: string, work: Promise<void>): Promise<void> => {
+    try {
+      await work;
+    } catch (error: unknown) {
+      failedParallelStep ??= name;
+      throw error;
+    }
+  };
+
   app
     .whenReady()
     .then(async () => {
@@ -96,40 +113,44 @@ export function registerAppReady(options: AppReadyOptions): void {
       if (!isStartupAdmissionOpen()) return;
       // - registerGlobalCleanups: pure registration (no app.on, no network, no SafeStorage)
       // - security phase (cert pinning + permissions): independent of the cleanup registry
-      await Promise.all([registerGlobalCleanups(), runPhase('security', context)]);
+      await Promise.all([
+        inParallel('prepare its shutdown', registerGlobalCleanups()),
+        inParallel('load its security features', runPhase('security', context)),
+      ]);
       if (!isStartupAdmissionOpen()) return;
 
       // ===== CRITICAL PHASE + STORE INIT (parallel) =====
       // initializeStore requires app.ready + SafeStorage but NOT cert pinning or userAgent.
       // The critical phase (userAgent override) is sync and independent of store init.
-      try {
-        await Promise.all([
-          runPhase('critical', context),
-          (async () => {
-            if (!isStartupAdmissionOpen()) return;
-            perfMonitor.mark('store-init-start');
-            try {
-              await initializeStore();
-            } finally {
-              if (isStartupAdmissionOpen()) {
-                perfMonitor.mark('store-init-end');
-              }
-            }
-          })(),
-        ]);
+      const openStore = async (): Promise<void> => {
         if (!isStartupAdmissionOpen()) return;
-      } catch (error: unknown) {
-        log.error('[Main] Failed to initialize critical phase or store');
-        throw error;
-      }
+        perfMonitor.mark('store-init-start');
+        try {
+          await initializeStore();
+        } finally {
+          if (isStartupAdmissionOpen()) {
+            perfMonitor.mark('store-init-end');
+          }
+        }
+      };
+      await Promise.all([
+        inParallel('load its basic features', runPhase('critical', context)),
+        inParallel('open its settings', openStore()),
+      ]);
+      if (!isStartupAdmissionOpen()) return;
 
       // Copy legacy `window` into account 0 before any account window exists.
       // Repeat calls are idempotent and do not run from a getter.
-      if (!isStartupAdmissionOpen()) return;
-      await prepareAccountWindows();
+      try {
+        await prepareAccountWindows();
+      } catch (error: unknown) {
+        // Not fatal: account 0 opens at its default size and the next launch copies again.
+        log.error('[Main] Failed to copy the saved window position:', sanitizeLogError(error));
+      }
       if (!isStartupAdmissionOpen()) return;
 
       // Loads the WebContentsView module only when app.useWebContentsView is on.
+      step = 'load its account windows';
       await prepareAccountBackend();
       if (!isStartupAdmissionOpen()) return;
 
@@ -141,6 +162,7 @@ export function registerAppReady(options: AppReadyOptions): void {
         holdWindows(accountWindowManager);
       }
 
+      step = 'open the first account window';
       // Preconnect on the network thread before BrowserWindow construction so
       // DNS + TCP + TLS handshake starts in parallel with renderer startup (~50-200 ms on cold).
       // Expanded set covers: chat app shell (mail.google.com), auth flow (accounts.google.com),
@@ -167,7 +189,9 @@ export function registerAppReady(options: AppReadyOptions): void {
 
       // Create account-0 window (primary window)
       if (!isStartupAdmissionOpen()) return;
+      setFirstWindowPending(true);
       createAccountWindow(environment.appUrl, asAccountIndex(0));
+      setFirstWindowPending(false);
       if (!isStartupAdmissionOpen()) return;
       accountWindowManager.markAsBootstrap(asAccountIndex(0));
       perfMonitor.mark('window-created');
@@ -199,6 +223,7 @@ export function registerAppReady(options: AppReadyOptions): void {
         log.warn('[Main] No account-0 WebContents');
       }
 
+      step = 'restore the other accounts';
       const { listRetainedAccountIndices } = await import('../utils/account/retainedAccounts.js');
       for (const index of listRetainedAccountIndices()) {
         if (!isStartupAdmissionOpen()) return;
@@ -214,6 +239,7 @@ export function registerAppReady(options: AppReadyOptions): void {
       // Before the UI phase, so that a link that launched the app can take focus afterwards.
       // No page event decides this: the live Chat page never paints while it is hidden.
       if (!isStartupAdmissionOpen()) return;
+      step = 'show its windows';
       if (areWindowsHeld()) {
         accountWindowManager.selectAccount(asAccountIndex(0));
       } else {
@@ -222,6 +248,7 @@ export function registerAppReady(options: AppReadyOptions): void {
       }
 
       // ===== UI PHASE =====
+      step = 'load its interface features';
       await runPhase('ui', context);
       if (!isStartupAdmissionOpen()) return;
       finishHiddenStartup();
@@ -268,10 +295,7 @@ export function registerAppReady(options: AppReadyOptions): void {
         });
       });
     })
-    .catch(() => {
-      log.error('[Main] Failed to initialize application');
-      app.quit();
-    });
+    .catch((error: unknown) => endFailedStartup(failedParallelStep ?? step, error));
 }
 
 const ERR_ABORTED = -3;

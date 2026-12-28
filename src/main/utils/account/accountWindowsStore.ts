@@ -57,6 +57,8 @@ let accountWindowsWriteQueue: Promise<void> = Promise.resolve();
 const watchedWindows = new Map<BrowserWindow, WatchedWindow>();
 /** Saved maximize or full screen of windows that a hidden launch has not shown yet. */
 const unshownStates = new WeakMap<BrowserWindow, AccountWindowState>();
+/** True after a failed copy of the legacy `window` value. */
+let legacyCopyPending = false;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -254,6 +256,8 @@ export function persistAccountWindowState(
   state: unknown
 ): Promise<void> {
   if (!isAccountWindowState(state)) return Promise.resolve();
+  // A saved account 0 would make the next launch skip the copy.
+  if (legacyCopyPending && accountIndex === 0) return Promise.resolve();
   const snapshot = copyState(state);
   return updateAccountWindows((current) => ({
     ...current,
@@ -272,16 +276,19 @@ export function deleteAccountWindowState(accountIndex: AccountIndex): Promise<vo
 /**
  * Copy the legacy `window` value onto account 0 when that entry is missing
  * or invalid. A valid account-0 entry is left untouched, including on repeat
- * calls. Does not run from a getter.
+ * calls. Does not run from a getter. After a failed write account 0 is not
+ * saved, so that the next launch copies the legacy value.
  */
-export function migrateLegacyWindowToAccountZero(): Promise<void> {
+export async function migrateLegacyWindowToAccountZero(): Promise<void> {
   const accountZero = asAccountIndex(0);
-  return updateAccountWindows((current) => {
+  legacyCopyPending = true;
+  await updateAccountWindows((current) => {
     if (isAccountWindowState(current[accountZero])) return current;
     const legacy = configGet('window');
     if (!isAccountWindowState(legacy)) return current;
     return { ...current, [accountZero]: copyState(legacy) };
   });
+  legacyCopyPending = false;
 }
 
 interface WorkArea {
@@ -502,6 +509,7 @@ export async function resetAccountWindowsStoreForTests(): Promise<void> {
   detachAllAccountWindowListeners();
   await accountWindowsWriteQueue;
   accountWindowsWriteQueue = Promise.resolve();
+  legacyCopyPending = false;
 }
 
 /**

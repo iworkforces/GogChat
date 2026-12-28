@@ -7,6 +7,7 @@ This directory is the canonical home for app startup/shutdown sequencing and bui
 ## Files
 
 - `registerAppReady.ts` - owns `app.whenReady()` sequencing (phases, store, `prepareAccountBackend`, account-0, finalizer arming, retained accounts, window reveal, deferred schedule).
+- `startupFailure.ts` - `endFailedStartup(step, error)`: one log entry and one native message with the failed step, error class and code, then `app.quit()`. Statically imported, because a startup that cannot read a chunk could not load it lazily.
 - `registerShutdown.ts` - async shutdown path before `app.exit()`.
 - `registerGlobalCleanups.ts` - lazy `import()` of cleanup owners (one leftover `require()` for session maintenance; avoid startup import cycles).
 - `singletonDestroyers.ts` / `shutdownDiagnostics.ts` - ordered teardown helpers used by shutdown. About/Update destroyers and shutdown diagnostics are **dynamic-imported** (keep aurora HTML and diagnostic log strings out of the main entry); then perf/IPC/icon singletons.
@@ -30,6 +31,14 @@ This directory is the canonical home for app startup/shutdown sequencing and bui
 3. Reveal after the retained accounts exist and before UI, so a link that launched the app can take focus afterwards: secondaries with `showInactive()`, then `focusAccount(0)`. With `app.startHidden` or `--hidden`, `holdWindows()` runs before account-0 is created and startup only calls `selectAccount(0)`; `dockActivate.ts` or `singleInstance.ts` reveals the windows later. `finishHiddenStartup()` follows the UI phase, because macOS can send `activate` for the launch itself.
 4. UI after account manager/window state exists.
 5. Deferred after first-window work.
+
+A step that throws before the deferred phase ends the startup:
+
+- Name each step in `registerAppReady.ts` in words that complete "GogChat could not …": assign `step`, or wrap parallel work in `inParallel()`.
+- With `CI` or `TESTING` set there is no message, only the log entry, so automated runs end by themselves. After a quit during startup there is neither a message nor a second `app.quit()`.
+- Never log or show the error's message, stack or path. `describeError()` lets through only a class and a code that look like names.
+- `setFirstWindowPending()` brackets the creation of account 0's window. A failed window is destroyed, and without the bracket `window-all-closed` would quit before the message.
+- Not fatal: a failed `prepareAccountWindows()` (account 0 opens at its default size), a retained account that cannot be restored, and the deferred phase.
 
 Keep the phase boundary meaningful. If a feature can wait, keep it deferred.
 
