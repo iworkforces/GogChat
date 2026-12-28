@@ -27,6 +27,7 @@ import {
   closeElectronApp,
   ELECTRON_FIRST_WINDOW_TIMEOUT_MS,
   expect,
+  launchArgs,
   launchElectronAppWithWindow,
   test,
   wrapEvaluateWithGcRetry,
@@ -105,8 +106,7 @@ async function launchHidden(
     cwd: projectRoot,
     // The WebContentsView case is a login launch. The other one uses the preference.
     args: [
-      projectRoot,
-      `--user-data-dir=${profileDir}`,
+      ...launchArgs(projectRoot, profileDir),
       ...(backend === 'web-contents-view' ? ['--hidden'] : []),
     ],
     env: launchEnv() as Record<string, string>,
@@ -119,7 +119,7 @@ async function launchHidden(
 /** Start the app a second time with the same profile. It hands over to the first and exits. */
 async function launchAgain(profileDir: string): Promise<void> {
   const binary = createRequire(import.meta.url)('electron') as string;
-  const second = spawn(binary, [projectRoot, `--user-data-dir=${profileDir}`], {
+  const second = spawn(binary, launchArgs(projectRoot, profileDir), {
     cwd: projectRoot,
     env: launchEnv(),
     stdio: 'ignore',
