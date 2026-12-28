@@ -299,6 +299,8 @@ export class MockApp extends EventEmitter {
 
   isPackaged = false;
 
+  isInApplicationsFolder = vi.fn(() => true);
+
   requestSingleInstanceLock(): boolean {
     return true;
   }

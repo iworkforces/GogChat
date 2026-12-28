@@ -14,17 +14,15 @@ import { openExternal } from '../security/shellWrapper.js';
 
 /**
  * Enforce macOS app location
- * Ensures the app is running from /Applications on macOS
+ * Ensures the app is running from an Applications folder, as macOS itself judges it.
+ * A mounted disk image, Downloads and a translocated path are refused.
  */
 export function enforceMacOSAppLocation(): void {
   if (app.isPackaged === false) {
     return;
   }
 
-  const appPath = app.getAppPath();
-  const isInApplications = appPath.startsWith('/Applications/');
-
-  if (!isInApplications) {
+  if (!app.isInApplicationsFolder()) {
     const message = 'This app needs to be in your Applications folder to work correctly.';
 
     // Show dialog in renderer if available, otherwise log

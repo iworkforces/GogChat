@@ -8,7 +8,7 @@ This directory owns platform integration: dock/app badges, native notifications 
 
 - Public product remains macOS with dual packaging arches (`arm64` and `x64` separate DMGs). Guarded Windows release-engineering/runtime preparation may live here when capability-gated and explicitly not documented as public support.
 - Capability gates live in `platformDetection.ts` (`SUPPORTED_PLATFORM_NAMES`, overlay/dock/tray/autolaunch flags). Feature specs use `platforms: [SUPPORTED_PLATFORM_NAMES.macOS]` for `openAtLogin` and `enforceMacOSAppLocation`.
-- `platformHelpers.enforceMacOSAppLocation()` is the deferred feature body (not under `features/`). Packaged apps not under `/Applications/` call `app.quit()`.
+- `platformHelpers.enforceMacOSAppLocation()` is the deferred feature body (not under `features/`). Packaged apps for which `app.isInApplicationsFolder()` is false (mounted disk image, Downloads, translocated path) show a message and call `app.quit()`; `/Applications`, `~/Applications` and Applications folders on other volumes are accepted. It keeps no path list and never moves the app.
 - Dock badge sum is `app.setBadgeCount`, capped at `BADGE.DISPLAY_MAX` (99). Unread presentation does not construct a `Tray` or call `setImage`.
 - `nativeNotification.ts` owns Electron `Notification` show, tag de-dupe, auto-dismiss, subtitle/groupId options, and bridge vs unread-delta source marking.
 - `notificationFocus.ts` resolves click focus via IPC sender → `IAccountWindowManager.focusAccount` (BW + WCV).
