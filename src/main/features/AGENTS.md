@@ -48,6 +48,7 @@ Security phase features (no deps): `reportExceptions` (hands `errorHandler.ts` t
 - `menuActionRegistry.ts` is the allowed decoupling point between features and menus.
 - Features such as `aboutPanel`, `checkForUpdates` (`appUpdates`), `openAtLogin`, `externalLinks`, and `deepLinkHandler` self-register menu actions at module load time.
 - Consumers retrieve actions with `getMenuAction()` rather than importing feature modules directly.
+- A Preferences click writes its setting through `trySave` / `saveSwitch` in `appMenu.ts`, before it changes anything live. An exception in a menu click ends the app, so a failed write is logged by the setting's name and the menu is rebuilt from what is stored. `openAtLogin` logs a login item that cannot be read or changed at startup and carries on.
 
 ## Notifications
 

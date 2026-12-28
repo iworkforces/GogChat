@@ -214,6 +214,11 @@ import store from '../config';
 import { IPC_CHANNELS } from '../../shared/constants';
 import { openNewGitHubIssue } from '../utils/platform/platformHelpers';
 import { showNotificationSettingsDialog } from '../utils/security/notificationAccess';
+import { promptAccountLabel } from '../utils/platform/accountLabelDialog.js';
+import {
+  clearStoredAccountLabels,
+  setStoredAccountLabel,
+} from '../utils/platform/accountLabelStore.js';
 import { asAccountIndex } from '../../shared/types/branded.js';
 import { asType } from '../../shared/typeUtils.js';
 import {
@@ -986,6 +991,293 @@ describe('appMenu', () => {
       window.isDestroyed.mockReturnValue(true);
       refresh?.();
       expect(vi.mocked(Menu.setApplicationMenu)).toHaveBeenCalledTimes(builds + 1);
+    });
+  });
+
+  describe('settings that cannot be saved', () => {
+    type Item = MenuItemConstructorOptions;
+
+    const SECRET = 'ENOSPC: Payroll https://secret.example';
+    const SWITCHES = [
+      ['Auto check for Updates', 'app.autoCheckForUpdates'],
+      ['Start Hidden', 'app.startHidden'],
+      ['Hide Menu Bar', 'app.hideMenuBar'],
+      ['Disable Spell Checker', 'app.disableSpellChecker'],
+      ['Notify on Unread Badge Increase', 'app.unreadDeltaNotifications'],
+    ] as const;
+
+    let window: FakeWindow;
+    /** What the window does right now, as opposed to what is stored. */
+    let live: { menuBar: boolean; autoHide: boolean; spellChecker: boolean };
+    let loginItem: { on: boolean };
+    const defaults = { ...configValues };
+
+    function preference(label: string): Item {
+      const template = vi.mocked(Menu.buildFromTemplate).mock.calls.at(-1)?.[0] as Item[];
+      const items = template.find((item) => item.label === 'Preferences')?.submenu as Item[];
+      const found = items.find((item) => item.label === label);
+      if (!found) throw new Error(`Missing ${label}`);
+      return found;
+    }
+
+    function labelItem(label: string): Item {
+      const items = preference('Account Labels').submenu as Item[];
+      const found = items.find((item) => item.label === label);
+      if (!found) throw new Error(`Missing ${label}`);
+      return found;
+    }
+
+    function click(item: Item): void {
+      // Electron flips the check mark before it calls the handler.
+      (item.click as (menuItem: object) => void)({ checked: !item.checked });
+    }
+
+    /** Resolves with the next menu that the app installs. */
+    function nextMenu(): Promise<void> {
+      const rebuilt = Promise.withResolvers<void>();
+      vi.mocked(Menu.setApplicationMenu).mockImplementationOnce(() => {
+        rebuilt.resolve();
+      });
+      return rebuilt.promise;
+    }
+
+    function expectLogged(setting: string): void {
+      const logged = vi.mocked(log.error).mock.calls;
+      expect(logged.map(([message]) => String(message))).toEqual([
+        expect.stringContaining(setting),
+      ]);
+      expect(logged[0]?.[1]).toMatchObject({ message: '[redacted]' });
+      expect(JSON.stringify(logged)).not.toMatch(/Payroll|secret|ENOSPC/);
+    }
+
+    function failWrites(): void {
+      vi.mocked(store.set).mockImplementation(() => {
+        throw new Error(SECRET);
+      });
+    }
+
+    beforeEach(() => {
+      Object.assign(configValues, defaults);
+      vi.mocked(store.set).mockImplementation(((key: string, value: unknown) => {
+        configValues[key] = value;
+      }) as typeof store.set);
+
+      live = { menuBar: true, autoHide: false, spellChecker: true };
+      window = makeFakeWindow();
+      window.setMenuBarVisibility.mockImplementation((visible: boolean) => {
+        live.menuBar = visible;
+      });
+      window.setAutoHideMenuBar.mockImplementation((hide: boolean) => {
+        live.autoHide = hide;
+      });
+      window.webContents.session.setSpellCheckerEnabled.mockImplementation((enabled: boolean) => {
+        live.spellChecker = enabled;
+      });
+
+      loginItem = { on: false };
+      mockAutoLaunchInstance.enable.mockReset().mockImplementation(async () => {
+        loginItem.on = true;
+      });
+      mockAutoLaunchInstance.disable.mockReset().mockImplementation(async () => {
+        loginItem.on = false;
+      });
+    });
+
+    afterEach(() => {
+      Object.assign(configValues, defaults);
+      vi.mocked(store.set).mockReset();
+      vi.mocked(setStoredAccountLabel).mockReset();
+      vi.mocked(clearStoredAccountLabels).mockReset();
+      vi.mocked(promptAccountLabel).mockReset().mockResolvedValue(null);
+    });
+
+    it.each(SWITCHES)('saves one click on %s without a rebuild', (label, setting) => {
+      appMenu(asType<BrowserWindow>(window));
+      const stored = configValues[setting];
+
+      click(preference(label));
+
+      expect(configValues[setting]).toBe(!stored);
+      expect(store.set).toHaveBeenCalledOnce();
+      expect(Menu.setApplicationMenu).toHaveBeenCalledOnce();
+      expect(log.error).not.toHaveBeenCalled();
+    });
+
+    it.each(SWITCHES)('shows the stored value of %s after a failed write', (label, setting) => {
+      appMenu(asType<BrowserWindow>(window));
+      const stored = configValues[setting];
+      failWrites();
+
+      expect(() => click(preference(label))).not.toThrow();
+
+      expect(Menu.setApplicationMenu).toHaveBeenCalledTimes(2);
+      expect(preference(label).checked).toBe(stored);
+      expectLogged(setting);
+    });
+
+    it.each([false, true])(
+      'applies the menu bar and the spell checker with the click (stored: %s)',
+      (stored) => {
+        configValues['app.hideMenuBar'] = stored;
+        configValues['app.disableSpellChecker'] = stored;
+        appMenu(asType<BrowserWindow>(window));
+
+        click(preference('Hide Menu Bar'));
+        click(preference('Disable Spell Checker'));
+
+        expect(live).toEqual({ menuBar: stored, autoHide: !stored, spellChecker: stored });
+      }
+    );
+
+    it.each([false, true])(
+      'leaves the menu bar and the spell checker as stored after a failed write (stored: %s)',
+      (stored) => {
+        configValues['app.hideMenuBar'] = stored;
+        configValues['app.disableSpellChecker'] = stored;
+        live = { menuBar: !stored, autoHide: stored, spellChecker: !stored };
+        appMenu(asType<BrowserWindow>(window));
+        failWrites();
+
+        expect(() => click(preference('Hide Menu Bar'))).not.toThrow();
+        expect(() => click(preference('Disable Spell Checker'))).not.toThrow();
+
+        expect(live).toEqual({ menuBar: !stored, autoHide: stored, spellChecker: !stored });
+      }
+    );
+
+    describe('login item', () => {
+      const SETTING = 'app.autoLaunchAtLogin';
+      const LABEL = 'Auto Launch at Login';
+
+      function expectEverywhere(on: boolean): void {
+        expect({
+          loginItem: loginItem.on,
+          stored: configValues[SETTING],
+          checked: preference(LABEL).checked,
+        }).toEqual({ loginItem: on, stored: on, checked: on });
+      }
+
+      it.each([false, true])('switches with one click (stored: %s)', async (stored) => {
+        configValues[SETTING] = stored;
+        loginItem.on = stored;
+        appMenu(asType<BrowserWindow>(window));
+
+        click(preference(LABEL));
+        const change = stored ? mockAutoLaunchInstance.disable : mockAutoLaunchInstance.enable;
+        await change.mock.results[0]?.value;
+
+        expect(loginItem.on).toBe(!stored);
+        expect(configValues[SETTING]).toBe(!stored);
+        expect(Menu.setApplicationMenu).toHaveBeenCalledOnce();
+        expect(log.error).not.toHaveBeenCalled();
+      });
+
+      it.each([false, true])(
+        'agrees with the setting after a failed write (%s)',
+        async (stored) => {
+          configValues[SETTING] = stored;
+          loginItem.on = stored;
+          appMenu(asType<BrowserWindow>(window));
+          failWrites();
+          const rebuilt = nextMenu();
+
+          click(preference(LABEL));
+          await rebuilt;
+
+          expectEverywhere(stored);
+          expectLogged(SETTING);
+        }
+      );
+
+      it('takes back a login item that was only half created', async () => {
+        appMenu(asType<BrowserWindow>(window));
+        mockAutoLaunchInstance.enable.mockImplementation(async () => {
+          loginItem.on = true;
+          throw new Error(SECRET);
+        });
+        const rebuilt = nextMenu();
+
+        click(preference(LABEL));
+        await rebuilt;
+
+        expectEverywhere(false);
+        expectLogged(SETTING);
+      });
+
+      it('stays on when it cannot be removed', async () => {
+        configValues[SETTING] = true;
+        loginItem.on = true;
+        appMenu(asType<BrowserWindow>(window));
+        mockAutoLaunchInstance.disable.mockRejectedValue(new Error(SECRET));
+        const rebuilt = nextMenu();
+
+        click(preference(LABEL));
+        await rebuilt;
+
+        expectEverywhere(true);
+        expectLogged(SETTING);
+      });
+
+      it('keeps the stored value when neither the change nor its cleanup works', async () => {
+        appMenu(asType<BrowserWindow>(window));
+        mockAutoLaunchInstance.enable.mockRejectedValue(new Error(SECRET));
+        mockAutoLaunchInstance.disable.mockRejectedValue(new Error(SECRET));
+        const rebuilt = nextMenu();
+
+        click(preference(LABEL));
+        await rebuilt;
+
+        expectEverywhere(false);
+        expect(JSON.stringify(vi.mocked(log.error).mock.calls)).not.toContain('secret');
+      });
+    });
+
+    describe('account labels', () => {
+      it.each([
+        ['saves', false],
+        ['keeps the stored label after a failed save of', true],
+      ])('%s a label from the dialog', async (_label, fails) => {
+        vi.mocked(promptAccountLabel).mockResolvedValue('Payroll');
+        if (fails) {
+          vi.mocked(setStoredAccountLabel).mockImplementation(() => {
+            throw new Error(SECRET);
+          });
+        }
+        appMenu(asType<BrowserWindow>(window));
+        const rebuilt = nextMenu();
+
+        click(labelItem('Account 1: Work…'));
+        await rebuilt;
+
+        expect(setStoredAccountLabel).toHaveBeenCalledExactlyOnceWith(0, 'Payroll');
+        expect(labelItem('Account 1: Work…')).toBeDefined();
+        expect(Menu.setApplicationMenu).toHaveBeenCalledTimes(2);
+        if (fails) expectLogged('app.accountLabels');
+        else expect(log.error).not.toHaveBeenCalled();
+      });
+
+      it('clears all labels', () => {
+        appMenu(asType<BrowserWindow>(window));
+
+        click(labelItem('Clear All Labels'));
+
+        expect(clearStoredAccountLabels).toHaveBeenCalledOnce();
+        expect(Menu.setApplicationMenu).toHaveBeenCalledTimes(2);
+        expect(log.error).not.toHaveBeenCalled();
+      });
+
+      it('keeps the stored labels when they cannot be cleared', () => {
+        vi.mocked(clearStoredAccountLabels).mockImplementation(() => {
+          throw new Error(SECRET);
+        });
+        appMenu(asType<BrowserWindow>(window));
+
+        expect(() => click(labelItem('Clear All Labels'))).not.toThrow();
+
+        expect(Menu.setApplicationMenu).toHaveBeenCalledTimes(2);
+        expect(labelItem('Clear All Labels').enabled).toBe(true);
+        expectLogged('app.accountLabels');
+      });
     });
   });
 });

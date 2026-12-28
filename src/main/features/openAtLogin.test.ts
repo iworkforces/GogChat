@@ -18,6 +18,10 @@ vi.mock('electron', () => ({
   BrowserWindow: vi.fn(),
 }));
 
+vi.mock('electron-log', () => ({
+  default: { error: vi.fn() },
+}));
+
 vi.mock('auto-launch', () => ({
   default: vi.fn().mockImplementation(function () {
     return {
@@ -50,6 +54,7 @@ vi.mock('../utils/platform/platformDetection.js', () => ({
 import openAtLogin, { autoLaunch } from './openAtLogin';
 import store, { isSessionOnlyStore } from '../config';
 import { app } from 'electron';
+import log from 'electron-log';
 import AutoLaunch from 'auto-launch';
 
 describe('openAtLogin', () => {
@@ -116,4 +121,64 @@ describe('openAtLogin', () => {
       expect(loginItem.disable).not.toHaveBeenCalled();
     }
   );
+
+  describe('login item at startup', () => {
+    function useLoginItem(calls: Partial<Record<'enable' | 'disable' | 'isEnabled', unknown>>) {
+      const loginItem = {
+        enable: vi.fn().mockResolvedValue(undefined),
+        disable: vi.fn().mockResolvedValue(undefined),
+        isEnabled: vi.fn().mockResolvedValue(false),
+        ...calls,
+      };
+      Object.assign(autoLaunch(), loginItem);
+      return loginItem;
+    }
+
+    it('removes the login item when the setting is off', () => {
+      const loginItem = useLoginItem({});
+      vi.mocked(store.get).mockReturnValue(false);
+
+      openAtLogin();
+
+      expect(loginItem.disable).toHaveBeenCalledOnce();
+      expect(loginItem.isEnabled).not.toHaveBeenCalled();
+      expect(loginItem.enable).not.toHaveBeenCalled();
+      expect(log.error).not.toHaveBeenCalled();
+    });
+
+    it('leaves an existing login item alone when the setting is on', async () => {
+      const isEnabled = vi.fn().mockResolvedValue(true);
+      const loginItem = useLoginItem({ isEnabled });
+      vi.mocked(store.get).mockReturnValue(true);
+
+      openAtLogin();
+      await isEnabled.mock.results[0]?.value;
+
+      expect(loginItem.enable).not.toHaveBeenCalled();
+      expect(loginItem.disable).not.toHaveBeenCalled();
+      expect(log.error).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['isEnabled', true],
+      ['enable', true],
+      ['disable', false],
+    ] as const)('logs a rejected %s() and carries on', async (call, stored) => {
+      const rejected = vi.fn().mockRejectedValue(new Error('EACCES /Users/someone'));
+      useLoginItem({ [call]: rejected });
+      vi.mocked(store.get).mockReturnValue(stored);
+      const logged = Promise.withResolvers<unknown[]>();
+      vi.mocked(log.error).mockImplementationOnce((...entry: unknown[]) => {
+        logged.resolve(entry);
+      });
+
+      expect(() => openAtLogin()).not.toThrow();
+
+      expect(await logged.promise).toEqual([
+        expect.stringContaining('app.autoLaunchAtLogin'),
+        expect.objectContaining({ message: '[redacted]' }),
+      ]);
+      expect(rejected).toHaveBeenCalledOnce();
+    });
+  });
 });

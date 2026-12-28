@@ -102,6 +102,21 @@ describe('promptAccountLabel', () => {
     expect(close).toHaveBeenCalled();
   });
 
+  it('keeps the label out of the log when the dialog cannot load', async () => {
+    // Electron names the whole data: URL, and with it the label, in the error of a failed load.
+    loadURL.mockImplementationOnce((url: string) =>
+      Promise.reject(new Error(`ERR_FAILED (-2) loading '${url}'`))
+    );
+    const { default: log } = await import('electron-log');
+    const { promptAccountLabel } = await import('./accountLabelDialog.js');
+
+    expect(await promptAccountLabel({} as Electron.BrowserWindow, 0, 'Payroll')).toBeNull();
+
+    const logged = vi.mocked(log.error).mock.calls.flat();
+    expect(logged).toHaveLength(2);
+    expect(logged.map(String).join()).not.toContain('Payroll');
+  });
+
   it('skips show/close when window already destroyed', async () => {
     isDestroyed.mockReturnValue(true);
     executeJavaScript.mockResolvedValue('Ok');
