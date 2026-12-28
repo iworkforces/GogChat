@@ -76,7 +76,7 @@ describe('readKeyFile', () => {
 
     expect(readKeyFile(keyFile, true)).toEqual({ status: 'unavailable' });
     expect(log.warn).toHaveBeenCalledWith(
-      '[EncryptionKey] The key file cannot be read:',
+      '[EncryptionKey] encryption-key.enc cannot be read:',
       expect.objectContaining({ code: 'EACCES' })
     );
   });

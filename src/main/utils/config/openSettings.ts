@@ -15,7 +15,7 @@
  *
  * The keys to try are the stored key and the derived key. "Set aside" means
  * renamed in the same folder. A settings file that cannot be read at all also
- * leads to the temporary store.
+ * leads to the temporary store. An interrupted migration is settled first.
  *
  * @module openSettings
  */
@@ -35,70 +35,70 @@ import {
   isKeychainAvailable,
   readKeyFile,
 } from '../security/encryptionKey.js';
-import { recoverRekey, rekeyConfigStore } from './rekeyConfigStore.js';
-
-const SETTINGS_FILE = 'config.json';
+import {
+  exists,
+  openUnlessRejected,
+  recoverRekey,
+  rekeyConfigStore,
+  setAside,
+  SETTINGS_FILE,
+  STAGED_KEY_FILE,
+} from './rekeyConfigStore.js';
 
 /** Opens the settings of a folder. Must throw, and change nothing, when the key does not fit. */
 type OpenStore = (directory: string, encryptionKey: string) => Store<StoreType>;
 
 export interface OpenedSettings {
   store: Store<StoreType>;
-  /** The saved settings could not be read. Changes to `store` end with this session. */
+  /** The saved settings could not be opened in place. Changes to `store` end with this session. */
   sessionOnly: boolean;
 }
 
-/** True when the file was read but this key or the schema rejects its contents. */
-function isRejected(error: unknown): boolean {
-  return (
-    error instanceof SyntaxError ||
-    // conf does not export this error class.
-    (error instanceof Error && error.message.startsWith('Config schema violation'))
-  );
-}
+/** `store` is null when the files must stay as they are. `saved` is what could still be read. */
+type Outcome = { store: Store<StoreType> } | { store: null; saved?: StoreType | undefined };
 
 function openWithAny(open: OpenStore, directory: string, keys: string[]): Store<StoreType> | null {
   for (const key of keys) {
-    try {
-      return open(directory, key);
-    } catch (error: unknown) {
-      if (!isRejected(error)) throw error;
-    }
+    const store = openUnlessRejected(() => open(directory, key));
+    if (store) return store;
   }
   return null;
 }
 
-function setAside(file: string): void {
-  const aside = `${file}.damaged-${Date.now()}`;
-  fs.renameSync(file, aside);
-  log.warn(`[Config] Set ${path.basename(file)} aside as ${path.basename(aside)}`);
-}
-
-function migrate(store: Store<StoreType>): Store<StoreType> {
+function migrate(open: OpenStore, directory: string, legacy: Store<StoreType>): Outcome {
+  const saved = legacy.store;
   try {
-    return rekeyConfigStore(store) ?? store;
+    return { store: rekeyConfigStore(legacy) ?? legacy };
   } catch (error: unknown) {
     log.error('[Config] Migration failed, continuing with legacy key:', error);
-    return store;
+    // Opening a file that was not restored would create defaults in its place.
+    const isRestored = exists(path.join(directory, SETTINGS_FILE));
+    const store = isRestored ? openWithAny(open, directory, [deriveLegacyKey()]) : null;
+    return store ? { store } : { store: null, saved };
   }
 }
 
-/** Returns null when the saved settings may be fine but cannot be read right now. */
-function openSavedSettings(open: OpenStore): Store<StoreType> | null {
-  recoverRekey();
-
+function openSavedSettings(open: OpenStore): Outcome {
   const directory = app.getPath('userData');
   const settingsFile = path.join(directory, SETTINGS_FILE);
   const keyPath = path.join(directory, ENCRYPTION_KEY_FILE);
-  const keychainAvailable = isKeychainAvailable();
-  const keyFile = readKeyFile(keyPath, keychainAvailable);
   const derivedKey = deriveLegacyKey();
-  const hasSettings = fs.statSync(settingsFile, { throwIfNoEntry: false }) !== undefined;
+  const keychainAvailable = isKeychainAvailable();
+  const recovery = recoverRekey(directory, {
+    live: readKeyFile(keyPath, keychainAvailable),
+    staged: readKeyFile(path.join(directory, STAGED_KEY_FILE), keychainAvailable),
+    derived: derivedKey,
+  });
+  if (!recovery.settled) return { store: null, saved: recovery.saved };
 
+  const keyFile = recovery.live;
+  const hasSettings = exists(settingsFile);
   if (hasSettings) {
     const keys = keyFile.status === 'valid' ? [keyFile.key, derivedKey] : [derivedKey];
     const store = openWithAny(open, directory, keys);
-    if (store && keyFile.status === 'missing' && keychainAvailable) return migrate(store);
+    if (store && keyFile.status === 'missing' && keychainAvailable) {
+      return migrate(open, directory, store);
+    }
     if (store && keyFile.status === 'damaged') {
       try {
         setAside(keyPath);
@@ -106,36 +106,40 @@ function openSavedSettings(open: OpenStore): Store<StoreType> | null {
         log.warn('[Config] The damaged key file cannot be set aside:', error);
       }
     }
-    if (store) return store;
+    if (store) return { store };
     if (keyFile.status === 'missing' && !keychainAvailable) {
       log.warn(
         '[Config] The derived key does not open the settings and the Keychain is unavailable'
       );
-      return null;
+      return { store: null };
     }
   }
-  if (keyFile.status === 'unavailable') return null;
+  if (keyFile.status === 'unavailable') return { store: null };
 
   if (hasSettings) {
     log.warn('[Config] The settings are damaged: no key opens them or the schema rejects them');
     setAside(settingsFile);
   }
   if (keyFile.status === 'damaged') setAside(keyPath);
-  if (keyFile.status === 'valid') return open(directory, keyFile.key);
-  return open(directory, keychainAvailable ? createEncryptionKey() : derivedKey);
+  if (keyFile.status === 'valid') return { store: open(directory, keyFile.key) };
+  return { store: open(directory, keychainAvailable ? createEncryptionKey() : derivedKey) };
 }
 
 /** MUST be called AFTER app.whenReady(), see {@link isKeychainAvailable}. */
 export function openSettings(open: OpenStore): OpenedSettings {
+  let saved: StoreType | undefined;
   try {
-    const store = openSavedSettings(open);
-    if (store) return { store, sessionOnly: false };
+    const outcome = openSavedSettings(open);
+    if (outcome.store) return { store: outcome.store, sessionOnly: false };
+    saved = outcome.saved;
   } catch (error: unknown) {
     log.error('[Config] The settings cannot be opened:', error);
   }
   log.warn(
-    '[Config] Using default settings for this session only, the saved files stay as they are'
+    `[Config] Using ${saved ? 'a copy of the saved' : 'default'} settings for this session only, the saved files stay as they are`
   );
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gogchat-session-'));
-  return { store: open(directory, randomBytes(32).toString('hex')), sessionOnly: true };
+  const store = open(directory, randomBytes(32).toString('hex'));
+  if (saved) store.set(saved);
+  return { store, sessionOnly: true };
 }

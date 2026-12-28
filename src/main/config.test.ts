@@ -269,6 +269,7 @@ describe('initializeStore', () => {
     seedSettings(derivedKey(), { app: { startHidden: true } });
     const renames: string[] = [];
     h.beforeRename = (from, to) => {
+      if (from.endsWith('.tmp')) return;
       expect(existsSync(inProfile('config.rekey.json')) || renames.length > 1).toBe(true);
       renames.push(`${basename(from)} > ${basename(to ?? '')}`);
     };
@@ -286,7 +287,7 @@ describe('initializeStore', () => {
     seedSettings(derivedKey(), { app: { startHidden: true } });
     h.beforeWrite = (file) => {
       // The staged settings then hold something the new key does not open.
-      if (basename(file) === 'encryption-key.enc.new') {
+      if (basename(file) === 'encryption-key.enc.new.tmp') {
         writeFileSync(inProfile('config.rekey.json'), 'not settings');
       }
     };
@@ -342,8 +343,11 @@ describe('initializeStore', () => {
       if (basename(from) === 'config.json.bak') throw restoreError;
     };
 
-    await launch();
+    const failed = await launch();
 
+    expect(failed.isSessionOnlyStore()).toBe(true);
+    expect(failed.configGet('app.startHidden')).toBe(true);
+    rmSync(dirname(failed.getStore().path), { recursive: true });
     expect(existsSync(inProfile('config.json.bak'))).toBe(true);
     expect(existsSync(inProfile(KEY_FILE))).toBe(false);
     expect(existsSync(inProfile('encryption-key.enc.new'))).toBe(false);
@@ -355,6 +359,11 @@ describe('initializeStore', () => {
       '[Config] Migration failed, continuing with legacy key:',
       moveError
     );
+
+    h.beforeRename = null;
+    const restored = await launch();
+    expect(restored.isSessionOnlyStore()).toBe(false);
+    expect(restored.configGet('app.startHidden')).toBe(true);
   });
 });
 

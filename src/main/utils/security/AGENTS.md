@@ -9,7 +9,8 @@ This directory contains main-process security wrappers and SafeStorage-backed ki
 - TLS trust is Chromium’s. Do not reintroduce `app`/`session` `certificate-error` handlers without an explicit security plan. The security-phase unit test asserts zero `certificate-error` listeners after security features init.
 - Secure kill switches live in `secureFlags.ts` using SafeStorage at `<userData>/secure-flags.enc`; they are not electron-store config.
 - Active product kill switch: `disableCdpTelemetry` (consulted by CDP telemetry). Residual storage key `disableCertPinning` remains in the encrypted blob API for compatibility/tests but **no startup path reads it** after pinning removal.
-- `encryptionKey.ts` must be used only after `app.whenReady()`. `readKeyFile` tells a `damaged` key file (the Keychain works, the file does not) from an `unavailable` one (Keychain denied or file unreadable) and never changes the file. Only `openSettings.ts` acts on that difference.
+- `encryptionKey.ts` must be used only after `app.whenReady()`. `readKeyFile` tells a `damaged` key file (the Keychain works, the file does not) from an `unavailable` one (Keychain denied or file unreadable) and never changes the file. Only `openSettings.ts` and `rekeyConfigStore.ts` act on that difference.
+- Replace an encrypted file with `writeFileAtomic` (`atomicFile.ts`), so that a crash cannot leave half of it.
 - External navigation must pass through `src/shared/urlValidators.ts` and `shellWrapper.ts`.
 - Main code must never call `shell.openExternal()` directly.
 

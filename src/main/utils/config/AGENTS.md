@@ -9,7 +9,8 @@ This directory owns typed electron-store access and read-through caching for app
 - Shared config shape lives in `src/shared/types/config.ts`.
 - Main-process schema and defaults live in `configSchema.ts` (imported by `src/main/config.ts`).
 - The store singleton and the `configGet` / `configSet` accessors live in `src/main/config.ts`.
-- `openSettings.ts` picks the key that opens the saved settings. When none does, it decides between a new pair and a temporary store for this session. Its module comment holds the decision table; `rekeyConfigStore.ts` holds the one-time migration to the SafeStorage key.
+- `openSettings.ts` picks the key that opens the saved settings. When none does, it decides between a new pair and a temporary store for this session. Its module comment holds the decision table.
+- `rekeyConfigStore.ts` holds the one-time migration to the SafeStorage key and settles an interrupted one. Recovery decides by opening files with keys; `rekey.step` is only a hint. A new step must leave a state that `rekeyConfigStore.test.ts` ("a migration interrupted at any step") can start from, and a new side file belongs in `LEFTOVER_PATTERN`.
 - With a temporary store, `isSessionOnlyStore()` (`src/main/config.ts`) is true and every value is a default. Check it before a setting changes something outside the app, as `openAtLogin.ts` does for the login item.
 - Cache helpers here (`configCache.ts`) are for normal app config only.
 - SafeStorage-backed security flags live in `src/main/utils/security/secureFlags.ts`, not config.
