@@ -12,7 +12,7 @@ import { session, type Session } from 'electron';
 import log from 'electron-log';
 import { configGet } from '../../config.js';
 import { cancelTrackedInterval, createTrackedInterval } from '../lifecycle/resourceCleanup.js';
-import { toErrorMessage } from '../lifecycle/errorUtils.js';
+import { sanitizeLogError } from '../../../shared/logSanitizer.js';
 import { asType } from '../../../shared/typeUtils.js';
 import type { IAccountWindowManager } from '../../../shared/types/window.js';
 import type { AccountIndex } from '../../../shared/types/branded.js';
@@ -101,8 +101,9 @@ function isConservativeMode(): boolean {
   try {
     return configGet('app.sessionMaintenanceMode') === 'conservative';
   } catch (error: unknown) {
-    log.debug(
-      `[AccountSessionMaintenance] maintenance mode unreadable, using default: ${toErrorMessage(error)}`
+    log.warn(
+      '[AccountSessionMaintenance] Maintenance mode unreadable, using default:',
+      sanitizeLogError(error)
     );
     return false;
   }
@@ -120,7 +121,8 @@ async function runStep(
     log.debug(`[AccountSessionMaintenance] Cleared ${step.name} for idle account ${accountIndex}`);
   } catch (error: unknown) {
     log.warn(
-      `[AccountSessionMaintenance] Clearing ${step.name} failed for account ${accountIndex}: ${toErrorMessage(error)}`
+      `[AccountSessionMaintenance] Clearing ${step.name} failed for account ${accountIndex}:`,
+      sanitizeLogError(error)
     );
   }
 }

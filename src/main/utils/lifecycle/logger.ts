@@ -90,7 +90,7 @@ export const logger = {
 };
 
 /**
- * Configure log levels based on environment
+ * Set the log levels of this launch. The only place that changes a transport.
  */
 export function configureLogging(isDev: boolean): void {
   if (isDev) {

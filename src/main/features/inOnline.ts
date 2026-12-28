@@ -137,7 +137,7 @@ const probeOnline = async (
     const settlement: ProbeSettlement = deadlineElapsed
       ? { outcome: 'timeout' }
       : { outcome: 'network-error' };
-    log.debug(`[Connectivity] Probe failed: ${settlement.outcome}`);
+    log.warn(`[Connectivity] Probe failed: ${settlement.outcome}`);
     return settlement;
   } finally {
     clearTimeout(timeoutId);

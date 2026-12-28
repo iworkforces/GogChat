@@ -1,5 +1,6 @@
 import type { BrowserWindow } from 'electron';
 import { app } from 'electron';
+import { configureLogging } from './utils/lifecycle/logger.js';
 import { perfMonitor } from './utils/lifecycle/performanceMonitor.js';
 
 import { enforceSingleInstance } from './features/singleInstance.js';
@@ -16,6 +17,9 @@ import {
   restoreParkedAccounts,
   setDockActivateMainWindowGetter,
 } from './dockActivate.js';
+
+// Before anything else logs: an installed app keeps debug messages out of main.log.
+configureLogging(!app.isPackaged);
 
 // Cap V8 heap per renderer (default 512MB, conservative for Google Chat SPA).
 // Must be set before app.ready per Electron docs. Replaces the previous anti-throttle

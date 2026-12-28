@@ -574,6 +574,10 @@ describe('inOnline feature', () => {
         attemptId: 'down-1',
         outcome: 'network-error',
       });
+      const { default: log } = await import('electron-log');
+      expect(log.warn).toHaveBeenCalledExactlyOnceWith(
+        '[Connectivity] Probe failed: network-error'
+      );
       electronMock.net.reset();
     });
 
@@ -998,6 +1002,8 @@ describe('inOnline feature', () => {
       });
       await vi.advanceTimersByTimeAsync(PROBE_DEADLINE_MS * 2);
       expect(event.reply).toHaveBeenCalledTimes(1);
+      const { default: log } = await import('electron-log');
+      expect(log.warn).toHaveBeenCalledExactlyOnceWith('[Connectivity] Probe failed: timeout');
       feature.cleanupConnectivityHandler();
     });
 

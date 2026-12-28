@@ -9,6 +9,16 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { EventTarget } from './cleanupTypes.js';
 
+const cleanupLog = vi.hoisted(() => ({
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+}));
+
+/** What a failure leaves in the log: neither its text nor its stack. */
+const REDACTED_ERROR = expect.objectContaining({ message: '[redacted]', stack: '[redacted]' });
+
 // ========================================================================
 // Mock electron first — must come before any imports that use electron
 // ========================================================================
@@ -51,12 +61,7 @@ vi.mock('electron-log', () => ({
 // Mock logger to avoid module initialization issues
 vi.mock('./logger.js', () => ({
   logger: {
-    feature: () => ({
-      debug: vi.fn(),
-      info: vi.fn(),
-      warn: vi.fn(),
-      error: vi.fn(),
-    }),
+    feature: () => cleanupLog,
     window: {
       debug: vi.fn(),
       info: vi.fn(),
@@ -70,15 +75,6 @@ vi.mock('./logger.js', () => ({
       error: vi.fn(),
     },
   },
-}));
-
-// Mock errorUtils.js (toErrorMessage extracted from errorHandler)
-vi.mock('./errorUtils.js', () => ({
-  toErrorMessage: vi.fn((err: unknown) => {
-    if (err instanceof Error) return err.message;
-    if (typeof err === 'string') return err;
-    return String(err);
-  }),
 }));
 
 // Mock external dependencies that resourceCleanup imports
@@ -246,6 +242,10 @@ describe('ResourceCleanup', () => {
       manager.trackListener(target, 'test-event', handler);
       // Should not throw
       await expect(manager.cleanup()).resolves.toBeUndefined();
+      expect(cleanupLog.warn).toHaveBeenCalledExactlyOnceWith(
+        'Failed to remove listener for test-event:',
+        REDACTED_ERROR
+      );
     });
   });
 
@@ -322,7 +322,7 @@ describe('ResourceCleanup', () => {
   });
 
   describe('ResourceCleanupManager cleanup error handling', () => {
-    it('non-critical cleanup task failure is logged as debug', async () => {
+    it('non-critical cleanup task failure is logged as a warning', async () => {
       const { getCleanupManager } = await import('./resourceCleanup');
       const manager = getCleanupManager();
 
@@ -334,6 +334,11 @@ describe('ResourceCleanup', () => {
 
       // Should not throw
       await expect(manager.cleanup()).resolves.toBeUndefined();
+      expect(cleanupLog.warn).toHaveBeenCalledExactlyOnceWith(
+        'Cleanup task failed: non-critical-fail',
+        REDACTED_ERROR
+      );
+      expect(cleanupLog.error).not.toHaveBeenCalled();
     });
 
     it('critical cleanup task failure is logged as error', async () => {
@@ -348,6 +353,10 @@ describe('ResourceCleanup', () => {
 
       // Should not throw
       await expect(manager.cleanup()).resolves.toBeUndefined();
+      expect(cleanupLog.error).toHaveBeenCalledExactlyOnceWith(
+        'Critical cleanup task failed: critical-fail',
+        REDACTED_ERROR
+      );
     });
   });
 
@@ -836,7 +845,7 @@ describe('ResourceCleanup', () => {
   // ========================================================================
 
   describe('cleanupGlobalResources error handling', () => {
-    it('logs debug and continues when a global cleanup callback throws', async () => {
+    it('logs a warning and continues when a global cleanup callback throws', async () => {
       const { getCleanupManager } = await import('./resourceCleanup');
       const manager = getCleanupManager();
 
@@ -853,6 +862,10 @@ describe('ResourceCleanup', () => {
 
       expect(throwingFn).toHaveBeenCalled();
       expect(successFn).toHaveBeenCalled();
+      expect(cleanupLog.warn).toHaveBeenCalledExactlyOnceWith(
+        'Failed to cleanup Throwing cleanup:',
+        REDACTED_ERROR
+      );
     });
 
     it('awaits global cleanup callbacks in order and continues after a failure', async () => {

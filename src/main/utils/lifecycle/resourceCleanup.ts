@@ -4,8 +4,8 @@
  * Prevents memory leaks and ensures graceful shutdown
  */
 
+import { sanitizeLogError } from '../../../shared/logSanitizer.js';
 import { logger } from './logger.js';
-import { toErrorMessage } from './errorUtils.js';
 import type {
   EventHandler,
   EventTarget,
@@ -160,7 +160,7 @@ export class ResourceCleanupManager {
           target.off(event, handler);
         }
       } catch (error: unknown) {
-        this.log.debug(`Failed to remove listener for ${event}:`, toErrorMessage(error));
+        this.log.warn(`Failed to remove listener for ${event}:`, sanitizeLogError(error));
       }
     }
     this.listeners = [];

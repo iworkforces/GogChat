@@ -31,7 +31,7 @@ vi.mock('electron', () => ({
 vi.mock('../../config.js', () => ({
   configGet: vi.fn((key: string) => {
     if (maintenanceConfig.throwOnRead) {
-      throw new Error('Store not initialized');
+      throw new Error('Cannot read /Users/someone/config.json');
     }
     return key === 'app.sessionMaintenanceMode' ? maintenanceConfig.mode : undefined;
   }),
@@ -57,6 +57,8 @@ import {
 } from './accountSessionMaintenance';
 import type { IAccountWindowManager } from '../../../shared/types/window.js';
 
+/** What a failure leaves in the log: neither its text nor its stack. */
+const REDACTED_ERROR = expect.objectContaining({ message: '[redacted]', stack: '[redacted]' });
 const FIVE_MIN = 5 * 60 * 1000;
 const THIRTY_MIN = 30 * 60 * 1000;
 const TWO_HOURS = 2 * 60 * 60 * 1000;
@@ -259,12 +261,13 @@ describe('maintenance steps', () => {
   ] as const)('repeat a rejected %s on the next tick only', async (method, name, dueAfter) => {
     start(fakeAccounts(0, 1));
     const step = sessionOf(1)[method];
-    step.mockRejectedValueOnce(new Error('boom'));
+    step.mockRejectedValueOnce(new Error('https://chat.google.com/room/secret'));
 
     await vi.advanceTimersByTimeAsync(dueAfter);
     expect(step).toHaveBeenCalledTimes(1);
     expect(log.warn).toHaveBeenCalledExactlyOnceWith(
-      `[AccountSessionMaintenance] Clearing ${name} failed for account 1: boom`
+      `[AccountSessionMaintenance] Clearing ${name} failed for account 1:`,
+      REDACTED_ERROR
     );
     await vi.advanceTimersByTimeAsync(FIVE_MIN * 3);
     expect(step).toHaveBeenCalledTimes(2);
@@ -363,7 +366,10 @@ describe('session maintenance mode policy', () => {
     start(fakeAccounts(0, 1));
     await vi.advanceTimersByTimeAsync(SIX_HOURS);
     expect(clears(1)).toEqual({ code: 1, http: 1, workers: 1 });
-    expect(log.debug).toHaveBeenCalledWith(expect.stringContaining('maintenance mode unreadable'));
+    expect(log.warn).toHaveBeenCalledWith(
+      '[AccountSessionMaintenance] Maintenance mode unreadable, using default:',
+      REDACTED_ERROR
+    );
   });
 
   it('clears only the code cache in conservative mode and catches up on the next tick after it', async () => {

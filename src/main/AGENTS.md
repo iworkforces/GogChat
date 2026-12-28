@@ -6,7 +6,7 @@
 
 ## Entry and startup
 
-- `index.ts` must stay thin. It wires the top-level sequence only: V8 heap cap (`GOGCHAT_V8_HEAP_CAP_MB`, default 512), `app-start` mark, single-instance lock, deep-link listener, `registerAppReady`, shutdown handler, `app.setAppUserModelId`, and the macOS `activate` and `did-become-active` handlers (`dockActivate.ts`).
+- `index.ts` must stay thin. It wires the top-level sequence only: log levels (`configureLogging`; an installed app writes `info` and above to `main.log`, a development run also `debug`), V8 heap cap (`GOGCHAT_V8_HEAP_CAP_MB`, default 512), `app-start` mark, single-instance lock, deep-link listener, `registerAppReady`, shutdown handler, `app.setAppUserModelId`, and the macOS `activate` and `did-become-active` handlers (`dockActivate.ts`).
 - `initializers/registerAppReady.ts` owns `app.whenReady()` work.
 - Startup order (do not invent a pre-ready certificate-pinning step — custom pinning was removed):
   1. Pre-ready V8 heap + single-instance + deep links.
