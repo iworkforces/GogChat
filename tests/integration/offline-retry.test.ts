@@ -160,10 +160,15 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
         Reflect.set(globalThis, '__offlineRetryStopSchedule', script);
       }, STOP_SCHEDULE);
       await expect
-        .poll(() => main(app, () => '__gogchatInitialConnectivity' in globalThis), {
-          timeout: 15_000,
-        })
-        .toBe(true);
+        .poll(
+          () =>
+            app.evaluate(
+              ({ ipcMain }, channel) => ipcMain.listenerCount(channel),
+              IPC_CHANNELS.CHECK_IF_ONLINE
+            ),
+          { timeout: 15_000 }
+        )
+        .toBe(1);
       await expect
         .poll(
           () =>
@@ -194,21 +199,34 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
         const url: typeof import('node:url') = api.require('node:url');
         const electron: typeof import('electron') = api.require('electron');
         const channels: typeof IPC_CHANNELS = Reflect.get(globalThis, '__offlineRetryChannels');
-        await contents.session.protocol.handle(
-          'https',
-          () =>
-            new Response('<!doctype html><title>Recovered</title>', {
-              headers: { 'content-type': 'text/html' },
-            })
-        );
-        electron.net.fetch = async () => new Response(null, { status: 503 });
-        const connectivity: {
-          checkForInternet: (manager: IAccountWindowManager) => Promise<void>;
-        } = Reflect.get(globalThis, '__gogchatInitialConnectivity');
-        await connectivity.checkForInternet(manager);
-        const expected = url.pathToFileURL(path.join(process.cwd(), 'lib/offline/index.html')).href;
-        if (contents.getURL() !== expected)
-          throw new Error(`Not the built offline page: ${contents.getURL()}`);
+        const expected = `${url.pathToFileURL(path.join(process.cwd(), 'lib/offline/index.html')).href}#1`;
+        /** Chat fails to load, the offline page takes its place, and then Chat works again. */
+        const openOfflinePage = async () => {
+          if (contents.session.protocol.isProtocolHandled('https')) {
+            contents.session.protocol.unhandle('https');
+          }
+          // No program listens there. enableNetworkEmulation has no effect in Electron 44.
+          await contents.session.setProxy({ proxyRules: '127.0.0.1:9' });
+          const shown = new Promise<void>((resolve) => {
+            const check = () => {
+              if (contents.getURL() !== expected || contents.isLoadingMainFrame()) return;
+              contents.removeListener('did-stop-loading', check);
+              resolve();
+            };
+            contents.on('did-stop-loading', check);
+          });
+          await contents.loadURL('https://chat.google.com/').catch(() => {});
+          await shown;
+          contents.session.protocol.handle(
+            'https',
+            () =>
+              new Response('<!doctype html><title>Recovered</title>', {
+                headers: { 'content-type': 'text/html' },
+              })
+          );
+        };
+        Reflect.set(globalThis, '__openOfflinePage', openOfflinePage);
+        await openOfflinePage();
         await contents.executeJavaScript(Reflect.get(globalThis, '__offlineRetryStopSchedule'));
         const probe: RetryProbe = {
           contents,
@@ -394,15 +412,8 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
       const offlineUrl = await main(app, async (api) => {
         const electron: typeof import('electron') = api.require('electron');
         const probe: RetryProbe = Reflect.get(globalThis, '__offlineRetryProbe');
-        const getManager: () => IAccountWindowManager = Reflect.get(
-          globalThis,
-          '__gogchatGetAccountWindowManager'
-        );
-        const connectivity: {
-          checkForInternet: (manager: IAccountWindowManager) => Promise<void>;
-        } = Reflect.get(globalThis, '__gogchatInitialConnectivity');
-        electron.net.fetch = async () => new Response(null, { status: 503 });
-        await connectivity.checkForInternet(getManager());
+        const openOfflinePage: () => Promise<void> = Reflect.get(globalThis, '__openOfflinePage');
+        await openOfflinePage();
         await probe.contents.executeJavaScript(
           Reflect.get(globalThis, '__offlineRetryStopSchedule')
         );
@@ -427,7 +438,7 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
         }
         return url;
       });
-      expect(offlineUrl).toMatch(/\/lib\/offline\/index\.html$/);
+      expect(offlineUrl).toMatch(/\/lib\/offline\/index\.html#1$/);
       await expect
         .poll(
           () => main(app, () => Reflect.get(globalThis, '__offlineRetryProbe').contents.getURL()),

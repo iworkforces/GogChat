@@ -11,6 +11,7 @@ import { EventEmitter } from 'events';
 import { pathToFileURL } from 'node:url';
 import { validateOnlineStatusData } from '../../shared/dataValidators.js';
 import { asType } from '../../shared/typeUtils.js';
+import { asAccountIndex } from '../../shared/types/branded.js';
 import type { IAccountWindowManager } from '../../shared/types/window.js';
 import { electronMock } from '../../../tests/mocks/electron';
 
@@ -86,14 +87,6 @@ function makeFakeWindow(url = '') {
   return win;
 }
 
-function makeAccountManager(win: ReturnType<typeof makeFakeWindow>) {
-  return asType<IAccountWindowManager>({
-    getAccountWebContents: vi.fn(() => win.webContents),
-    isDehydrated: vi.fn(() => false),
-    focusAccount: vi.fn(),
-  });
-}
-
 // ─── Mock electron ────────────────────────────────────────────────────────────
 
 vi.mock('electron', () => ({
@@ -149,10 +142,6 @@ vi.mock('../utils/ipc/defineIPC.js', () => ({
 // Mock path
 vi.mock('path', () => ({
   default: { join: vi.fn((...args: string[]) => args.join('/')) },
-}));
-
-vi.mock('fs', () => ({
-  default: { existsSync: vi.fn(() => true) },
 }));
 
 describe('inOnline feature', () => {
@@ -224,404 +213,332 @@ describe('inOnline feature', () => {
     });
   });
 
-  // ── checkForInternet ──────────────────────────────────────────────────────
+  // ── Offline page for a failed load ────────────────────────────────────────
 
-  describe('checkForInternet', () => {
-    it('is exported and callable', async () => {
-      const mod = await import('./inOnline.js');
-      expect(mod.checkForInternet).toBeDefined();
-      expect(typeof mod.checkForInternet).toBe('function');
+  describe('offline page for a failed load', () => {
+    const OFFLINE_PAGE = pathToFileURL('/Applications/GogChat.app/lib/offline/index.html').href;
+    const CHAT = 'https://chat.google.com/';
+    const REFUSED = -102;
+
+    /** An account page that sends the events of Electron in the order of Electron. */
+    class FakePage extends EventEmitter {
+      url = CHAT;
+      destroyed = false;
+      /** How the page answers `loadURL`. */
+      loads = true;
+      readonly loadURL = vi.fn(async (url: string): Promise<void> => {
+        this.start(url);
+        if (!this.loads) {
+          this.stop();
+          throw new Error(`ERR_ABORTED (-3) loading '${url}'`);
+        }
+        this.commit(url);
+        this.stop();
+      });
+      getURL = (): string => this.url;
+      isDestroyed = (): boolean => this.destroyed;
+
+      start(url = CHAT, details = {}): void {
+        this.emit('did-start-navigation', {
+          url,
+          isMainFrame: true,
+          isSameDocument: false,
+          ...details,
+        });
+      }
+      fail(code: number, url = CHAT, isMainFrame = true): void {
+        if (isMainFrame) this.url = url;
+        this.emit('did-fail-load', {}, code, 'ERR_SECRET', url, isMainFrame);
+      }
+      commit(url = CHAT, status = 200): void {
+        this.url = url;
+        this.emit('did-navigate', {}, url, status, '');
+      }
+      moveInPage(url: string): void {
+        this.url = url;
+        this.start(url, { isSameDocument: true });
+        this.emit('did-navigate-in-page', {}, url, true);
+      }
+      stop(): void {
+        this.emit('did-stop-loading');
+      }
+      destroy(): void {
+        this.destroyed = true;
+        this.emit('destroyed');
+      }
+      /** A complete load that ends in an error. */
+      failToLoad(code = REFUSED, url = CHAT): void {
+        this.start(url);
+        this.fail(code, url);
+        this.stop();
+      }
+      get events(): number {
+        return this.eventNames().reduce((sum, name) => sum + this.listenerCount(name), 0);
+      }
+    }
+
+    async function setUp(indices: readonly number[] = [0]) {
+      const hooks = await import('../utils/account/accountWebContentsHooks.js');
+      const { onFailedAccountLoad } = await import('../utils/account/failedLoads.js');
+      const feature = await import('./inOnline.js');
+      const electron = await import('electron');
+      const pages = new Map(indices.map((index) => [index, new FakePage()]));
+      const page = (index: number): FakePage => pages.get(index)!;
+      const manager = {
+        getAccountWebContents: (index: number) => pages.get(index) ?? null,
+        isDehydrated: vi.fn(() => false),
+        focusAccount: vi.fn(),
+      };
+      const shown: Promise<void>[] = [];
+      /** Runs between the failed load and the page that takes its place. */
+      let beforeShow = async (): Promise<void> => {};
+      const stopListening = onFailedAccountLoad((load) => {
+        shown.push(
+          beforeShow().then(() =>
+            feature.showOfflinePage(asType<IAccountWindowManager>(manager), load)
+          )
+        );
+      });
+      for (const [index, webContents] of pages) {
+        hooks.notifyAccountWebContentsCreated({
+          accountIndex: asAccountIndex(index),
+          webContents: asType<Electron.WebContents>(webContents),
+          backend: 'browser-window',
+        });
+      }
+      return {
+        page,
+        manager,
+        shown,
+        settle: async () => {
+          await Promise.all(shown);
+        },
+        beforeShow: (work: () => void) => {
+          beforeShow = async () => work();
+        },
+        /** Parked, removed and closed accounts all end this way. */
+        end: (index: number) => hooks.notifyAccountWebContentsDestroyed(asAccountIndex(index)),
+        shutDown: () => {
+          stopListening();
+          feature.cleanupConnectivityHandler();
+        },
+        notifications: () =>
+          vi
+            .mocked(electron.Notification)
+            .mock.results.map(
+              ({ value }) =>
+                value as EventEmitter & Record<'show' | 'close', ReturnType<typeof vi.fn>>
+            ),
+      };
+    }
+
+    it('replaces the failed page when loading ends, in that account only', async () => {
+      const { page, settle } = await setUp([0, 3]);
+      page(3).start();
+      page(3).fail(REFUSED);
+      await settle();
+      expect(page(3).loadURL).not.toHaveBeenCalled();
+
+      page(3).stop();
+      await settle();
+      expect(page(3).loadURL).toHaveBeenCalledExactlyOnceWith(`${OFFLINE_PAGE}#1`);
+      expect(page(0).loadURL).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
     });
 
-    it('does not load the offline page when fetch reports online', async () => {
-      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: true });
-      const win = makeFakeWindow('https://mail.google.com/chat/u/0');
-      const mod = await import('./inOnline.js');
-      await mod.checkForInternet(makeAccountManager(win));
-      expect(win.webContents.loadURL).not.toHaveBeenCalled();
-      electronMock.net.reset();
+    it.each([-7, -21, -100, -101, -105, -106, -107, -109, -111, -118, -130, -137, -324, -803])(
+      'takes %i for a network failure',
+      async (code) => {
+        const { page, settle } = await setUp();
+        page(0).failToLoad(code);
+        await settle();
+        expect(page(0).loadURL).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    it.each<[string, (page: FakePage) => void]>([
+      ['a failed subframe', (page) => page.fail(REFUSED, `${CHAT}frame`, false)],
+      ['a cancelled load', (page) => page.fail(-3)],
+      ['an HTTP error page', (page) => page.commit(CHAT, 503)],
+      ['an expired certificate', (page) => page.fail(-201)],
+      ['an unknown certificate authority', (page) => page.fail(-202)],
+      ['a key that is not pinned', (page) => page.fail(-150)],
+      ['a blocked request', (page) => page.fail(-20)],
+      ['a redirect loop', (page) => page.fail(-310)],
+      ['the offline page itself', (page) => page.fail(-6, `${OFFLINE_PAGE}#1`)],
+      ['any other local page', (page) => page.fail(REFUSED, 'file:///harness.html')],
+    ])('ignores %s', async (_label, happen) => {
+      const { page, shown, notifications } = await setUp();
+      page(0).start();
+      happen(page(0));
+      page(0).stop();
+      expect(shown).toEqual([]);
+      expect(page(0).loadURL).not.toHaveBeenCalled();
+      expect(notifications()).toEqual([]);
     });
 
-    it('loads the offline page after a confirmed offline probe', async () => {
-      electronMock.net.fetch = vi.fn().mockRejectedValue(new Error('offline'));
-      const win = makeFakeWindow('https://mail.google.com/chat/u/0');
-      const mod = await import('./inOnline.js');
-      await mod.checkForInternet(makeAccountManager(win));
-      expect(win.webContents.loadURL).toHaveBeenCalledWith(
-        'file:///Applications/GogChat.app/lib/offline/index.html'
-      );
-      expect(win.loadURL).not.toHaveBeenCalled();
-      expect(electronMock.net.fetch).toHaveBeenCalledTimes(2);
-      electronMock.net.reset();
+    it.each<[string, (page: FakePage) => void]>([
+      ['starts', (page) => page.start(`${CHAT}other`)],
+      ['commits', (page) => page.commit(`${CHAT}other`)],
+    ])('forgets the failure when another navigation %s first', async (_label, happen) => {
+      const { page, shown, beforeShow, settle } = await setUp([0, 1]);
+      page(0).start();
+      page(0).fail(REFUSED);
+      happen(page(0));
+      page(0).stop();
+      expect(shown).toEqual([]);
+
+      // The same while the code for the offline page is still being loaded.
+      beforeShow(() => happen(page(1)));
+      page(1).failToLoad();
+      await settle();
+      expect(shown).toHaveLength(1);
+      expect(page(1).loadURL).not.toHaveBeenCalled();
     });
 
-    it('stays on the current page when the confirmation probe succeeds', async () => {
-      const fetchMock = vi
-        .fn()
-        .mockRejectedValueOnce(new Error('offline'))
-        .mockResolvedValueOnce({ ok: true });
-      electronMock.net.fetch = fetchMock;
-      const win = makeFakeWindow('https://mail.google.com/chat/u/0');
-      const mod = await import('./inOnline.js');
-      await mod.checkForInternet(makeAccountManager(win));
-      expect(win.loadURL).not.toHaveBeenCalled();
-      const { Notification } = await import('electron');
-      expect(Notification).not.toHaveBeenCalled();
-      electronMock.net.reset();
+    it('remembers the failure through navigations that do not replace the page', async () => {
+      const { page, settle } = await setUp();
+      page(0).start();
+      page(0).fail(REFUSED);
+      page(0).start(`${CHAT}frame`, { isMainFrame: false });
+      page(0).start(`${CHAT}#section`, { isSameDocument: true });
+      page(0).stop();
+      page(0).stop();
+      await settle();
+      expect(page(0).loadURL).toHaveBeenCalledTimes(1);
     });
 
-    it('notifies without navigating when the offline page is missing', async () => {
-      const fs = await import('fs');
-      vi.mocked(fs.default.existsSync).mockReturnValueOnce(false);
-      electronMock.net.fetch = vi.fn().mockRejectedValue(new Error('offline'));
-      const win = makeFakeWindow('https://mail.google.com/chat/u/0');
-      const mod = await import('./inOnline.js');
-      await mod.checkForInternet(makeAccountManager(win));
-      expect(win.loadURL).not.toHaveBeenCalled();
-      expect(win.webContents.loadURL).not.toHaveBeenCalled();
-      const { Notification } = await import('electron');
-      expect(Notification).toHaveBeenCalledTimes(1);
-      electronMock.net.reset();
+    it('leaves a failed Google sign-in page as it is', async () => {
+      const { page, settle, shown, notifications } = await setUp();
+      page(0).failToLoad(REFUSED, 'https://accounts.google.com/v3/signin');
+      await settle();
+      expect(shown).toHaveLength(1);
+      expect(page(0).loadURL).not.toHaveBeenCalled();
+      expect(notifications()).toEqual([]);
+    });
+
+    it('reaches a parked account that has kept its page', async () => {
+      const { page, manager, settle } = await setUp([1]);
+      manager.isDehydrated.mockReturnValue(true);
+      page(1).failToLoad();
+      await settle();
+      expect(page(1).loadURL).toHaveBeenCalledExactlyOnceWith(`${OFFLINE_PAGE}#1`);
+    });
+
+    it('counts the failures in a row in the address, until another page has loaded', async () => {
+      const { page, settle } = await setUp();
+      const opened = () =>
+        page(0).loadURL.mock.calls.map(([url]) => url.slice(OFFLINE_PAGE.length));
+      page(0).failToLoad();
+      await settle();
+      page(0).failToLoad();
+      await settle();
+      expect(opened()).toEqual(['#1', '#2']);
+
+      // The page counts its failed checks itself.
+      page(0).moveInPage(`${OFFLINE_PAGE}#5`);
+      page(0).failToLoad();
+      await settle();
+      expect(opened()).toEqual(['#1', '#2', '#6']);
+
+      page(0).start();
+      page(0).commit();
+      page(0).stop();
+      page(0).failToLoad();
+      await settle();
+      expect(opened()).toEqual(['#1', '#2', '#6', '#1']);
+    });
+
+    it('shows one notification for all accounts, which leads to an affected one', async () => {
+      const { page, manager, settle, notifications } = await setUp([0, 1, 2]);
+      page(1).failToLoad();
+      page(2).failToLoad();
+      await settle();
+      page(1).failToLoad();
+      await settle();
+      expect(notifications()).toHaveLength(1);
+      const [notification] = notifications();
+      expect(notification?.show).toHaveBeenCalledTimes(1);
+
+      notification?.emit('click');
+      expect(manager.focusAccount).toHaveBeenLastCalledWith(1);
+      page(1).commit();
+      expect(notification?.close).not.toHaveBeenCalled();
+      notification?.emit('click');
+      expect(manager.focusAccount).toHaveBeenLastCalledWith(2);
+
+      page(2).commit();
+      expect(notification?.close).toHaveBeenCalledTimes(1);
+      notification?.emit('click');
+      expect(manager.focusAccount).toHaveBeenCalledTimes(2);
+
+      // The next outage is a new one.
+      page(0).failToLoad();
+      await settle();
+      expect(notifications()).toHaveLength(2);
+    });
+
+    it('stays silent when the offline page could not be shown', async () => {
+      const { page, settle, notifications } = await setUp();
+      page(0).loads = false;
+      page(0).failToLoad();
+      await settle();
+      expect(page(0).loadURL).toHaveBeenCalledTimes(1);
+      expect(notifications()).toEqual([]);
+    });
+
+    it('loads nothing after the account was parked, removed or closed', async () => {
+      const { page, shown, end, beforeShow, settle, notifications } = await setUp([1, 2, 3]);
+      page(1).start();
+      page(1).fail(REFUSED);
+      end(1);
+      page(1).stop();
+      expect(shown).toEqual([]);
+      expect(page(1).events).toBe(0);
+
+      beforeShow(() => end(2));
+      page(2).failToLoad();
+      await settle();
+      beforeShow(() => page(3).destroy());
+      page(3).failToLoad();
+      await settle();
+      expect(shown).toHaveLength(2);
+      expect(page(2).loadURL).not.toHaveBeenCalled();
+      expect(page(3).loadURL).not.toHaveBeenCalled();
+      expect(notifications()).toEqual([]);
+    });
+
+    it('keeps quiet when the page is destroyed while the offline page loads', async () => {
+      const { page, settle, notifications } = await setUp();
+      page(0).loadURL.mockImplementationOnce(async () => page(0).destroy());
+      page(0).failToLoad();
+      await settle();
+      expect(notifications()).toEqual([]);
+    });
+
+    it.each<[string, (setup: Awaited<ReturnType<typeof setUp>>) => void]>([
+      [
+        'the page is destroyed',
+        ({ page, end }) => {
+          end(0);
+          page(0).destroy();
+        },
+      ],
+      ['the app shuts down', ({ shutDown }) => shutDown()],
+    ])('removes its listeners and the notification when %s', async (_label, happen) => {
+      const setup = await setUp();
+      setup.page(0).failToLoad();
+      await setup.settle();
+      expect(setup.page(0).events).toBeGreaterThan(0);
+
+      happen(setup);
+      expect(setup.page(0).events).toBe(0);
+      expect(setup.notifications()[0]?.close).toHaveBeenCalledTimes(1);
+      setup.page(0).failToLoad();
+      await setup.settle();
+      expect(setup.page(0).loadURL).toHaveBeenCalledTimes(1);
     });
   });
-
-  describe('initial document ownership', () => {
-    afterEach(() => {
-      vi.restoreAllMocks();
-      vi.useRealTimers();
-      electronMock.net.reset();
-    });
-
-    it('makes a same-URL navigation during the startup delay permanently inert', async () => {
-      vi.useFakeTimers();
-      const fetchMock = vi.fn().mockResolvedValue({ ok: false });
-      electronMock.net.fetch = fetchMock;
-      const win = makeFakeWindow('https://chat.google.com/u/0');
-      const mod = await import('./inOnline.js');
-      const dispose = mod.scheduleInitialConnectivity(makeAccountManager(win));
-      win.webContents.emit('did-start-navigation', {
-        isMainFrame: true,
-        url: win.webContents.getURL(),
-      });
-      await vi.advanceTimersByTimeAsync(3000);
-      expect(fetchMock).not.toHaveBeenCalled();
-      expect(win.webContents.loadURL).not.toHaveBeenCalled();
-      dispose();
-    });
-
-    it.each(['destroy', 'replacement', 'dehydrate', 'shutdown'])(
-      'never rearms when %s invalidates the pre-delay account',
-      async (race) => {
-        vi.useFakeTimers();
-        const fetchMock = vi.fn().mockResolvedValue({ ok: false });
-        electronMock.net.fetch = fetchMock;
-        const win = makeFakeWindow('https://chat.google.com/u/0');
-        const manager = makeAccountManager(win);
-        const mod = await import('./inOnline.js');
-        const dispose = mod.scheduleInitialConnectivity(manager);
-        if (race === 'destroy') win.webContents.emit('destroyed');
-        if (race === 'replacement')
-          vi.mocked(manager.getAccountWebContents).mockReturnValue(makeFakeWindow().webContents);
-        if (race === 'dehydrate') vi.mocked(manager.isDehydrated).mockReturnValue(true);
-        if (race === 'shutdown') dispose();
-        await vi.advanceTimersByTimeAsync(3000);
-        vi.mocked(manager.getAccountWebContents).mockReturnValue(win.webContents);
-        vi.mocked(manager.isDehydrated).mockReturnValue(false);
-        await vi.advanceTimersByTimeAsync(3000);
-        expect(fetchMock).not.toHaveBeenCalled();
-        expect(win.webContents.loadURL).not.toHaveBeenCalled();
-        dispose();
-      }
-    );
-
-    it('discards a pending fallback load when a competing same-URL navigation begins', async () => {
-      vi.useFakeTimers();
-      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
-      const win = makeFakeWindow('https://chat.google.com/u/0');
-      let finishLoad = () => {};
-      vi.mocked(win.webContents.loadURL).mockImplementation((url: string) => {
-        win.webContents.emit('did-start-navigation', { isMainFrame: true, url });
-        return new Promise<void>((resolve) => {
-          finishLoad = resolve;
-        });
-      });
-      const mod = await import('./inOnline.js');
-      const dispose = mod.scheduleInitialConnectivity(makeAccountManager(win));
-      await vi.advanceTimersByTimeAsync(3000);
-      win.webContents.emit('did-start-navigation', {
-        isMainFrame: true,
-        url: 'file:///Applications/GogChat.app/lib/offline/index.html',
-      });
-      finishLoad();
-      await vi.advanceTimersByTimeAsync(0);
-      const { Notification } = await import('electron');
-      expect(Notification).not.toHaveBeenCalled();
-      expect(win.webContents.loadURL).toHaveBeenCalledTimes(1);
-      dispose();
-    });
-
-    it('ignores subframe navigation while preserving initial account document ownership', async () => {
-      vi.useFakeTimers();
-      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
-      const win = makeFakeWindow('https://chat.google.com/u/0');
-      const mod = await import('./inOnline.js');
-      const dispose = mod.scheduleInitialConnectivity(makeAccountManager(win));
-      win.webContents.emit('did-start-navigation', { isMainFrame: false, url: 'about:blank' });
-      await vi.advanceTimersByTimeAsync(3000);
-      expect(win.webContents.loadURL).toHaveBeenCalledTimes(1);
-      dispose();
-    });
-
-    it.each(['navigation', 'same-url', 'destroy', 'replacement', 'dehydrate', 'shutdown'])(
-      'discards a pending probe on %s',
-      async (race) => {
-        vi.useFakeTimers();
-        let resolveProbe: (value: { ok: boolean }) => void = () => {};
-        let signal: AbortSignal | undefined;
-        const fetchMock = vi.fn((_url: string, options: { signal: AbortSignal }) => {
-          signal = options.signal;
-          return new Promise<{ ok: boolean }>((resolve) => {
-            resolveProbe = resolve;
-          });
-        });
-        electronMock.net.fetch = fetchMock;
-        const win = makeFakeWindow('https://chat.google.com/u/0');
-        const manager = makeAccountManager(win);
-        const mod = await import('./inOnline.js');
-        const dispose = mod.scheduleInitialConnectivity(manager);
-        await vi.advanceTimersByTimeAsync(3000);
-        if (race === 'navigation' || race === 'same-url') {
-          win.webContents.emit('did-start-navigation', {
-            isMainFrame: true,
-            url:
-              race === 'same-url' ? win.webContents.getURL() : 'https://accounts.google.com/signin',
-          });
-        } else if (race === 'destroy') {
-          win.webContents.emit('destroyed');
-        } else if (race === 'replacement') {
-          vi.mocked(manager.getAccountWebContents).mockReturnValue(makeFakeWindow().webContents);
-        } else if (race === 'dehydrate') {
-          vi.mocked(manager.isDehydrated).mockReturnValue(true);
-        } else {
-          dispose();
-        }
-        resolveProbe({ ok: false });
-        await vi.advanceTimersByTimeAsync(0);
-        expect(fetchMock).toHaveBeenCalledTimes(1);
-        expect(win.webContents.loadURL).not.toHaveBeenCalled();
-        if (race !== 'replacement' && race !== 'dehydrate') expect(signal?.aborted).toBe(true);
-        dispose();
-      }
-    );
-
-    it('aborts a navigation during the confirmation probe without routing or notifying', async () => {
-      vi.useFakeTimers();
-      let resolveProbe: (value: { ok: boolean }) => void = () => {};
-      let signal: AbortSignal | undefined;
-      const fetchMock = vi
-        .fn()
-        .mockResolvedValueOnce({ ok: false })
-        .mockImplementationOnce((_url: string, options: { signal: AbortSignal }) => {
-          signal = options.signal;
-          return new Promise<{ ok: boolean }>((resolve) => {
-            resolveProbe = resolve;
-          });
-        });
-      electronMock.net.fetch = fetchMock;
-      const win = makeFakeWindow('https://chat.google.com/u/0');
-      const mod = await import('./inOnline.js');
-      const dispose = mod.scheduleInitialConnectivity(makeAccountManager(win));
-      await vi.advanceTimersByTimeAsync(3000);
-      win.webContents.emit('did-start-navigation', {
-        isMainFrame: true,
-        url: win.webContents.getURL(),
-      });
-      resolveProbe({ ok: false });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(signal?.aborted).toBe(true);
-      expect(win.webContents.loadURL).not.toHaveBeenCalled();
-      const { Notification } = await import('electron');
-      expect(Notification).not.toHaveBeenCalled();
-      dispose();
-    });
-
-    it.each(['replacement', 'dehydrate', 'shutdown', 'destroy', 'navigation'])(
-      'disposes owned notification and makes captured clicks inert after %s',
-      async (race) => {
-        vi.useFakeTimers();
-        electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
-        const win = makeFakeWindow('https://chat.google.com/u/0');
-        const manager = makeAccountManager(win);
-        const mod = await import('./inOnline.js');
-        const dispose = mod.scheduleInitialConnectivity(manager);
-        await vi.advanceTimersByTimeAsync(3000);
-        const { Notification } = await import('electron');
-        const banner = vi.mocked(Notification).mock.results.at(-1)?.value;
-        const oldClick = banner.listeners('click')[0];
-        if (race === 'replacement')
-          vi.mocked(manager.getAccountWebContents).mockReturnValue(makeFakeWindow().webContents);
-        if (race === 'dehydrate') vi.mocked(manager.isDehydrated).mockReturnValue(true);
-        if (race === 'shutdown') dispose();
-        if (race === 'destroy') win.webContents.emit('destroyed');
-        if (race === 'navigation')
-          win.webContents.emit('did-start-navigation', {
-            isMainFrame: true,
-            url: 'https://chat.google.com/u/0',
-          });
-        oldClick();
-        expect(manager.focusAccount).not.toHaveBeenCalled();
-        expect(banner.close).toHaveBeenCalledTimes(1);
-        expect(banner.listenerCount('click')).toBe(0);
-        expect(win.webContents.listenerCount('did-start-navigation')).toBe(0);
-        dispose();
-      }
-    );
-
-    it.each(['missing', 'dehydrated', 'destroyed'])(
-      'never probes unavailable %s content',
-      async (state) => {
-        vi.useFakeTimers();
-        const fetchMock = vi.fn();
-        electronMock.net.fetch = fetchMock;
-        const win = makeFakeWindow();
-        const manager = makeAccountManager(win);
-        if (state === 'missing') vi.mocked(manager.getAccountWebContents).mockReturnValue(null);
-        if (state === 'dehydrated') vi.mocked(manager.isDehydrated).mockReturnValue(true);
-        if (state === 'destroyed') win.webContents.isDestroyed = () => true;
-        const mod = await import('./inOnline.js');
-        const dispose = mod.scheduleInitialConnectivity(manager);
-        await vi.advanceTimersByTimeAsync(3000);
-        expect(fetchMock).not.toHaveBeenCalled();
-        expect(manager.focusAccount).not.toHaveBeenCalled();
-        dispose();
-      }
-    );
-
-    it.each(['/Applications/Gog Chat.app', '/Applications/Gog Chat #?%.app'])(
-      'retains one notification when its own file navigation is normalized under %s',
-      async (appPath) => {
-        vi.useFakeTimers();
-        const { app, Notification } = await import('electron');
-        vi.spyOn(app, 'getAppPath').mockReturnValue(appPath);
-        const fetchMock = vi.fn().mockResolvedValue({ ok: false });
-        electronMock.net.fetch = fetchMock;
-        const canonicalTarget = pathToFileURL(`${appPath}/lib/offline/index.html`).href;
-        const win = makeFakeWindow('https://chat.google.com/u/0');
-        vi.mocked(win.webContents.loadURL).mockImplementation(async () => {
-          win.webContents.emit('did-start-navigation', {
-            isMainFrame: true,
-            url: canonicalTarget,
-          });
-        });
-        const mod = await import('./inOnline.js');
-        const dispose = mod.scheduleInitialConnectivity(makeAccountManager(win));
-        try {
-          await vi.advanceTimersByTimeAsync(3000);
-
-          expect(Notification).toHaveBeenCalledTimes(1);
-          const banner = asType<Electron.Notification>(
-            vi.mocked(Notification).mock.results[0]?.value
-          );
-          expect(banner.show).toHaveBeenCalledTimes(1);
-          expect(win.webContents.loadURL).toHaveBeenCalledWith(canonicalTarget);
-          expect(win.loadURL).not.toHaveBeenCalled();
-          expect(fetchMock).toHaveBeenCalledTimes(2);
-        } finally {
-          dispose();
-        }
-      }
-    );
-
-    it('invalidates normalized file ownership when a same-URL competitor starts', async () => {
-      vi.useFakeTimers();
-      const { app, Notification } = await import('electron');
-      const appPath = '/Applications/Gog Chat #?%.app';
-      vi.spyOn(app, 'getAppPath').mockReturnValue(appPath);
-      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
-      const canonicalTarget = pathToFileURL(`${appPath}/lib/offline/index.html`).href;
-      const win = makeFakeWindow('https://chat.google.com/u/0');
-      const manager = makeAccountManager(win);
-      vi.mocked(win.webContents.loadURL).mockImplementation(async () => {
-        win.webContents.emit('did-start-navigation', {
-          isMainFrame: true,
-          url: canonicalTarget,
-        });
-      });
-      const mod = await import('./inOnline.js');
-      const dispose = mod.scheduleInitialConnectivity(manager);
-      try {
-        await vi.advanceTimersByTimeAsync(3000);
-        expect(Notification).toHaveBeenCalledTimes(1);
-        const banner = asType<Electron.Notification>(
-          vi.mocked(Notification).mock.results[0]?.value
-        );
-        const capturedClicks = banner.listeners('click');
-        expect(capturedClicks).toHaveLength(1);
-
-        win.webContents.emit('did-start-navigation', {
-          isMainFrame: true,
-          url: canonicalTarget,
-        });
-        for (const click of capturedClicks) click();
-
-        expect(manager.focusAccount).not.toHaveBeenCalled();
-        expect(banner.close).toHaveBeenCalledTimes(1);
-        expect(banner.listenerCount('click')).toBe(0);
-        expect(win.webContents.listenerCount('did-start-navigation')).toBe(0);
-      } finally {
-        dispose();
-      }
-    });
-
-    it('transfers ownership to its own navigation then closes the banner on a same-URL competitor', async () => {
-      vi.useFakeTimers();
-      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
-      const win = makeFakeWindow('https://chat.google.com/u/0');
-      const manager = makeAccountManager(win);
-      vi.mocked(win.webContents.loadURL).mockImplementation(async (url: string) => {
-        win.webContents.emit('did-start-navigation', { isMainFrame: true, url });
-      });
-      const mod = await import('./inOnline.js');
-      const dispose = mod.scheduleInitialConnectivity(manager);
-      await vi.advanceTimersByTimeAsync(3000);
-      const { Notification } = await import('electron');
-      const banner = vi.mocked(Notification).mock.results.at(-1)?.value;
-      expect(banner.show).toHaveBeenCalledTimes(1);
-      const oldClick = banner.listeners('click')[0];
-      oldClick();
-      expect(manager.focusAccount).toHaveBeenCalledWith(0);
-      win.webContents.emit('did-start-navigation', {
-        isMainFrame: true,
-        url: 'file:///Applications/GogChat.app/lib/offline/index.html',
-      });
-      oldClick();
-      expect(manager.focusAccount).toHaveBeenCalledTimes(1);
-      expect(banner.close).toHaveBeenCalled();
-      expect(banner.listenerCount('click')).toBe(0);
-      dispose();
-    });
-
-    it.each(['auth', 'reject', 'throw'])(
-      'does not notify after a %s routing refusal',
-      async (state) => {
-        electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
-        const win = makeFakeWindow(
-          state === 'auth' ? 'https://accounts.google.com/signin' : 'https://chat.google.com/u/0'
-        );
-        if (state === 'reject')
-          vi.mocked(win.webContents.loadURL).mockRejectedValue(new Error('ERR_ABORTED'));
-        if (state === 'throw')
-          vi.mocked(win.webContents.loadURL).mockImplementation(() => {
-            throw new Error('gone');
-          });
-        const mod = await import('./inOnline.js');
-        await mod.checkForInternet(makeAccountManager(win));
-        const { Notification } = await import('electron');
-        expect(Notification).not.toHaveBeenCalled();
-      }
-    );
-  });
-
   describe('IPC handler replies', () => {
     it('replies true when fetch succeeds and skips events without reply', async () => {
       electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: true });
@@ -1222,79 +1139,6 @@ describe('inOnline feature', () => {
       expect(validateOnlineStatusData(payload)).toEqual(payload);
       expect(payload).toMatchObject({ outcome });
       feature.cleanupConnectivityHandler();
-    });
-  });
-
-  describe('initial connectivity decisions', () => {
-    afterEach(() => {
-      vi.useRealTimers();
-      electronMock.net.reset();
-    });
-
-    it('stays on the page when the fast probe is a 503 and the confirmation is online', async () => {
-      electronMock.net.fetch = vi
-        .fn()
-        .mockResolvedValueOnce({ ok: false, status: 503 })
-        .mockResolvedValueOnce({ ok: true, status: 204 });
-      const win = makeFakeWindow('https://chat.google.com/u/0');
-      const mod = await import('./inOnline.js');
-      await mod.checkForInternet(makeAccountManager(win));
-      expect(electronMock.net.fetch).toHaveBeenCalledTimes(2);
-      expect(win.webContents.loadURL).not.toHaveBeenCalled();
-      const { Notification } = await import('electron');
-      expect(Notification).not.toHaveBeenCalled();
-    });
-
-    it('treats two HTTP errors as offline rather than a truthy success', async () => {
-      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false, status: 503 });
-      const win = makeFakeWindow('https://chat.google.com/u/0');
-      const mod = await import('./inOnline.js');
-      await mod.checkForInternet(makeAccountManager(win));
-      expect(electronMock.net.fetch).toHaveBeenCalledTimes(2);
-      expect(win.webContents.loadURL).toHaveBeenCalledTimes(1);
-    });
-
-    it('skips the confirmation probe when the fast probe is online', async () => {
-      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: true, status: 204 });
-      const win = makeFakeWindow('https://chat.google.com/u/0');
-      const mod = await import('./inOnline.js');
-      await mod.checkForInternet(makeAccountManager(win));
-      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
-      expect(win.webContents.loadURL).not.toHaveBeenCalled();
-    });
-
-    it('applies the 3000ms fast then 5000ms confirmation deadlines before going offline', async () => {
-      vi.useFakeTimers();
-      const signals: AbortSignal[] = [];
-      electronMock.net.fetch = vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
-        return new Promise<never>((_resolve, reject) => {
-          const signal = init?.signal;
-          if (signal) {
-            signals.push(signal);
-            signal.addEventListener('abort', () => reject(new DOMException('x', 'AbortError')), {
-              once: true,
-            });
-          }
-        });
-      });
-      const win = makeFakeWindow('https://chat.google.com/u/0');
-      const mod = await import('./inOnline.js');
-      const run = mod.checkForInternet(makeAccountManager(win));
-
-      await vi.advanceTimersByTimeAsync(2_999);
-      expect(signals).toHaveLength(1);
-      expect(signals[0]?.aborted).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(signals[0]?.aborted).toBe(true);
-      expect(signals).toHaveLength(2);
-
-      await vi.advanceTimersByTimeAsync(4_999);
-      expect(signals[1]?.aborted).toBe(false);
-      expect(win.webContents.loadURL).not.toHaveBeenCalled();
-      await vi.advanceTimersByTimeAsync(1);
-      await run;
-      expect(signals[1]?.aborted).toBe(true);
-      expect(win.webContents.loadURL).toHaveBeenCalledTimes(1);
     });
   });
 });

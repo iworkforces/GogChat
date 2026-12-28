@@ -178,21 +178,19 @@ export const DEFERRED_FEATURES = [
       }
     },
   },
-  // Network: connectivity monitoring
+  // Network: answers for the offline page. What opens that page is `onFailedAccountLoad`.
   {
     name: 'inOnline',
     phase: 'deferred',
-    description: 'Internet connectivity monitoring',
+    description: 'Connectivity checks of the offline page',
     ipcChannels: {
       listen: [IPC_CHANNELS.CHECK_IF_ONLINE],
       emit: [IPC_CHANNELS.ONLINE_STATUS],
     },
-    init: async ({ accountWindowManager, callbacks }) => {
-      if (!accountWindowManager) return;
+    init: async ({ callbacks }) => {
       const module = await import('../features/inOnline.js');
       module.default();
-      const dispose = module.scheduleInitialConnectivity(accountWindowManager);
-      callbacks?.registerCleanupTask('inOnline', dispose);
+      callbacks?.registerCleanupTask('inOnline', module.cleanupConnectivityHandler);
     },
   },
   // Telemetry: after shell UI batch (appMenu) so CDP does not race first paint path

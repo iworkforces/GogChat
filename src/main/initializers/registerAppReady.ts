@@ -30,6 +30,7 @@ import {
   holdWindows,
   showWindowsBehind,
 } from '../utils/account/startupReveal.js';
+import { onFailedAccountLoad } from '../utils/account/failedLoads.js';
 import { getWindowDefaults } from '../utils/platform/windowUtils.js';
 import { createTrackedInterval } from '../utils/lifecycle/resourceCleanup.js';
 import environment from '../../environment.js';
@@ -161,6 +162,16 @@ export function registerAppReady(options: AppReadyOptions): void {
       if (getWindowDefaults().startHidden || app.commandLine.hasSwitch('hidden')) {
         holdWindows(accountWindowManager);
       }
+
+      // Before the first page exists, so that a connection refused at once is not missed.
+      const stopOfflinePages = onFailedAccountLoad((load) => {
+        import('../features/inOnline.js')
+          .then(({ showOfflinePage }) => showOfflinePage(accountWindowManager, load))
+          .catch((error: unknown) => {
+            log.error('[Main] Failed to show the offline page:', sanitizeLogError(error));
+          });
+      });
+      registerCleanupTask('failedLoads', stopOfflinePages);
 
       step = 'open the first account window';
       // Preconnect on the network thread before BrowserWindow construction so

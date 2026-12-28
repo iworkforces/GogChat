@@ -1,7 +1,8 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import type { TestInfo } from '@playwright/test';
 import {
   expect,
@@ -14,6 +15,7 @@ import {
   ELECTRON_KILL_WAIT_MS,
   ELECTRON_LAUNCH_ATTEMPTS,
 } from '../helpers/electron-test';
+import { launchEnv, seedStoredApp } from '../helpers/profileRestart';
 import type { IAccountWindowManager } from '../../src/shared/types/window';
 
 /** Two full attempts of the launcher, which gives electron.launch 45 s each time. */
@@ -54,351 +56,296 @@ async function outerStep<T>(
   }
 }
 
-test('built connectivity routes and cancels locally for both real account backends', async ({
-  appPath,
-}, testInfo: TestInfo) => {
-  test.setTimeout(120_000 + LAUNCH_LIMIT_MS);
-  const root = path.resolve(import.meta.dirname, '../..');
-  const profile = await mkdtemp(path.join(tmpdir(), 'gogchat-owned-offline-'));
-  const outerSteps: FinishedStep[] = [];
-  let launched: Awaited<ReturnType<typeof launchElectronAppWithWindow>> | undefined;
-  let report: object = {};
-  try {
-    launched = await outerStep(
-      outerSteps,
-      'launch the app',
-      LAUNCH_LIMIT_MS,
-      launchElectronAppWithWindow({
-        appPath,
-        cwd: root,
-        // The launcher appends the attempt to this path, so both profiles stay inside `profile`.
-        userDataDir: path.join(profile, 'user-data'),
-        env: {
-          ...process.env,
-          NODE_ENV: 'test',
-          TESTING: 'true',
-          CI: 'true',
-          GOGCHAT_DISABLE_PRECONNECT: '1',
-        },
-      })
-    );
-    const app = launched.app;
-    await outerStep(
-      outerSteps,
-      'wait for the test hook',
-      HOOK_LIMIT_MS,
-      expect
-        .poll(() => evaluateWithRequire(app, () => '__gogchatInitialConnectivity' in globalThis), {
-          // Longer than the step, so that the error with the name comes first.
-          timeout: 2 * HOOK_LIMIT_MS,
+/** Answers the launch, which needs a first page. After a request for /stop it drops everyone. */
+async function startLocalServer(): Promise<{ url: string; close: () => void }> {
+  let stopped = false;
+  const server = http.createServer((request, response) => {
+    if (stopped) {
+      request.socket.destroy();
+      return;
+    }
+    stopped = request.url === '/stop';
+    response.writeHead(200, { 'content-type': 'text/html', connection: 'close' });
+    response.end('<title>local</title>');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/`,
+    close: () => {
+      server.closeAllConnections();
+      server.close();
+    },
+  };
+}
+
+for (const backend of ['browser-window', 'web-contents-view'] as const) {
+  test(`a page that fails to load is replaced in its own account, which returns by itself (${backend})`, async ({
+    appPath,
+  }, testInfo: TestInfo) => {
+    test.setTimeout(120_000 + LAUNCH_LIMIT_MS);
+    const root = path.resolve(import.meta.dirname, '../..');
+    const profile = await realpath(await mkdtemp(path.join(tmpdir(), 'gogchat-owned-offline-')));
+    const userDataDir = path.join(profile, 'user-data');
+    const server = await startLocalServer();
+    const outerSteps: FinishedStep[] = [];
+    let launched: Awaited<ReturnType<typeof launchElectronAppWithWindow>> | undefined;
+    let report: object = {};
+    try {
+      seedStoredApp(userDataDir, {
+        useWebContentsView: backend === 'web-contents-view',
+        autoCheckForUpdates: false,
+        autoLaunchAtLogin: false,
+        notificationPermissionRequested: true,
+      });
+      launched = await outerStep(
+        outerSteps,
+        'launch the app',
+        LAUNCH_LIMIT_MS,
+        launchElectronAppWithWindow({
+          appPath,
+          cwd: root,
+          // The launcher appends the attempt to this path, so both profiles stay inside `profile`.
+          userDataDir,
+          env: { ...launchEnv(), CI: 'true', GOGCHAT_TEST_APP_URL: server.url },
         })
-        .toBe(true)
-    );
-    const inApp = evaluateWithRequire(launched.app, async (api) => {
-      const g = globalThis as typeof globalThis & {
-        __gogchatPeekAccountWindowManager: () => IAccountWindowManager | null;
-        __gogchatCreateAccountWindowManager: (factory: {
-          createWindow: (url: string, partition: string) => Electron.BrowserWindow;
-        }) => IAccountWindowManager;
-        __gogchatLoadAccountViewBackend: () => Promise<void>;
-        __gogchatCreateAccountViewManager: (factory: {
-          createWindow: (url: string, partition: string) => Electron.BrowserWindow;
-        }) => IAccountWindowManager;
-        __gogchatInitialConnectivity: {
-          checkForInternet: (manager: IAccountWindowManager) => Promise<void>;
-          scheduleInitialConnectivity: (manager: IAccountWindowManager) => () => void;
-        };
-      };
-      const url = api.require('node:url') as typeof import('node:url');
-      const pathMod = api.require('node:path') as typeof import('node:path');
-      const harness = url.pathToFileURL(
-        pathMod.join(process.cwd(), 'tests/fixtures/electron-harness.html')
-      ).href;
-      const waitForInitialDocument = (contents: Electron.WebContents): Promise<void> => {
-        if (!contents.isLoadingMainFrame() && contents.getURL() !== '') {
-          return Promise.resolve();
-        }
-        return new Promise((resolve, reject) => {
-          const dispose = () => {
-            contents.removeListener('did-finish-load', onLoaded);
-            contents.removeListener('did-fail-load', onFailed);
-          };
-          const onLoaded = () => {
-            dispose();
-            resolve();
-          };
-          const onFailed = (
-            _event: Electron.Event,
-            errorCode: number,
-            errorDescription: string,
-            validatedURL: string,
-            isMainFrame: boolean
-          ) => {
-            if (!isMainFrame) return;
-            dispose();
-            reject(
-              new Error(`Initial document failed: ${errorCode} ${errorDescription} ${validatedURL}`)
-            );
-          };
-          contents.once('did-finish-load', onLoaded);
-          contents.on('did-fail-load', onFailed);
-        });
-      };
-      // evaluateWithRequire sends only the source of this callback to the app, so the helper
-      // that names and limits each wait has to be defined in here.
-      const steps: { backend: string; step: string; ms: number }[] = [];
-      const step = async <T>(backend: string, name: string, wait: Promise<T>): Promise<T> => {
-        const startedAt = performance.now();
-        const elapsed = () => Math.round(performance.now() - startedAt);
-        let limit: NodeJS.Timeout | undefined;
-        try {
-          const value = await Promise.race([
-            wait,
-            new Promise<never>((_resolve, reject) => {
-              limit = setTimeout(() => {
-                reject(new Error(`[${backend}] "${name}" had not finished after ${elapsed()} ms`));
-              }, 15_000);
-            }),
-          ]);
-          steps.push({ backend, step: name, ms: elapsed() });
-          return value;
-        } finally {
-          clearTimeout(limit);
-        }
-      };
-      const pages: { backend: string; account: number; url: string; loading: boolean }[] = [];
-      const recordPages = (backend: string, manager: IAccountWindowManager | null) => {
-        for (const { accountIndex, webContents } of manager?.enumerateAccountWebContents() ?? []) {
-          pages.push({
-            backend,
-            account: accountIndex,
-            url: webContents.getURL(),
-            loading: webContents.isLoading(),
-          });
-        }
-      };
-      const launchedManager = g.__gogchatPeekAccountWindowManager();
-      let failure: string | null = null;
-      let offlineCandidateExists = false;
-      const originalAppPath = api.app.getAppPath();
-      const fsMod: typeof import('node:fs') = api.require('node:fs');
-      // Inside the profile, so that the test removes it even if the app has to be killed.
-      const fixtureAppPath = fsMod.mkdtempSync(
-        pathMod.join(api.app.getPath('userData'), 'gogchat owned #?%-')
       );
-      const net: typeof import('electron').net = api.require('electron').net;
-      const originalFetch = net.fetch;
-      const Notification: typeof import('electron').Notification =
-        api.require('electron').Notification;
-      const originalShow = Notification.prototype.show;
-      const banners: Electron.Notification[] = [];
-      Notification.prototype.show = function () {
-        banners.push(this);
-      };
-      const offlineCandidate = pathMod.join(fixtureAppPath, 'lib/offline/index.html');
-      const rows = [];
-      try {
-        // The default launch never loads the WebContentsView module.
-        await step(
-          'launched app',
-          'load the WebContentsView backend',
-          g.__gogchatLoadAccountViewBackend()
-        );
-        const originalContents = launchedManager?.getAccountWebContents(
-          0 as Parameters<IAccountWindowManager['getAccountWebContents']>[0]
-        );
-        if (!originalContents) throw new Error('original account-0 content missing');
-        await step(
-          'launched app',
-          'initial load of account 0',
-          waitForInitialDocument(originalContents)
-        );
-        await step(
-          'launched app',
-          'second load of account 0',
-          originalContents.loadURL(originalContents.getURL())
-        );
-        fsMod.mkdirSync(pathMod.join(fixtureAppPath, 'lib'));
-        fsMod.cpSync(
-          pathMod.join(process.cwd(), 'lib/offline'),
-          pathMod.join(fixtureAppPath, 'lib/offline'),
-          { recursive: true }
-        );
-        api.app.setAppPath(fixtureAppPath);
-        offlineCandidateExists = fsMod.existsSync(offlineCandidate);
-        for (const backend of ['browser-window', 'web-contents-view'] as const) {
-          const initialLoads = new Map<Electron.WebContents, Promise<void>>();
-          const factory = {
-            createWindow: (target: string, partition: string) => {
-              const window = new api.BrowserWindow({
-                show: false,
-                webPreferences: {
-                  partition,
-                  sandbox: true,
-                  contextIsolation: true,
-                  nodeIntegration: false,
-                  webSecurity: true,
-                },
-              });
-              initialLoads.set(window.webContents, window.loadURL(target));
-              return window;
-            },
-          };
-          const manager =
-            backend === 'browser-window'
-              ? g.__gogchatCreateAccountWindowManager(factory)
-              : g.__gogchatCreateAccountViewManager(factory);
-          const zero = 0 as Parameters<IAccountWindowManager['getAccountWebContents']>[0];
-          let dispose = () => {};
+      const app = launched.app;
+      await outerStep(
+        outerSteps,
+        'wait for the connectivity handler',
+        HOOK_LIMIT_MS,
+        expect
+          .poll(() => app.evaluate(({ ipcMain }) => ipcMain.listenerCount('checkIfOnline')), {
+            // Longer than the step, so that the error with the name comes first.
+            timeout: 2 * HOOK_LIMIT_MS,
+          })
+          .toBe(1)
+      );
+      const inApp = evaluateWithRequire(app, async (api) => {
+        const electron: typeof import('electron') = api.require('electron');
+        const { net, session, Notification } = electron;
+        const url = api.require('node:url') as typeof import('node:url');
+        const pathMod = api.require('node:path') as typeof import('node:path');
+        const manager = (
+          Reflect.get(globalThis, '__gogchatGetAccountWindowManager') as () => IAccountWindowManager
+        )();
+        type Index = Parameters<IAccountWindowManager['getAccountWebContents']>[0];
+        const zero = 0 as Index;
+        const one = 1 as Index;
+        const chat = 'https://chat.google.com/';
+        const localUrl = process.env['GOGCHAT_TEST_APP_URL'] ?? '';
+        const offlinePage = url.pathToFileURL(
+          pathMod.join(process.cwd(), 'lib/offline/index.html')
+        ).href;
+
+        // evaluateWithRequire sends only the source of this callback to the app, so the helper
+        // that names and limits each wait has to be defined in here.
+        const backendName = manager.enumerateAccountWebContents()[0]?.backend ?? 'no account';
+        const steps: { backend: string; step: string; ms: number }[] = [];
+        const step = async <T>(name: string, wait: Promise<T>): Promise<T> => {
+          const startedAt = performance.now();
+          const elapsed = () => Math.round(performance.now() - startedAt);
+          let limit: NodeJS.Timeout | undefined;
           try {
-            manager.createAccountWindow(harness, zero);
-            const contents = manager.getAccountWebContents(zero);
-            if (!contents) throw new Error('account content missing');
-            await step(
-              backend,
-              'initial load of account 0',
-              initialLoads.get(contents) ?? waitForInitialDocument(contents)
-            );
-            const host = manager.getAccountWindow(zero);
-            const hostBefore = host?.webContents.getURL();
-            let probes = 0;
-            net.fetch = async (input, init) => {
-              const requestUrl = input instanceof Request ? input.url : String(input);
-              if (requestUrl !== 'https://www.google.com/generate_204') {
-                return originalFetch(input, init);
-              }
-              probes += 1;
-              return new Response(null, { status: 503 });
-            };
-            const bannersBefore = banners.length;
-            await step(
-              backend,
-              'connectivity check that opens the offline page',
-              g.__gogchatInitialConnectivity.checkForInternet(manager)
-            );
-            const initialBannerCount = banners.length - bannersBefore;
-            const initialProbes = probes;
-            const routedUrl = contents.getURL();
-            const hostAfter = host?.webContents.getURL();
-            const partition =
-              contents.session ===
-              api.require('electron').session.fromPartition('persist:account-0');
-            const secondary = 2 as Parameters<IAccountWindowManager['getAccountWebContents']>[0];
-            manager.createAccountWindow(harness, secondary);
-            const secondaryContents = manager.getAccountWebContents(secondary);
-            if (!secondaryContents) throw new Error('secondary account content missing');
-            await step(
-              backend,
-              'initial load of account 2',
-              initialLoads.get(secondaryContents) ?? waitForInitialDocument(secondaryContents)
-            );
-            const distinctPartition =
-              secondaryContents.session !== contents.session &&
-              secondaryContents.session ===
-                api.require('electron').session.fromPartition('persist:account-2');
-            manager.focusAccount(secondary);
-            const banner = banners.at(-1);
-            if (!banner) throw new Error('offline banner was not shown');
-            banner.emit('click');
-            const account0VisibleAfterClick = manager.isAccountVisible(zero);
-            await step(backend, 'load account 0 after the banner', contents.loadURL(harness));
-            probes = 0;
-            dispose = g.__gogchatInitialConnectivity.scheduleInitialConnectivity(manager);
-            await step(
-              backend,
-              'load account 0 while a check is scheduled',
-              contents.loadURL(harness)
-            );
-            await step(
-              backend,
-              'let the check of the replaced page pass',
-              new Promise((resolve) => setTimeout(resolve, 3100))
-            );
-            const navigationRaceProbes = probes;
-            dispose();
-            probes = 0;
-            dispose = g.__gogchatInitialConnectivity.scheduleInitialConnectivity(manager);
-            manager.dehydrateAccount(zero);
-            await step(
-              backend,
-              'let the check of the parked account pass',
-              new Promise((resolve) => setTimeout(resolve, 3100))
-            );
-            const dehydrateRaceProbes = probes;
-            const dehydrated = manager.isDehydrated(zero);
-            rows.push({
-              backend,
-              routedUrl,
-              hostBefore,
-              hostAfter,
-              partition,
-              distinctPartition,
-              account0VisibleAfterClick,
-              initialProbes,
-              initialBannerCount,
-              navigationRaceProbes,
-              dehydrateRaceProbes,
-              dehydrated,
-            });
+            const value = await Promise.race([
+              wait,
+              new Promise<never>((_resolve, reject) => {
+                limit = setTimeout(() => {
+                  reject(
+                    new Error(`[${backendName}] "${name}" had not finished after ${elapsed()} ms`)
+                  );
+                }, 15_000);
+              }),
+            ]);
+            steps.push({ backend: backendName, step: name, ms: elapsed() });
+            return value;
           } finally {
-            recordPages(backend, manager);
-            dispose();
-            manager.destroyAll();
+            clearTimeout(limit);
           }
+        };
+
+        const pageOf = (index: Index): Electron.WebContents => {
+          const contents = manager.getAccountWebContents(index);
+          if (!contents) throw new Error(`account ${index} has no page`);
+          return contents;
+        };
+        /** Resolves once `contents` has completely loaded this address. */
+        const loaded = (contents: Electron.WebContents, address: string): Promise<void> =>
+          new Promise((resolve) => {
+            const check = () => {
+              if (contents.getURL() !== address || contents.isLoadingMainFrame()) return;
+              contents.removeListener('did-stop-loading', check);
+              resolve();
+            };
+            contents.on('did-stop-loading', check);
+            check();
+          });
+        /** The offline page after this many failures, with its own timer stopped. */
+        const offline = async (contents: Electron.WebContents, failures: number): Promise<void> => {
+          await loaded(contents, `${offlinePage}#${failures}`);
+          await contents.executeJavaScript(
+            'for (let id = setTimeout(() => {}); id > 0; id--) clearTimeout(id); void 0;'
+          );
+        };
+        const retry = (contents: Electron.WebContents): Promise<void> =>
+          contents.executeJavaScript(`document.getElementById('retry-btn').click()`);
+        /** Chat answers in this account, or its network is down. Nothing leaves the machine. */
+        const setNetwork = async (index: Index, up: boolean): Promise<void> => {
+          const accountSession = session.fromPartition(`persist:account-${index}`);
+          if (accountSession.protocol.isProtocolHandled('https')) {
+            accountSession.protocol.unhandle('https');
+          }
+          if (!up) {
+            // No program listens there. enableNetworkEmulation has no effect in Electron 44.
+            await accountSession.setProxy({ proxyRules: '127.0.0.1:9' });
+            return;
+          }
+          accountSession.protocol.handle(
+            'https',
+            () => new Response('<title>Chat</title>', { headers: { 'content-type': 'text/html' } })
+          );
+        };
+        const navigationsOf = (contents: Electron.WebContents): string[] => {
+          const seen: string[] = [];
+          contents.on('did-start-navigation', (details) => {
+            if (details.isMainFrame && !details.isSameDocument) seen.push(details.url);
+          });
+          return seen;
+        };
+
+        const pages: { backend: string; account: number; url: string; loading: boolean }[] = [];
+        const originalFetch = net.fetch;
+        const originalShow = Notification.prototype.show;
+        const banners: Electron.Notification[] = [];
+        const seen: Record<string, unknown> = {};
+        let checks = 0;
+        let checkStatus = 204;
+        let failure: string | null = null;
+        try {
+          Notification.prototype.show = function () {
+            banners.push(this);
+          };
+          net.fetch = async () => {
+            checks += 1;
+            return new Response(null, { status: checkStatus });
+          };
+          const host = manager.getAccountWindow(zero)?.webContents;
+          seen['backend'] = backendName;
+          seen['hostBefore'] = host === pageOf(zero) ? null : host?.getURL();
+
+          // Account 0 fails on a reload, account 1 on its first page.
+          await originalFetch(`${localUrl}stop`);
+          const first = pageOf(zero);
+          await step('first page of account 0', loaded(first, localUrl));
+          first.reload();
+          manager.createAccountWindow(localUrl, one);
+          const second = pageOf(one);
+          await step(
+            'offline page of both accounts',
+            Promise.all([offline(first, 1), offline(second, 1)])
+          );
+          seen['checksBeforeOfflinePage'] = checks;
+          seen['bannersForBoth'] = banners.length;
+          seen['ownSessions'] =
+            first.session === session.fromPartition('persist:account-0') &&
+            second.session === session.fromPartition('persist:account-1');
+
+          manager.focusAccount(one);
+          banners[0]?.emit('click');
+          seen['focusedByBanner'] =
+            manager.isAccountVisible(zero) &&
+            manager.getMostRecentWindow() === manager.getAccountWindow(zero);
+
+          await setNetwork(zero, false);
+          await retry(first);
+          await step('account 0 again, whose check succeeds and Chat fails', offline(first, 2));
+
+          await setNetwork(one, true);
+          const navigations = navigationsOf(second);
+          await retry(second);
+          await step('Chat in account 1', loaded(second, chat));
+          seen['returnedWith'] = [...navigations];
+          seen['otherAccount'] = first.getURL().slice(offlinePage.length);
+          seen['bannerStillOpen'] = banners.length;
+
+          // The check that used to run 3 seconds after the launch replaced working pages.
+          checks = 0;
+          checkStatus = 503;
+          await step(
+            'a blocked connectivity check',
+            new Promise((resolve) => setTimeout(resolve, 3100))
+          );
+          seen['checksOnWorkingPage'] = checks;
+          seen['workingPage'] = second.getURL();
+
+          await setNetwork(one, false);
+          second.reload();
+          await step('account 1 after a reload without network', offline(second, 1));
+
+          await setNetwork(one, true);
+          await step('Chat in account 1 before parking', second.loadURL(chat));
+          await setNetwork(one, false);
+          manager.dehydrateAccount(one);
+          seen['parked'] = manager.isDehydrated(one);
+          const parkedPage = manager.getAccountWebContents(one);
+          seen['parkedPage'] = parkedPage !== null;
+          parkedPage?.reload();
+          await step('a parked account', new Promise((resolve) => setTimeout(resolve, 3100)));
+          manager.hydrateAccount(one);
+          await step('account 1 back without network', offline(pageOf(one), 1));
+
+          seen['hostAfter'] = host === pageOf(zero) ? null : host?.getURL();
+          seen['bannersInTotal'] = banners.length;
+        } catch (error) {
+          failure = String(error);
+        } finally {
+          for (const { accountIndex, webContents } of manager.enumerateAccountWebContents()) {
+            pages.push({
+              backend: backendName,
+              account: accountIndex,
+              url: webContents.getURL(),
+              loading: webContents.isLoading(),
+            });
+          }
+          net.fetch = originalFetch;
+          Notification.prototype.show = originalShow;
         }
-      } catch (error) {
-        failure = String(error);
-      } finally {
-        recordPages('launched app', launchedManager);
-        net.fetch = originalFetch;
-        Notification.prototype.show = originalShow;
-        api.app.setAppPath(originalAppPath);
-        fsMod.rmSync(fixtureAppPath, { recursive: true, force: true });
+        return { failure, steps, pages, seen };
+      });
+      const results = await outerStep(outerSteps, 'run the backend', IN_APP_LIMIT_MS, inApp);
+      report = results;
+      if (results.failure) {
+        // The CI log shows the error but not the attachment, so the error carries the list too.
+        const { steps, pages } = results;
+        throw new Error(`${results.failure}\n${JSON.stringify({ steps, pages }, null, 2)}`);
       }
-      return {
-        failure,
-        steps,
-        pages,
-        originalAppPath,
-        fixtureAppPath,
-        offlineCandidate,
-        offlineCandidateExists,
-        rows,
-      };
-    });
-    const results = await outerStep(outerSteps, 'run both backends', IN_APP_LIMIT_MS, inApp);
-    report = results;
-    if (results.failure) {
-      // The CI log shows the error but not the attachment, so the error carries the list too.
-      const { steps, pages } = results;
-      throw new Error(`${results.failure}\n${JSON.stringify({ steps, pages }, null, 2)}`);
+      const { hostBefore, hostAfter, ...seen } = results.seen;
+      expect(hostAfter).toBe(hostBefore);
+      expect(seen).toEqual({
+        backend,
+        checksBeforeOfflinePage: 0,
+        bannersForBoth: 1,
+        ownSessions: true,
+        focusedByBanner: true,
+        returnedWith: ['https://chat.google.com/'],
+        otherAccount: '#2',
+        bannerStillOpen: 1,
+        checksOnWorkingPage: 0,
+        workingPage: 'https://chat.google.com/',
+        parked: true,
+        parkedPage: backend === 'web-contents-view',
+        bannersInTotal: 1,
+      });
+      await outerStep(outerSteps, 'close the app', CLOSE_LIMIT_MS, app.close());
+    } finally {
+      // Ends the process when the case failed or the app did not close in time.
+      if (launched) await closeElectronApp(launched.app);
+      server.close();
+      await testInfo.attach('account-owned-offline-routing-lifetime.json', {
+        body: Buffer.from(JSON.stringify({ outerSteps, ...report }, null, 2)),
+        contentType: 'application/json',
+      });
+      await rm(profile, { recursive: true, force: true });
     }
-    expect(results.rows).toHaveLength(2);
-    for (const row of results.rows) {
-      expect(row.routedUrl).toBe(pathToFileURL(results.offlineCandidate).href);
-      expect(row.partition).toBe(true);
-      expect(row.distinctPartition).toBe(true);
-      expect(row.initialProbes).toBe(2);
-      expect(row.initialBannerCount).toBe(1);
-      expect(row.navigationRaceProbes).toBe(0);
-      if (row.backend === 'web-contents-view') {
-        expect(row.account0VisibleAfterClick).toBe(true);
-        expect(row.hostAfter).toBe(row.hostBefore);
-        expect(row.dehydrated).toBe(false);
-        expect(row.dehydrateRaceProbes).toBe(2);
-      } else {
-        expect(row.dehydrated).toBe(true);
-        expect(row.dehydrateRaceProbes).toBe(0);
-      }
-    }
-    await outerStep(outerSteps, 'close the app', CLOSE_LIMIT_MS, app.close());
-  } finally {
-    // Ends the process when the case failed or the app did not close in time.
-    if (launched) await closeElectronApp(launched.app);
-    await testInfo.attach('account-owned-offline-routing-lifetime.json', {
-      body: Buffer.from(JSON.stringify({ outerSteps, ...report }, null, 2)),
-      contentType: 'application/json',
-    });
-    await rm(profile, { recursive: true, force: true });
-  }
-});
+  });
+}

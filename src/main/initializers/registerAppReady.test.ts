@@ -1,5 +1,7 @@
+import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { asType } from '../../shared/typeUtils.js';
 import { asAccountIndex } from '../../shared/types/branded.js';
 import type { registerAppReady as RegisterAppReady } from './registerAppReady.js';
 import type {
@@ -121,6 +123,7 @@ const mocks = vi.hoisted(() => {
       order.push(`mark:${name}`);
     }),
     sampleAllRenderers: vi.fn(),
+    showOfflinePage: vi.fn(async () => {}),
   };
 });
 
@@ -162,6 +165,7 @@ vi.mock('../utils/platform/windowUtils.js', () => ({
 vi.mock('../utils/account/retainedAccounts.js', () => ({
   listRetainedAccountIndices: mocks.listRetainedAccountIndices,
 }));
+vi.mock('../features/inOnline.js', () => ({ showOfflinePage: mocks.showOfflinePage }));
 vi.mock('../utils/account/cacheWarmer.js', () => ({
   warmInitialIcons: mocks.warmInitialIcons,
   warmSoonDeferredIcons: mocks.warmSoonDeferredIcons,
@@ -209,7 +213,9 @@ function flushImmediate(): void {
   }
 }
 
-async function runReady(): Promise<void> {
+async function runReady(
+  registerCleanupTask: (name: string, cleanup: () => void) => void = vi.fn()
+): Promise<void> {
   let readyHandler: ReadyHandler | undefined;
   mocks.app.whenReady.mockImplementation(() => ({
     then(handler: ReadyHandler) {
@@ -229,7 +235,7 @@ async function runReady(): Promise<void> {
     windowFactory: { createWindow: vi.fn() },
     setMainWindow: vi.fn(),
     getMainWindow: vi.fn(() => mocks.mainWindow as never),
-    registerCleanupTask: vi.fn(),
+    registerCleanupTask,
   });
 
   await vi.waitFor(() => {
@@ -356,6 +362,51 @@ describe('registerAppReady characterization', () => {
     expect(mocks.armPerformanceFinalizer).toHaveBeenCalledTimes(1);
   });
 
+  describe('failed account loads', () => {
+    /** Account 0 whose first page is refused before `createAccountWindow` has returned. */
+    const refuseFirstPage = async (): Promise<EventEmitter> => {
+      const { notifyAccountWebContentsCreated } =
+        await import('../utils/account/accountWebContentsHooks.js');
+      const page = Object.assign(new EventEmitter(), { isDestroyed: () => false });
+      mocks.createAccountWindow.mockImplementation(() => {
+        notifyAccountWebContentsCreated({
+          accountIndex: asAccountIndex(0),
+          webContents: asType<Electron.WebContents>(page),
+          backend: 'browser-window',
+        });
+        page.emit('did-fail-load', {}, -102, 'ERR_CONNECTION_REFUSED', 'https://a.test/', true);
+        page.emit('did-stop-loading');
+        return mocks.mainWindow;
+      });
+      return page;
+    };
+
+    it('shows the offline page even when the connection is refused at once', async () => {
+      const page = await refuseFirstPage();
+      const registerCleanupTask = vi.fn<(name: string, cleanup: () => void) => void>();
+      await runReady(registerCleanupTask);
+      await vi.waitFor(() => expect(mocks.showOfflinePage).toHaveBeenCalledTimes(1));
+      expect(mocks.showOfflinePage).toHaveBeenCalledWith(
+        mocks.accountWindowManager,
+        expect.objectContaining({ accountIndex: 0, webContents: page })
+      );
+
+      registerCleanupTask.mock.calls.find(([name]) => name === 'failedLoads')?.[1]();
+      expect(page.eventNames()).toEqual([]);
+    });
+
+    it('logs without details when the offline page cannot be shown', async () => {
+      mocks.showOfflinePage.mockRejectedValueOnce(makeSecretError());
+      await refuseFirstPage();
+      await runReady();
+      await vi.waitFor(() =>
+        expect(messagesAt(spiesOf(log), 'error')).toEqual([
+          '[Main] Failed to show the offline page:',
+        ])
+      );
+      expectNoSentinels(spiesOf(log), 1);
+    });
+  });
   it('keeps primary startup and other retained accounts usable when one restore fails', async () => {
     mocks.listRetainedAccountIndices.mockReturnValue([0, 2, 7]);
     mocks.accountWindowManager.createAccountWindow.mockImplementationOnce(() => {

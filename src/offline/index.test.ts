@@ -31,6 +31,7 @@ describe('offline page recovery UI', () => {
   beforeEach(async () => {
     vi.useFakeTimers();
     addListener = vi.spyOn(window, 'addEventListener');
+    window.history.replaceState(null, '', '#1');
     document.body.innerHTML = '<div id="retry-status"></div><button id="retry-btn">Retry</button>';
     btn = document.getElementById('retry-btn') as typeof btn;
     status = document.getElementById('retry-status') as HTMLElement;
@@ -60,6 +61,65 @@ describe('offline page recovery UI', () => {
       expect(onCheck).toHaveBeenCalledTimes(index + 1);
       fail({ outcome: 'timeout' });
     }
+  });
+
+  /** Load the page again at an address the app has chosen. */
+  const openAt = async (hash: string) => {
+    vi.clearAllTimers();
+    for (const [type, listener] of addListener.mock.calls) {
+      window.removeEventListener(type, listener);
+    }
+    window.history.replaceState(null, '', hash || window.location.pathname);
+    vi.resetModules();
+    await import('./index.js');
+  };
+
+  it.each([
+    ['#1', 5],
+    ['#2', 10],
+    ['#4', 40],
+    ['#5', 60],
+    ['#250', 60],
+    ['', 5],
+    ['#0', 5],
+    ['#-7', 5],
+    ['#x', 5],
+  ])('takes its first wait from the number of failures in %j', async (hash, seconds) => {
+    await openAt(hash);
+    const onCheck = countChecks();
+    vi.advanceTimersByTime(seconds * 1000 - 1);
+    expect(onCheck).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(onCheck).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the number of failures in its address, without clicks and online events', async () => {
+    await openAt('#3');
+    const entries = window.history.length;
+    btn.click();
+    fail();
+    goOnline();
+    fail();
+    expect(window.location.hash).toBe('#3');
+
+    vi.advanceTimersByTime(20_000);
+    expect(window.location.hash).toBe('#3');
+    fail();
+    expect(window.location.hash).toBe('#4');
+    vi.advanceTimersByTime(40_000);
+    fail();
+    expect(window.location.hash).toBe('#5');
+    expect(window.history.length).toBe(entries);
+  });
+
+  it('has its full budget of automatic checks whatever the address says', async () => {
+    await openAt('#99');
+    const onCheck = countChecks();
+    for (let i = 0; i < 101; i++) {
+      vi.advanceTimersByTime(60_000);
+      fail();
+    }
+    expect(onCheck).toHaveBeenCalledTimes(100);
   });
 
   it('starts the same wait again after a manual check', () => {

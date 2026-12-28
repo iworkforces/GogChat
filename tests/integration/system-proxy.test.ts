@@ -172,39 +172,31 @@ test('connectivity and update checks follow the proxy without cookies or cached 
       .poll(
         () =>
           app.evaluate(
-            () =>
-              '__gogchatInitialConnectivity' in globalThis &&
+            ({ ipcMain }) =>
+              ipcMain.listenerCount('checkIfOnline') === 1 &&
               '__gogchatCheckForUpdatesManual' in globalThis
           ),
         { timeout: 15_000 }
       )
       .toBe(true);
 
-    // A navigation ends the check that every launch schedules, so only the calls below count.
-    await app.evaluate(async () => {
+    // The offline page asks the same way, through the bridge of the preload script.
+    const outcomes = await app.evaluate(async () => {
       const manager = (
         Reflect.get(globalThis, '__gogchatGetAccountWindowManager') as () => IAccountWindowManager
       )();
       const contents = manager.enumerateAccountWebContents()[0]?.webContents;
-      await contents?.loadURL(contents.getURL());
+      const check = (attemptId: string): Promise<string> | undefined =>
+        contents?.executeJavaScript(`new Promise((resolve) => {
+          const stop = window.gogchat.onOnlineStatus((status) => {
+            stop();
+            resolve(status.outcome);
+          });
+          window.gogchat.checkIfOnline('${attemptId}');
+        })`);
+      return [await check('proxy-1'), await check('proxy-2')];
     });
-    proxy.requests.length = 0;
-
-    const pages = await app.evaluate(async () => {
-      const manager = (
-        Reflect.get(globalThis, '__gogchatGetAccountWindowManager') as () => IAccountWindowManager
-      )();
-      const { checkForInternet } = Reflect.get(globalThis, '__gogchatInitialConnectivity') as {
-        checkForInternet: (manager: IAccountWindowManager) => Promise<void>;
-      };
-      const page = () => manager.enumerateAccountWebContents()[0]?.webContents.getURL();
-      const before = page();
-      await checkForInternet(manager);
-      await checkForInternet(manager);
-      return { before, after: page() };
-    });
-    expect(pages.after).toBe(pages.before);
-    // An offline verdict would have asked a second time per check.
+    expect(outcomes).toEqual(['online', 'online']);
     expect(proxy.requests.map(({ target }) => target)).toEqual([CONNECTIVITY, CONNECTIVITY]);
 
     await manualCheckResult(app, 'New release available');

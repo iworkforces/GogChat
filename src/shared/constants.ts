@@ -58,7 +58,6 @@ export const TIMING = {
 
   // Timeouts
   CONNECTIVITY_CHECK: 5000,
-  CONNECTIVITY_CHECK_FAST: 3000,
   /**
    * After a Chat Web Notification bridge show, suppress unread-delta
    * synthetic banners for this long to avoid double banners.

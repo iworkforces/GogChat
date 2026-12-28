@@ -1,6 +1,5 @@
 import type { BrowserWindow, IpcMainEvent, WebContents } from 'electron';
 import { Notification, app, net } from 'electron';
-import fs from 'fs';
 import path from 'path';
 import { pathToFileURL } from 'node:url';
 import log from 'electron-log';
@@ -12,9 +11,9 @@ import { defineIPC } from '../utils/ipc/defineIPC.js';
 import { createTrackedTimeout, cancelTrackedTimeout } from '../utils/lifecycle/resourceCleanup.js';
 import { getIconCache } from '../utils/platform/iconCache.js';
 import type { IAccountWindowManager } from '../../shared/types/window.js';
-import { asAccountIndex } from '../../shared/types/branded.js';
+import type { AccountIndex } from '../../shared/types/branded.js';
 import { loadAccountURLAndWait } from '../utils/account/accountNavigation.js';
-import { asType } from '../../shared/typeUtils.js';
+import type { FailedLoad } from '../utils/account/failedLoads.js';
 
 let checkIfOnlineCleanup: (() => void) | null = null;
 
@@ -93,8 +92,8 @@ function isHttpErrorStatus(status: unknown): status is number {
  * `externalSignal` settles as `cancelled`.
  */
 const probeOnline = async (
-  timeout: number = TIMING.CONNECTIVITY_CHECK_FAST,
-  externalSignal?: AbortSignal
+  timeout: number,
+  externalSignal: AbortSignal
 ): Promise<ProbeSettlement> => {
   const controller = new AbortController();
   let deadlineElapsed = false;
@@ -106,13 +105,11 @@ const probeOnline = async (
     controller.abort();
   };
 
-  if (externalSignal) {
-    if (externalSignal.aborted) {
-      clearTimeout(timeoutId);
-      return CANCELLED;
-    }
-    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  if (externalSignal.aborted) {
+    clearTimeout(timeoutId);
+    return CANCELLED;
   }
+  externalSignal.addEventListener('abort', onExternalAbort, { once: true });
 
   try {
     const response = await net.fetch('https://www.google.com/generate_204', {
@@ -121,7 +118,7 @@ const probeOnline = async (
       cache: 'no-store',
       credentials: 'omit',
     });
-    if (externalSignal?.aborted) {
+    if (externalSignal.aborted) {
       return CANCELLED;
     }
     if (deadlineElapsed) {
@@ -134,7 +131,7 @@ const probeOnline = async (
       ? { outcome: 'http-error', httpStatus: response.status }
       : { outcome: 'network-error' };
   } catch {
-    if (externalSignal?.aborted) {
+    if (externalSignal.aborted) {
       return CANCELLED;
     }
     const settlement: ProbeSettlement = deadlineElapsed
@@ -144,7 +141,7 @@ const probeOnline = async (
     return settlement;
   } finally {
     clearTimeout(timeoutId);
-    externalSignal?.removeEventListener('abort', onExternalAbort);
+    externalSignal.removeEventListener('abort', onExternalAbort);
   }
 };
 
@@ -274,132 +271,71 @@ function startSenderProbe(attemptId: string, event: IpcMainEvent): void {
   );
 }
 
-function captureInitialDocument(manager: IAccountWindowManager) {
-  const accountIndex = asAccountIndex(0);
-  const contents = manager.getAccountWebContents(accountIndex);
-  const controller = new AbortController();
-  let active = true;
-  let expectedNavigation: string | null = null;
-  let delay: NodeJS.Timeout | null = null;
-  let notification: Notification | null = null;
+interface OfflineAccount {
+  accountIndex: AccountIndex;
+  /** Failures in a row, as the page's address says. */
+  failures: number;
+  stop: () => void;
+}
 
-  const disposeBanner = (): void => {
-    notification?.removeListener('click', onClick);
-    notification?.close();
-    notification = null;
-  };
-  const dispose = (): void => {
-    if (!active) return;
-    active = false;
-    controller.abort();
-    if (delay) cancelTrackedTimeout(delay);
-    delay = null;
-    contents?.removeListener('did-start-navigation', onNavigation);
-    contents?.removeListener('destroyed', dispose);
-    disposeBanner();
-  };
-  const isCurrent = (): boolean => {
-    if (
-      !active ||
-      !contents ||
-      contents.isDestroyed() ||
-      manager.isDehydrated(accountIndex) ||
-      manager.getAccountWebContents(accountIndex) !== contents
-    ) {
-      dispose();
-      return false;
-    }
-    return true;
-  };
-  const onClick = (): void => {
-    if (isCurrent()) manager.focusAccount(accountIndex);
-    disposeBanner();
-  };
-  const onNavigation = (details: { isMainFrame: boolean; url: string }): void => {
-    if (!details.isMainFrame) return;
-    if (expectedNavigation === details.url) {
-      expectedNavigation = null;
-      return;
-    }
-    dispose();
-  };
-  if (isCurrent()) {
-    contents?.on('did-start-navigation', onNavigation);
-    contents?.once('destroyed', dispose);
-  }
+/** Accounts without a connection, from their first failed load until another page has loaded. */
+const offlineAccounts = new Map<WebContents, OfflineAccount>();
+/** One for all accounts. It closes when the last of them is back. */
+let offlineNotification: Notification | null = null;
 
-  const run = async (): Promise<void> => {
-    if (!isCurrent()) return;
-    const fast = await probeOnline(TIMING.CONNECTIVITY_CHECK_FAST, controller.signal);
-    if (!isCurrent() || fast.outcome === 'cancelled') return;
-    if (fast.outcome === 'online') {
-      dispose();
-      return;
-    }
-    const confirmation = await probeOnline(TIMING.CONNECTIVITY_CHECK, controller.signal);
-    if (!isCurrent() || confirmation.outcome === 'cancelled') return;
-    if (confirmation.outcome === 'online') {
-      dispose();
-      return;
-    }
-    const offlinePagePath = path.join(app.getAppPath(), 'lib/offline/index.html');
-    if (fs.existsSync(offlinePagePath)) {
-      expectedNavigation = pathToFileURL(offlinePagePath).href;
-      const loaded = await loadAccountURLAndWait(manager, accountIndex, expectedNavigation);
-      expectedNavigation = null;
-      if (!isCurrent()) return;
-      if (!loaded) {
-        dispose();
-        return;
-      }
-    } else {
-      log.error(
-        `[Connectivity] Offline page missing at ${offlinePagePath} - staying on current page`
-      );
-    }
-    if (!isCurrent()) return;
-    notification = new Notification({
-      title: 'GogChat',
-      body: `You are offline.\nCheck your internet connection.`,
-      silent: true,
-      timeoutType: 'default',
-      icon: getIconCache().getIcon('resources/icons/normal/256.png'),
-    });
-    notification.on('click', onClick);
-    notification.show();
+/**
+ * Put the offline page in the place of an account page that could not be loaded. The number of
+ * failures in a row stands behind the `#` of its address. The page adds its own failed checks
+ * there, so that its waits keep growing when a check succeeds and Chat fails again.
+ */
+export async function showOfflinePage(
+  manager: IAccountWindowManager,
+  { accountIndex, webContents, isCurrent }: FailedLoad
+): Promise<void> {
+  if (!isCurrent()) return;
+  const page = pathToFileURL(path.join(app.getAppPath(), 'lib/offline/index.html')).href;
+  const known = offlineAccounts.get(webContents);
+  const failures = (known?.failures ?? 0) + 1;
+  const loaded = await loadAccountURLAndWait(manager, accountIndex, `${page}#${failures}`);
+  // Refused on a Google sign-in page, or replaced by another navigation.
+  if (!loaded || known || webContents.isDestroyed()) return;
+
+  const onNavigate = (_event: unknown, url: string): void => {
+    if (url.startsWith(`${page}#`)) account.failures = Number(url.slice(page.length + 1));
+    else account.stop();
   };
-  return {
-    run,
-    dispose,
-    schedule: () => {
-      if (isCurrent())
-        delay = createTrackedTimeout(
-          () => {
-            delay = null;
-            void run().catch((error: unknown) => {
-              dispose();
-              log.error('[Connectivity] Failed to check internet:', error);
-            });
-          },
-          3000,
-          'initial-connectivity-check'
-        );
+  const account: OfflineAccount = {
+    accountIndex,
+    failures,
+    stop: () => {
+      webContents.removeListener('did-navigate', onNavigate);
+      webContents.removeListener('did-navigate-in-page', onNavigate);
+      webContents.removeListener('destroyed', account.stop);
+      offlineAccounts.delete(webContents);
+      if (offlineAccounts.size > 0) return;
+      offlineNotification?.close();
+      offlineNotification = null;
     },
   };
+  offlineAccounts.set(webContents, account);
+  webContents.on('did-navigate', onNavigate);
+  webContents.on('did-navigate-in-page', onNavigate);
+  webContents.once('destroyed', account.stop);
+
+  if (offlineNotification) return;
+  offlineNotification = new Notification({
+    title: 'GogChat',
+    body: `You are offline.\nCheck your internet connection.`,
+    silent: true,
+    timeoutType: 'default',
+    icon: getIconCache().getIcon('resources/icons/normal/256.png'),
+  });
+  offlineNotification.on('click', () => {
+    const [first] = offlineAccounts.values();
+    if (first) manager.focusAccount(first.accountIndex);
+  });
+  offlineNotification.show();
 }
-
-export function scheduleInitialConnectivity(manager: IAccountWindowManager): () => void {
-  const owner = captureInitialDocument(manager);
-  owner.schedule();
-  return () => {
-    owner.dispose();
-    cleanupConnectivityHandler();
-  };
-}
-
-const checkForInternet = (manager: IAccountWindowManager): Promise<void> =>
-  captureInitialDocument(manager).run();
-
 /**
  * Setup IPC handlers for connectivity checks
  */
@@ -434,6 +370,7 @@ export function cleanupConnectivityHandler(): void {
   try {
     log.debug('[Connectivity] Cleaning up connectivity handler');
     abortAllProbes();
+    for (const account of offlineAccounts.values()) account.stop();
     if (checkIfOnlineCleanup) {
       checkIfOnlineCleanup();
       checkIfOnlineCleanup = null;
@@ -442,18 +379,4 @@ export function cleanupConnectivityHandler(): void {
   } catch (error: unknown) {
     log.error('[Connectivity] Failed to cleanup connectivity handler:', error);
   }
-}
-
-export { checkForInternet };
-
-if (process.env['TESTING'] === 'true') {
-  const testGlobal = asType<
-    typeof globalThis & {
-      __gogchatInitialConnectivity?: {
-        checkForInternet: typeof checkForInternet;
-        scheduleInitialConnectivity: typeof scheduleInitialConnectivity;
-      };
-    }
-  >(globalThis);
-  testGlobal.__gogchatInitialConnectivity = { checkForInternet, scheduleInitialConnectivity };
 }
