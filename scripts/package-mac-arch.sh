@@ -27,5 +27,6 @@ else
     -u APPLE_ID -u APPLE_TEAM_ID -u APPLE_APP_PASSWORD \
     BUILD_ENV="${BUILD_ENV}" \
     CSC_IDENTITY_AUTO_DISCOVERY=false \
-    electron-builder --config electron-builder.sign.yml --mac --"${ARCH}" --publish never
+    electron-builder --config electron-builder.adhoc.yml --mac --"${ARCH}" --publish never
+  bash scripts/verify-mac-adhoc-seal.sh "${ARCH}"
 fi

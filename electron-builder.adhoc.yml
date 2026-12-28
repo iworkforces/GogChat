@@ -1,0 +1,10 @@
+# Electron Builder Configuration - ad-hoc signature for builds without a Developer ID.
+# It seals the bundle, but Gatekeeper does not trust it, so these builds stay "unsigned".
+extends: electron-builder.yml
+
+mac:
+  identity: '-'
+  # Ad-hoc frameworks share no team ID. Hardened runtime would refuse to load them.
+  hardenedRuntime: false
+  # An ad-hoc signature counts as signed, which would start electron-builder's notarization.
+  notarize: false

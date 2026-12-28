@@ -22,7 +22,8 @@ Scripts drive the dual Rsbuild pipeline, feature-plan generation, packaging, not
 
 ### Packaging and release
 
-- `package-mac-arch.sh` - shared arch-pinned macOS release package helper (`arm64` or `x64`): `build:prod`, signing preflight, single-arch electron-builder with `--publish never`.
+- `package-mac-arch.sh` - shared arch-pinned macOS release package helper (`arm64` or `x64`): `build:prod`, signing preflight, single-arch electron-builder with `--publish never`. Uses `electron-builder.sign.yml` with `MAC_CSC_LINK`, otherwise `electron-builder.adhoc.yml`.
+- `verify-mac-adhoc-seal.sh` — takes `arm64` or `x64` and fails unless that `dist/` app passes `codesign --verify --deep --strict` with an ad-hoc signature and no hardened runtime. Called by both unsigned package paths. Does not prove that the app starts.
 - `mac-release-signing.js` / `verify-mac-release-signing.js` — credential pair policy + codesign/spctl/stapler on that job's `dist/`.
 - `release-artifact-sidecar.js` — schema owner (`schemaVersion` 1). Fields: `schemaVersion`, `sourceSha`, `packageVersion`, `platform`, `arch`, `basename`, `size`, `sha256`. Extra/missing fields are malformed. Unsigned metadata, not an attestation or packaged-runtime proof.
 - `verify-macos-package-artifacts.js` — DMG basenames, required arm64/x64, no `amd64`/`ia32`/`universal`. After those checks pass, writes or validates one sidecar per accepted DMG when `--source-sha` and `--package-version` are both set.
