@@ -123,7 +123,6 @@ node scripts/check-perf-budget.js performance-metrics.json
 
 ## NOTES
 
-- `tsc -b` emits into `lib/` and **overwrites** the Rsbuild bundle — measure `mainBundleSize` only after `build:prod`.
 - CI is unauthenticated. Authenticated first-interaction is `scripts/release-auth-readiness-benchmark.js`.
 - `mac/` is docs-only. Plans under `docs/plans/` have stale checkboxes; product is 3.21.4 on `develop`.
 - Evidence classes (do not substitute): source-unit ≠ built-CJS ≠ packaged-presence ≠ packaged-runtime ≠ headless ≠ workflow.

@@ -3,11 +3,9 @@
   "compilerOptions": {
     "lib": ["ES2025", "DOM"],
     "allowSyntheticDefaultImports": true,
-    "declaration": false,
     "forceConsistentCasingInFileNames": true,
     "moduleResolution": "nodenext",
-    "newLine": "lf",
-    "noEmitOnError": true,
+    "noEmit": true,
     "noFallthroughCasesInSwitch": true,
     "noImplicitOverride": true,
     "noImplicitReturns": true,
@@ -17,10 +15,8 @@
     "noPropertyAccessFromIndexSignature": true,
     "noUncheckedSideEffectImports": true,
     "exactOptionalPropertyTypes": true,
-    "outDir": "./lib",
     "rootDir": "./src",
     "pretty": true,
-    "sourceMap": false,
     "typeRoots": ["node_modules/@types"]
   },
   "include": ["./src/**/*"],

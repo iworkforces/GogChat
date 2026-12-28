@@ -20,8 +20,6 @@
     "build:prod": "bun scripts/build-rsbuild.js",
     "build:watch": "bun scripts/build-rsbuild.js --dev --watch",
     "build:analyze": "ANALYZE=true NODE_ENV=production bun scripts/build-rsbuild.js",
-    "prets": "bun run clean:lib",
-    "ts": "node ./node_modules/@typescript/native/bin/tsc",
     "package": "BUILD_ENV=${BUILD_ENV:-production} bun run build:prod && BUILD_ENV=${BUILD_ENV:-production} electron-builder --mac --$(if [ \"$(uname -m)\" = arm64 ]; then echo arm64; else echo x64; fi)",
     "package:mac:arm64": "bash ./scripts/package-mac-arch.sh arm64",
     "package:mac:x64": "bash ./scripts/package-mac-arch.sh x64",
