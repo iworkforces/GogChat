@@ -96,10 +96,6 @@ vi.mock('../platform/iconCache.js', () => ({
   }),
 }));
 
-vi.mock('../config/configCache.js', () => ({
-  clearConfigCache: vi.fn(),
-}));
-
 describe('ResourceCleanup', () => {
   beforeEach(async () => {
     vi.clearAllMocks();
@@ -411,7 +407,6 @@ describe('ResourceCleanup', () => {
       const { destroyRateLimiter } = await import('../ipc/rateLimiter');
       const { destroyDeduplicator } = await import('../ipc/ipcDeduplicator');
       const { getIconCache } = await import('../platform/iconCache');
-      const { clearConfigCache } = await import('../config/configCache');
 
       const manager = getCleanupManager();
 
@@ -419,7 +414,6 @@ describe('ResourceCleanup', () => {
       manager.registerGlobalCleanupCallback('deduplicator', destroyDeduplicator);
       manager.registerGlobalCleanupCallback('ipcHandlers', ipcHandlers);
       manager.registerGlobalCleanupCallback('iconCache', () => getIconCache().clear());
-      manager.registerGlobalCleanupCallback('configCache', clearConfigCache);
 
       await manager.cleanup({ includeGlobalResources: true });
 
@@ -427,7 +421,6 @@ describe('ResourceCleanup', () => {
       expect(destroyRateLimiter).toHaveBeenCalled();
       expect(destroyDeduplicator).toHaveBeenCalled();
       expect(getIconCache().clear).toHaveBeenCalled();
-      expect(clearConfigCache).toHaveBeenCalled();
     });
   });
 

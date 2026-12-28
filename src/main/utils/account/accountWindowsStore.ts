@@ -7,8 +7,8 @@
  * import it statically.
  *
  * Malformed entries fall back to the factory defaults at read time.
- * `configSchema.ts` stays loose: a schema violation makes electron-store
- * clear the whole encrypted config.
+ * `configSchema.ts` stays loose: a schema violation makes the next launch
+ * set the whole settings file aside and start with defaults.
  *
  * @module accountWindowsStore
  */

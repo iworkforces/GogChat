@@ -79,11 +79,6 @@ vi.mock('./utils/platform/packageInfo', () => ({
   getPackageInfo: vi.fn(() => ({ version: '0.0.0' })),
 }));
 
-vi.mock('./utils/config/configCache', () => ({
-  addCacheLayer: vi.fn((store: unknown) => store),
-  isCachedStore: vi.fn(() => false),
-}));
-
 const STORED_KEY = 'ab'.repeat(32);
 const SETTINGS = 'config.json';
 const KEY_FILE = 'encryption-key.enc';
@@ -806,28 +801,5 @@ describe('Store Proxy', () => {
     expect(() => 'get' in config).toThrow('Store not initialized');
     expect(() => Object.keys(config)).toThrow('Store not initialized');
     expect(() => Object.getOwnPropertyDescriptor(config, 'get')).toThrow('Store not initialized');
-  });
-});
-
-describe('Cache layer behavior in config', () => {
-  it('should skip cache layer in test environment (NODE_ENV=test)', async () => {
-    const { addCacheLayer } = await import('./utils/config/configCache.js');
-    await launch();
-
-    expect(addCacheLayer).not.toHaveBeenCalled();
-  });
-
-  it('should call clearCache on CachedStore when version changes', async () => {
-    const { isCachedStore } = await import('./utils/config/configCache.js');
-    vi.mocked(isCachedStore).mockReturnValueOnce(true);
-    const clearCache = vi.fn();
-    Object.defineProperty(Store.prototype, 'clearCache', { value: clearCache, configurable: true });
-
-    try {
-      await launch();
-      expect(clearCache).toHaveBeenCalledOnce();
-    } finally {
-      Reflect.deleteProperty(Store.prototype, 'clearCache');
-    }
   });
 });

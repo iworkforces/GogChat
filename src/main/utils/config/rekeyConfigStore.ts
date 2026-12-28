@@ -116,6 +116,7 @@ function openEncryptedStore(file: string, encryptionKey: string): Store<StoreTyp
     fileExtension: ext.slice(1),
     schema,
     encryptionKey,
+    cache: true,
   });
 }
 

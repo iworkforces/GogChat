@@ -292,118 +292,14 @@ Runs automatically in development mode after all features load (see `main/index.
 
 ---
 
-## configCache.ts
+## Settings cache
 
-### Purpose
-Adds in-memory caching layer to electron-store to reduce encryption/decryption overhead.
+`src/main/config.ts` opens the settings with `cache: true`, an option of `conf` that `electron-store` passes on. The parsed file then stays in memory after the first read.
 
-### Key Exports
-
-```typescript
-interface CacheStats {
-  hits: number
-  misses: number
-  writes: number
-}
-
-export function addCacheLayer<T>(store: Store<T>): Store<T>
-export function logCacheStats(store: any): void
-```
-
-### Usage
-
-**Enable caching:**
-```typescript
-import Store from 'electron-store';
-import {addCacheLayer} from './utils/configCache';
-
-let store = new Store({schema, encryptionKey});
-store = addCacheLayer(store);  // Add cache layer
-
-// Now store.get() checks cache first
-const value = store.get('app.autoCheckForUpdates');
-```
-
-**Cache statistics:**
-```typescript
-import {logCacheStats} from './utils/configCache';
-
-logCacheStats(store);
-// Outputs:
-// [ConfigCache] ========== Cache Statistics ==========
-// [ConfigCache] Cache hits: 45
-// [ConfigCache] Cache misses: 12
-// [ConfigCache] Hit rate: 78.9%
-```
-
-**Manual cache stats:**
-```typescript
-if (typeof store.getCacheStats === 'function') {
-  const stats = store.getCacheStats();
-  console.log(`Hit rate: ${stats.hitRate}`);
-  console.log(`Total hits: ${stats.hits}`);
-  console.log(`Total misses: ${stats.misses}`);
-}
-```
-
-### How It Works
-
-**Read Path:**
-1. `store.get(key)` called
-2. Check cache: `cache.has(key)` → if yes, return cached value (HIT)
-3. If not cached, read from store (MISS)
-4. Store value in cache
-5. Return value
-
-**Write Path:**
-1. `store.set(key, value)` called
-2. Invalidate cache for `key` and all parent keys
-3. Write to underlying store
-4. Future reads will be cache misses (ensuring fresh data)
-
-**Example Invalidation:**
-```typescript
-store.set('app.hideMenuBar', true);
-// Invalidates:
-// - 'app.hideMenuBar' (exact key)
-// - 'app' (parent key)
-```
-
-### Performance
-
-- **Cache hit**: ~0.001ms (Map lookup)
-- **Cache miss**: ~0.1-0.5ms (decrypt + cache)
-- **Memory**: ~5KB for typical usage
-
-**Improvement**: 50-80% hit rate = ~2-5ms saved during startup
-
-### Cache Safety
-
-✅ **Automatic invalidation** on writes
-✅ **Parent key invalidation** (nested paths handled correctly)
-✅ **Test-aware** (disabled in test environment to preserve spies)
-✅ **No stale data** (writes always invalidate)
-
-### Integration
-
-**Enabled by default** in `main/config.ts`:
-```typescript
-import {addCacheLayer} from './utils/configCache';
-
-// Enabled in production/dev, disabled in tests
-if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
-  store = addCacheLayer(store);
-}
-```
-
-**Statistics logged** in `main/index.ts` on app exit:
-```typescript
-app.on('before-quit', () => {
-  if (typeof store.getCacheStats === 'function') {
-    logCacheStats(store);
-  }
-});
-```
+- One copy answers every key, so a section and the keys below it always agree. Every `set`, `delete` and `clear` drops it, and the next read decrypts and parses the file once.
+- Values from the cache are frozen. Copy an object before you change it: `configSet('app.accountLabels', { ...configGet('app.accountLabels'), 1: 'Ops' })`.
+- Tests run with the cache too; `src/main/config.cache.test.ts` counts the file reads.
+- `watch` stays off, because only the main process writes the settings.
 
 ---
 
@@ -491,17 +387,14 @@ if (duration > 100) {
 - Load icons in loops without caching
 - Cache dynamically generated images
 
-### Config Caching
+### Settings
 
 ✅ **DO:**
-- Let the cache handle reads automatically
-- Trust the automatic invalidation on writes
-- Check cache stats to verify effectiveness
+- Read settings where you need them; repeated reads come from memory
+- Copy an object from the settings before you change it
 
 ❌ **DON'T:**
-- Manually clear cache unless necessary
-- Bypass cache with direct store access
-- Assume cached values are always fresh (writes invalidate)
+- Keep a second copy of settings values
 
 ### Performance Monitoring
 
@@ -538,16 +431,6 @@ npm test iconCache.test.ts
 npm test packageInfo.test.ts
 ```
 
-### Config Cache Testing
-
-Cache is automatically disabled in test environment to preserve test spies:
-```typescript
-// In config.ts
-if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
-  store = addCacheLayer(store);
-}
-```
-
 ---
 
 ## Troubleshooting
@@ -558,17 +441,11 @@ if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
 **Cause**: Icon path incorrect or file missing
 **Solution**: Check logs for `[IconCache] Failed to load icon` errors
 
-### Cache Not Working
+### Cannot Assign to Read Only Property
 
-**Symptom**: No performance improvement
-**Cause**: Cache layer not enabled
-**Solution**: Check `[ConfigCache] Cache layer enabled` log at startup
-
-### Low Cache Hit Rate
-
-**Symptom**: Hit rate < 30%
-**Cause**: Too many unique keys being read
-**Solution**: Normal for startup; improves during runtime
+**Symptom**: A `TypeError` when code changes an object it got from `configGet`
+**Cause**: Values from the settings cache are frozen
+**Solution**: Copy the object, change the copy and save it with `configSet`
 
 ### Performance Regression
 
@@ -590,10 +467,8 @@ if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
 - Loads: 1 (on first access)
 - Memory: ~1KB
 
-**Config Cache:**
-- Hit rate: 50-80% (after startup)
-- Misses: 10-20 (first reads)
-- Memory: ~5KB
+**Settings cache:**
+- File reads: 1 after opening, and 1 after each write
 
 **Performance:**
 - Measure startup via the versioned headless harness + budget gate (MB units), not ad-hoc estimates in this file
@@ -602,7 +477,7 @@ if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
 ### Monitoring in Production
 
 1. Prefer development/CI `performance-metrics.json` from the finalizer
-2. Check logs on app exit for cache stats when debugging
+2. Check logs on app exit for icon cache, deduplicator and rate limiter stats when debugging
 3. Track gated budgets with `scripts/check-perf-budget.js`
 
 ---
@@ -612,9 +487,8 @@ if (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true') {
 Potential improvements:
 
 1. **Lazy icon loading** - Load icons on-demand, not upfront
-2. **LRU cache eviction** - For config cache (currently unbounded)
-3. **Cache persistence** - Save cache to disk between sessions
-4. **Performance regression tests** - Automated performance tracking
-5. **Advanced profiling** - V8 profiler integration
+2. **Cache persistence** - Save cache to disk between sessions
+3. **Performance regression tests** - Automated performance tracking
+4. **Advanced profiling** - V8 profiler integration
 
 See `PERFORMANCE_OPTIMIZATIONS.md` for complete roadmap.

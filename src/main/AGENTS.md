@@ -26,7 +26,7 @@
 | IPC helpers                | `utils/ipc/`       | `utils/ipc/AGENTS.md`       |
 | Security utilities         | `utils/security/`  | `utils/security/AGENTS.md`  |
 | Platform/menu/badges       | `utils/platform/`  | `utils/platform/AGENTS.md`  |
-| Config cache/schema access | `utils/config/`    | `utils/config/AGENTS.md`    |
+| Settings schema/opening    | `utils/config/`    | `utils/config/AGENTS.md`    |
 
 ## Main-process rules
 
