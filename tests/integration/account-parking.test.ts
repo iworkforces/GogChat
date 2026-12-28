@@ -102,7 +102,11 @@ test('returning to the app brings every parked account back without taking focus
   const room = (index: number): string => `https://chat.google.com/u/${index}/room/abc`;
   /** Account 2 does not exist. */
   const secondary = [1, 3];
-  const NORMAL = { x: 140, y: 120, width: 760, height: 600 };
+  /** Inside the work area: macOS moves a window that reaches past its edge when it is shown. */
+  const NORMAL = await electronApp.evaluate(({ screen }) => {
+    const { x, y } = screen.getPrimaryDisplay().workArea;
+    return { x: x + 40, y: y + 20, width: 760, height: 600 };
+  });
 
   const park = (): Promise<{ hidden: boolean; parked: boolean[] }> =>
     electronApp.evaluate(({ app }, indices) => {
