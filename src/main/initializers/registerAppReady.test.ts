@@ -75,6 +75,9 @@ const mocks = vi.hoisted(() => {
     prepareAccountWindows: vi.fn(async () => {
       order.push('prepare-account-windows');
     }),
+    prepareAccountBackend: vi.fn(async () => {
+      order.push('prepare-account-backend');
+    }),
     getAccountWindowManager: vi.fn(() => accountWindowManager),
     createAccountWindow: vi.fn(() => {
       order.push('create-account-0');
@@ -123,6 +126,7 @@ vi.mock('../utils/lifecycle/errorHandler.js', () => ({
   initializeErrorHandler: mocks.initializeErrorHandler,
 }));
 vi.mock('../utils/account/accountWindowManager.js', () => ({
+  prepareAccountBackend: mocks.prepareAccountBackend,
   getAccountWindowManager: mocks.getAccountWindowManager,
   createAccountWindow: mocks.createAccountWindow,
   getWindowForAccount: mocks.getWindowForAccount,
@@ -237,6 +241,9 @@ describe('registerAppReady characterization', () => {
     });
     mocks.prepareAccountWindows.mockImplementation(async () => {
       mocks.order.push('prepare-account-windows');
+    });
+    mocks.prepareAccountBackend.mockImplementation(async () => {
+      mocks.order.push('prepare-account-backend');
     });
     mocks.runDeferredPhase.mockImplementation(async () => {
       mocks.order.push('deferred-phase');
@@ -545,6 +552,58 @@ describe('registerAppReady characterization', () => {
     expect(mocks.order).not.toContain('mark:store-init-end');
   });
 
+  it('loads the account backend after the store and before the manager and account-0 exist', async () => {
+    const held = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    mocks.prepareAccountBackend.mockImplementation(() => {
+      mocks.order.push('prepare-account-backend');
+      entered.resolve();
+      return held.promise;
+    });
+    await runReady();
+    await entered.promise;
+    for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+    expect(mocks.order).toContain('store-init');
+    expect(mocks.getAccountWindowManager).not.toHaveBeenCalled();
+
+    held.resolve();
+    await vi.waitFor(() => expect(mocks.createAccountWindow).toHaveBeenCalled());
+    const backend = mocks.order.indexOf('prepare-account-backend');
+    expect(mocks.order.indexOf('store-init')).toBeLessThan(backend);
+    expect(backend).toBeLessThan(mocks.order.indexOf('create-account-0'));
+    expect(mocks.prepareAccountBackend).toHaveBeenCalledTimes(1);
+  });
+
+  it('creates no window when the app quits while the account backend loads', async () => {
+    const held = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    mocks.prepareAccountBackend.mockImplementation(() => {
+      entered.resolve();
+      return held.promise;
+    });
+    await runReady();
+    await entered.promise;
+    closeStartupAdmission();
+    held.resolve();
+    for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+
+    expect(mocks.getAccountWindowManager).not.toHaveBeenCalled();
+    expect(mocks.createAccountWindow).not.toHaveBeenCalled();
+    expect(mocks.preconnect).not.toHaveBeenCalled();
+    expect(mocks.runPhase).not.toHaveBeenCalledWith('ui', expect.anything());
+    expect(scheduledImmediates).toHaveLength(0);
+  });
+
+  it('ends the startup when the account backend cannot be loaded', async () => {
+    mocks.prepareAccountBackend.mockRejectedValueOnce(makeSecretError());
+    await runReady();
+    await vi.waitFor(() => expect(mocks.app.quit).toHaveBeenCalledTimes(1));
+
+    expect(mocks.getAccountWindowManager).not.toHaveBeenCalled();
+    expect(mocks.createAccountWindow).not.toHaveBeenCalled();
+    expect(messagesAt(spiesOf(log), 'error')).toEqual(['[Main] Failed to initialize application']);
+    expectNoSentinels(spiesOf(log));
+  });
   it.each([false, true])(
     'guards detached warming across callback/import boundary (started=%s)',
     async (started) => {

@@ -42,6 +42,7 @@ test('built connectivity routes and cancels locally for both real account backen
         __gogchatCreateAccountWindowManager: (factory: {
           createWindow: (url: string, partition: string) => Electron.BrowserWindow;
         }) => IAccountWindowManager;
+        __gogchatLoadAccountViewBackend: () => Promise<void>;
         __gogchatCreateAccountViewManager: (factory: {
           createWindow: (url: string, partition: string) => Electron.BrowserWindow;
         }) => IAccountWindowManager;
@@ -85,6 +86,8 @@ test('built connectivity routes and cancels locally for both real account backen
           contents.on('did-fail-load', onFailed);
         });
       };
+      // The default launch never loads the WebContentsView module.
+      await g.__gogchatLoadAccountViewBackend();
       const originalContents = g
         .__gogchatPeekAccountWindowManager()
         ?.getAccountWebContents(0 as Parameters<IAccountWindowManager['getAccountWebContents']>[0]);

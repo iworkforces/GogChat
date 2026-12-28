@@ -15,6 +15,7 @@ import { perfMonitor } from '../utils/lifecycle/performanceMonitor.js';
 import { initializeErrorHandler } from '../utils/lifecycle/errorHandler.js';
 
 import {
+  prepareAccountBackend,
   getAccountWindowManager,
   createAccountWindow,
   getWindowForAccount,
@@ -118,6 +119,10 @@ export function registerAppReady(options: AppReadyOptions): void {
       // Repeat calls are idempotent and do not run from a getter.
       if (!isStartupAdmissionOpen()) return;
       await prepareAccountWindows();
+      if (!isStartupAdmissionOpen()) return;
+
+      // Loads the WebContentsView module only when app.useWebContentsView is on.
+      await prepareAccountBackend();
       if (!isStartupAdmissionOpen()) return;
 
       // ===== ACCOUNT WINDOW MANAGER INITIALIZATION =====

@@ -293,8 +293,10 @@ vi.mock('./accountViewManager.js', () => ({
 // ---------------------------------------------------------------------------
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import type * as AccountWindowManagerModule from './accountWindowManager.js';
 import {
   AccountWindowManager,
+  prepareAccountBackend,
   getAccountWindowManager,
   peekAccountWindowManager,
   destroyAccountWindowManager,
@@ -1562,8 +1564,9 @@ describe('AccountWindowManager — singleton', () => {
     expect(getAccountViewManager).not.toHaveBeenCalled();
   });
 
-  it('routes to the WebContentsView backend when app.useWebContentsView=true', () => {
+  it('routes to the WebContentsView backend when app.useWebContentsView=true', async () => {
     h.mockStore['app'] = { useWebContentsView: true };
+    await prepareAccountBackend();
     const m = getAccountWindowManager();
     expect(m).not.toBeInstanceOf(AccountWindowManager);
     expect(getAccountViewManager).toHaveBeenCalled();
@@ -1583,7 +1586,7 @@ describe('AccountWindowManager — singleton', () => {
     expect(() => destroyAccountWindowManager()).not.toThrow();
   });
 
-  it('WCV path: destroyAll once then clears view singleton (KD15)', () => {
+  it('WCV path: destroyAll once then clears view singleton (KD15)', async () => {
     const destroyAll = vi.fn();
     const viewStub = {
       createAccountWindow: vi.fn(),
@@ -1617,6 +1620,7 @@ describe('AccountWindowManager — singleton', () => {
       viewStub as unknown as ReturnType<typeof getAccountViewManager>
     );
     h.mockStore['app'] = { useWebContentsView: true };
+    await prepareAccountBackend();
 
     const m = getAccountWindowManager();
     expect(m).toBe(viewStub);
@@ -1627,6 +1631,75 @@ describe('AccountWindowManager — singleton', () => {
   });
 });
 
+describe('AccountWindowManager — on-demand WebContentsView module', () => {
+  const viewModuleLoaded = vi.fn();
+  let facade: typeof AccountWindowManagerModule;
+
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.doMock('./accountViewManager.js', () => {
+      viewModuleLoaded();
+      return { getAccountViewManager, resetAccountViewManagerSingleton };
+    });
+    facade = await import('./accountWindowManager.js');
+  });
+
+  afterEach(() => {
+    facade.destroyAccountWindowManager();
+  });
+
+  it.each([undefined, { useWebContentsView: false }])(
+    'never loads the module from startup to shutdown when app=%j',
+    async (app) => {
+      h.mockStore['app'] = app;
+      await facade.prepareAccountBackend();
+      expect(facade.getAccountWindowManager()).toBeInstanceOf(facade.AccountWindowManager);
+      facade.destroyAccountWindowManager();
+
+      expect(facade.peekAccountWindowManager()).toBeNull();
+      expect(viewModuleLoaded).not.toHaveBeenCalled();
+      expect(resetAccountViewManagerSingleton).not.toHaveBeenCalled();
+    }
+  );
+
+  it('loads the module once during preparation and constructs nothing until the getter runs', async () => {
+    h.mockStore['app'] = { useWebContentsView: true };
+    await facade.prepareAccountBackend();
+    expect(viewModuleLoaded).toHaveBeenCalledTimes(1);
+    expect(getAccountViewManager).not.toHaveBeenCalled();
+    expect(facade.peekAccountWindowManager()).toBeNull();
+
+    const factory = makeFactory();
+    const manager = facade.getAccountWindowManager(factory);
+    expect(getAccountViewManager).toHaveBeenCalledExactlyOnceWith(factory);
+    expect(facade.peekAccountWindowManager()).toBe(manager);
+  });
+
+  it('throws instead of using the default backend when the setting is on without preparation', () => {
+    h.mockStore['app'] = { useWebContentsView: true };
+    expect(() => facade.getAccountWindowManager(makeFactory())).toThrow(
+      '[AccountWindowManager] WebContentsView backend not loaded'
+    );
+    expect(facade.peekAccountWindowManager()).toBeNull();
+    expect(viewModuleLoaded).not.toHaveBeenCalled();
+  });
+
+  it('shuts down without the module when the setting is on but preparation never ran', () => {
+    h.mockStore['app'] = { useWebContentsView: true };
+    expect(() => facade.destroyAccountWindowManager()).not.toThrow();
+    expect(viewModuleLoaded).not.toHaveBeenCalled();
+    expect(resetAccountViewManagerSingleton).not.toHaveBeenCalled();
+  });
+
+  it('rejects the preparation when the module cannot be loaded', async () => {
+    h.mockStore['app'] = { useWebContentsView: true };
+    viewModuleLoaded.mockImplementationOnce(() => {
+      throw new Error('chunk missing');
+    });
+    await expect(facade.prepareAccountBackend()).rejects.toThrow();
+    expect(() => facade.getAccountWindowManager()).toThrow('WebContentsView backend not loaded');
+  });
+});
 // ---------------------------------------------------------------------------
 // Module-level convenience helpers
 // ---------------------------------------------------------------------------
@@ -1882,8 +1955,9 @@ describe('AccountWindowManager — log redaction', () => {
     expectNoSentinels(spies, 4);
   });
 
-  it('logs the WebContentsView backend selection without URLs', () => {
+  it('logs the WebContentsView backend selection without URLs', async () => {
     h.mockStore['app'] = { useWebContentsView: true };
+    await prepareAccountBackend();
     getAccountWindowManager(makeFactory());
     expect(messagesAt(spies, 'info', PREFIX)).toEqual([
       '[AccountWindowManager] Using WebContentsView backend (app.useWebContentsView=true)',

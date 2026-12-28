@@ -7,7 +7,8 @@ This directory owns multi-account window/view backends and per-account session p
 ## Backends
 
 - `accountWindowManager.ts` is the default BrowserWindow-per-account backend. `getAccountWindowManager(factory)` routes to `getAccountViewManager` when `app.useWebContentsView === true`.
-- `accountViewManager.ts` is the opt-in WebContentsView host backend.
+- `accountViewManager.ts` is the opt-in WebContentsView host backend. It is its own async chunk (`lib/chunks/accountViewManager.js`): production code imports it only as a type, plus the one `import()` in `accountWindowManager.ts`. A static import puts about 10 KB back into `lib/main/index.js`.
+- `prepareAccountBackend()` (`accountWindowManager.ts`) reads the setting and loads that module only when it is `true`. `registerAppReady` awaits it after the store is ready and before the first `getAccountWindowManager` call; a failed import ends the startup. With the default setting the module is never loaded, not at shutdown either. `getAccountWindowManager` stays synchronous and throws if the setting is on and the module is not loaded; it never falls back to the BrowserWindow backend.
 - Both implement `IAccountWindowManager` from `src/shared/types/window.ts`.
 - `focusAccount(accountIndex)` brings that account’s UI forward (BW: show/focus window; WCV: switch visible view + focus host). Used by notification click routing.
 - WCV host `ready-to-show` must call `ensureNotificationPermission({ parentWindow })` (same first-run dialog + probe as `windowWrapper`).
@@ -20,7 +21,7 @@ This directory owns multi-account window/view backends and per-account session p
 - Session maintenance (`accountSessionMaintenance.ts`) clears the code cache, the HTTP cache and service workers of idle accounts. It never parks an account.
 - `listAccountIndices()` is sparse-safe (sorted, includes live + dehydrated-parked). `hasAccount()` is true for live **and** dehydrated-parked. `isAccountVisible()` is frontmost UI only. Do not loop `0..getAccountCount()-1` for live accounts (`closeToTray` and shutdown snapshot via `peekAccountWindowManager()?.listAccountIndices()`).
 - BrowserWindow `dehydrateAccount` / `hydrateAccount` must notify hooks (destroy then create) so multi-account feature guards reinstall after restore. WCV create/switch/park/hydrate/unregister go through one private helper that sets `resourceState` and reapplies throttle on child views only (never the host WebContents): account 0 unthrottled; visible secondary unthrottled; hidden-live and dehydrated-parked secondary throttled. Parking the frontmost promotes a fallback (prefer account-0) and is refused when no fallback exists.
-- `destroyAccountWindowManager()` runs `destroyAll` once, then `resetAccountViewManagerSingleton()` so WCV is not double-destroyed and the next `getAccountViewManager()` is fresh.
+- `destroyAccountWindowManager()` runs `destroyAll` once, then `resetAccountViewManagerSingleton()` if the view module was loaded, so WCV is not double-destroyed and the next `getAccountViewManager()` is fresh.
 - Background throttling: account-0 stays unthrottled for badge/notification reliability; accounts 1+ enable Chromium background throttling (window factory + focus/blur toggles). Preserve that split when changing activity listeners.
 - Do **not** change the default backend or WebContentsView hide/throttle/destroy semantics without controlled multi-account evidence and an explicit policy decision.
 

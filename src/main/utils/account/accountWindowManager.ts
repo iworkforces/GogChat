@@ -43,7 +43,7 @@ import {
   watchAccountWindow,
 } from './accountWindowPersistenceBridge.js';
 import { cancelTrackedTimeout, createTrackedTimeout } from '../lifecycle/resourceCleanup.js';
-import { getAccountViewManager, resetAccountViewManagerSingleton } from './accountViewManager.js';
+import type * as AccountViewBackend from './accountViewManager.js';
 import {
   notifyAccountWebContentsCreated,
   notifyAccountWebContentsDestroyed,
@@ -750,15 +750,31 @@ export class AccountWindowManager implements IAccountWindowManager {
 
 let accountManagerSingleton: IAccountWindowManager | null = null;
 
+/** The WebContentsView module. Stays null unless {@link loadViewBackend} ran. */
+let viewBackend: typeof AccountViewBackend | null = null;
+
+function isViewBackendEnabled(): boolean {
+  try {
+    return configGet('app')?.useWebContentsView === true;
+  } catch {
+    // Store not yet initialized — leave default (false).
+    return false;
+  }
+}
+
+async function loadViewBackend(): Promise<void> {
+  viewBackend = await import('./accountViewManager.js');
+}
+
 /**
- * Get the global account window manager instance.
- *
- * Reads `app.useWebContentsView` from the config store (when initialized)
- * to decide whether to construct the legacy {@link AccountWindowManager}
- * (BrowserWindow per account) or the experimental WebContentsView-backed
- * manager. Both satisfy {@link IAccountWindowManager}, so all consumers are
- * agnostic to the choice.
+ * Load the WebContentsView module when `app.useWebContentsView` is on. Startup
+ * awaits this between store init and the first {@link getAccountWindowManager}
+ * call, which stays synchronous. With the default setting nothing is loaded.
  */
+export async function prepareAccountBackend(): Promise<void> {
+  if (isViewBackendEnabled()) await loadViewBackend();
+}
+
 /**
  * Return the live singleton without constructing one. Shutdown diagnostics
  * must use this after accounts are torn down — {@link getAccountWindowManager}
@@ -768,22 +784,29 @@ export function peekAccountWindowManager(): IAccountWindowManager | null {
   return accountManagerSingleton;
 }
 
+/**
+ * Get the global account window manager instance.
+ *
+ * Reads `app.useWebContentsView` from the config store (when initialized)
+ * to decide whether to construct the legacy {@link AccountWindowManager}
+ * (BrowserWindow per account) or the experimental WebContentsView-backed
+ * manager. Both satisfy {@link IAccountWindowManager}, so all consumers are
+ * agnostic to the choice. Throws when the setting is on but
+ * {@link prepareAccountBackend} has not loaded the module.
+ */
 export function getAccountWindowManager(factory?: WindowFactory): IAccountWindowManager {
   if (!accountManagerSingleton) {
-    let useViews = false;
-    try {
-      const appCfg = configGet('app');
-      useViews = appCfg?.useWebContentsView === true;
-    } catch {
-      // Store not yet initialized — leave default (false).
-    }
-    const next: IAccountWindowManager = useViews
-      ? getAccountViewManager(factory)
-      : new AccountWindowManager(factory);
-    if (useViews) {
+    let next: IAccountWindowManager;
+    if (isViewBackendEnabled()) {
+      if (!viewBackend) {
+        throw new Error('[AccountWindowManager] WebContentsView backend not loaded');
+      }
+      next = viewBackend.getAccountViewManager(factory);
       log.info(
         '[AccountWindowManager] Using WebContentsView backend (app.useWebContentsView=true)'
       );
+    } else {
+      next = new AccountWindowManager(factory);
     }
     accountManagerSingleton = next;
     setAccountWebContentsHooksManager(next);
@@ -806,8 +829,9 @@ export function destroyAccountWindowManager(): void {
     log.info('[AccountWindowManager] Manager destroyed');
   }
   setAccountWebContentsHooksManager(null);
-  // Clear WCV module pointer whether or not it was the active facade instance.
-  resetAccountViewManagerSingleton();
+  // Clear the WCV module pointer whether or not it was the active facade instance.
+  // Without the module there is no pointer, and shutdown must not load it.
+  viewBackend?.resetAccountViewManagerSingleton();
 }
 
 /**
@@ -853,10 +877,12 @@ if (process.env['TESTING'] === 'true') {
       __gogchatGetAccountWindowManager?: typeof getAccountWindowManager;
       __gogchatPeekAccountWindowManager?: typeof peekAccountWindowManager;
       __gogchatCreateAccountWindowManager?: (factory?: WindowFactory) => IAccountWindowManager;
+      __gogchatLoadAccountViewBackend?: typeof loadViewBackend;
     }
   >(globalThis);
   testGlobal.__gogchatGetAccountWindowManager = getAccountWindowManager;
   testGlobal.__gogchatPeekAccountWindowManager = peekAccountWindowManager;
   testGlobal.__gogchatCreateAccountWindowManager = (factory?: WindowFactory) =>
     new AccountWindowManager(factory, { isolated: true });
+  testGlobal.__gogchatLoadAccountViewBackend = loadViewBackend;
 }
