@@ -191,7 +191,7 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
               headers: { 'content-type': 'text/html' },
             })
         );
-        globalThis.fetch = async () => new Response(null, { status: 503 });
+        electron.net.fetch = async () => new Response(null, { status: 503 });
         const connectivity: {
           checkForInternet: (manager: IAccountWindowManager) => Promise<void>;
         } = Reflect.get(globalThis, '__gogchatInitialConnectivity');
@@ -226,7 +226,7 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
         contents.on('did-start-navigation', (details) => {
           if (details.isMainFrame) probe.navigations.push(details.url);
         });
-        globalThis.fetch = (_input, init) => {
+        electron.net.fetch = (_input, init) => {
           probe.calls++;
           probe.methods.push(init?.method);
           return new Promise<Response>((resolve, reject) => {
@@ -259,7 +259,7 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
       expect(before.logo).toBe(true);
       await captureFeedback(app, `offline-${backend}.png`);
 
-      // Controlled responses: main-process fetch is stubbed, so each case below is a
+      // Controlled responses: main-process net.fetch is stubbed, so each case below is a
       // deterministic outcome through built preload and main, not real reachability.
       await clickRetry(app);
       await waitForCalls(app, 1);
@@ -380,7 +380,7 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
 
       test.info().annotations.push({
         type: 'evidence-class',
-        description: `built-app controlled responses (stubbed main fetch) under ${backend}; not real network reachability`,
+        description: `built-app controlled responses (stubbed main net.fetch) under ${backend}; not real network reachability`,
       });
       await test.info().attach(`controlled-responses-${backend}`, {
         contentType: 'application/json',

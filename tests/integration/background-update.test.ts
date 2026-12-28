@@ -104,7 +104,7 @@ async function probeBackground(
   source: 'hook' | 'timer' = 'hook'
 ): Promise<BackgroundProbe> {
   return app.evaluate(
-    async ({ BrowserWindow, shell }, args) => {
+    async ({ BrowserWindow, net, shell }, args) => {
       const hooks = globalThis as typeof globalThis & {
         __gogchatRunBackgroundUpdateCheck?: () => Promise<void>;
         __gogchatSetAutoCheckForUpdates?: (enabled: boolean) => void;
@@ -127,7 +127,7 @@ async function probeBackground(
         throw new Error('background update TESTING hooks are not installed');
       }
 
-      const originalFetch = globalThis.fetch;
+      const originalFetch = net.fetch;
       const originalOpenExternal = shell.openExternal.bind(shell);
       const fetchUrls: string[] = [];
       const openedUrls: string[] = [];
@@ -165,7 +165,7 @@ async function probeBackground(
         }
       };
 
-      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      net.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         const isReleaseFetch = url.includes('api.github.com/repos/') && url.includes('/releases');
         if (!isReleaseFetch) {
@@ -284,7 +284,7 @@ async function probeBackground(
         };
       } finally {
         setAuto(false);
-        globalThis.fetch = originalFetch;
+        net.fetch = originalFetch;
         shell.openExternal = originalOpenExternal;
         const leftover = BrowserWindow.getAllWindows().find((candidate) => {
           return !candidate.isDestroyed() && candidate.getTitle() === 'GogChat Updates';

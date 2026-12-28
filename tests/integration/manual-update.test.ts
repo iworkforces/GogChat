@@ -1,7 +1,7 @@
 /**
  * Built-app manual update surface.
  *
- * Owns its Electron launch so main-process fetch can be replaced with a local
+ * Owns its Electron launch so main-process net.fetch can be replaced with a local
  * fixture, a temp userData directory can be removed, and no public GitHub
  * network access is required.
  */
@@ -73,7 +73,7 @@ async function probeManualUpdate(
   kind: FixtureKind
 ): Promise<ManualUpdateProbe> {
   return app.evaluate(
-    async ({ BrowserWindow, Menu, shell }, args) => {
+    async ({ BrowserWindow, Menu, net, shell }, args) => {
       const findUpdateItem = (
         items: Array<{ label?: string; click?: () => void; submenu?: { items: unknown[] } }>
       ): { click: () => void } | undefined => {
@@ -96,13 +96,13 @@ async function probeManualUpdate(
         return undefined;
       };
 
-      const originalFetch = globalThis.fetch;
+      const originalFetch = net.fetch;
       const originalOpenExternal = shell.openExternal.bind(shell);
       const fetchUrls: string[] = [];
       const openedUrls: string[] = [];
       let fetchHadAbortSignal = false;
 
-      globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      net.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         fetchUrls.push(url);
         fetchHadAbortSignal = init?.signal instanceof AbortSignal;
@@ -273,7 +273,7 @@ async function probeManualUpdate(
           fetchHadAbortSignal,
         };
       } finally {
-        globalThis.fetch = originalFetch;
+        net.fetch = originalFetch;
         shell.openExternal = originalOpenExternal;
         const leftover = BrowserWindow.getAllWindows().find((candidate) => {
           return !candidate.isDestroyed() && candidate.getTitle() === 'GogChat Updates';

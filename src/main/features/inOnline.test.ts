@@ -12,6 +12,7 @@ import { pathToFileURL } from 'node:url';
 import { validateOnlineStatusData } from '../../shared/dataValidators.js';
 import { asType } from '../../shared/typeUtils.js';
 import type { IAccountWindowManager } from '../../shared/types/window.js';
+import { electronMock } from '../../../tests/mocks/electron';
 
 // ─── Fake BrowserWindow ───────────────────────────────────────────────────────
 
@@ -100,6 +101,7 @@ vi.mock('electron', () => ({
     isPackaged: false,
     getAppPath: vi.fn().mockReturnValue('/Applications/GogChat.app'),
   },
+  net: electronMock.net,
   BrowserWindow: vi.fn(),
   Notification: vi.fn().mockImplementation(function () {
     return Object.assign(new EventEmitter(), {
@@ -232,16 +234,16 @@ describe('inOnline feature', () => {
     });
 
     it('does not load the offline page when fetch reports online', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }));
+      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: true });
       const win = makeFakeWindow('https://mail.google.com/chat/u/0');
       const mod = await import('./inOnline.js');
       await mod.checkForInternet(makeAccountManager(win));
       expect(win.webContents.loadURL).not.toHaveBeenCalled();
-      vi.unstubAllGlobals();
+      electronMock.net.reset();
     });
 
     it('loads the offline page after a confirmed offline probe', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+      electronMock.net.fetch = vi.fn().mockRejectedValue(new Error('offline'));
       const win = makeFakeWindow('https://mail.google.com/chat/u/0');
       const mod = await import('./inOnline.js');
       await mod.checkForInternet(makeAccountManager(win));
@@ -249,8 +251,8 @@ describe('inOnline feature', () => {
         'file:///Applications/GogChat.app/lib/offline/index.html'
       );
       expect(win.loadURL).not.toHaveBeenCalled();
-      expect(fetch).toHaveBeenCalledTimes(2);
-      vi.unstubAllGlobals();
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(2);
+      electronMock.net.reset();
     });
 
     it('stays on the current page when the confirmation probe succeeds', async () => {
@@ -258,20 +260,20 @@ describe('inOnline feature', () => {
         .fn()
         .mockRejectedValueOnce(new Error('offline'))
         .mockResolvedValueOnce({ ok: true });
-      vi.stubGlobal('fetch', fetchMock);
+      electronMock.net.fetch = fetchMock;
       const win = makeFakeWindow('https://mail.google.com/chat/u/0');
       const mod = await import('./inOnline.js');
       await mod.checkForInternet(makeAccountManager(win));
       expect(win.loadURL).not.toHaveBeenCalled();
       const { Notification } = await import('electron');
       expect(Notification).not.toHaveBeenCalled();
-      vi.unstubAllGlobals();
+      electronMock.net.reset();
     });
 
     it('notifies without navigating when the offline page is missing', async () => {
       const fs = await import('fs');
       vi.mocked(fs.default.existsSync).mockReturnValueOnce(false);
-      vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+      electronMock.net.fetch = vi.fn().mockRejectedValue(new Error('offline'));
       const win = makeFakeWindow('https://mail.google.com/chat/u/0');
       const mod = await import('./inOnline.js');
       await mod.checkForInternet(makeAccountManager(win));
@@ -279,7 +281,7 @@ describe('inOnline feature', () => {
       expect(win.webContents.loadURL).not.toHaveBeenCalled();
       const { Notification } = await import('electron');
       expect(Notification).toHaveBeenCalledTimes(1);
-      vi.unstubAllGlobals();
+      electronMock.net.reset();
     });
   });
 
@@ -287,13 +289,13 @@ describe('inOnline feature', () => {
     afterEach(() => {
       vi.restoreAllMocks();
       vi.useRealTimers();
-      vi.unstubAllGlobals();
+      electronMock.net.reset();
     });
 
     it('makes a same-URL navigation during the startup delay permanently inert', async () => {
       vi.useFakeTimers();
       const fetchMock = vi.fn().mockResolvedValue({ ok: false });
-      vi.stubGlobal('fetch', fetchMock);
+      electronMock.net.fetch = fetchMock;
       const win = makeFakeWindow('https://chat.google.com/u/0');
       const mod = await import('./inOnline.js');
       const dispose = mod.scheduleInitialConnectivity(makeAccountManager(win));
@@ -312,7 +314,7 @@ describe('inOnline feature', () => {
       async (race) => {
         vi.useFakeTimers();
         const fetchMock = vi.fn().mockResolvedValue({ ok: false });
-        vi.stubGlobal('fetch', fetchMock);
+        electronMock.net.fetch = fetchMock;
         const win = makeFakeWindow('https://chat.google.com/u/0');
         const manager = makeAccountManager(win);
         const mod = await import('./inOnline.js');
@@ -334,7 +336,7 @@ describe('inOnline feature', () => {
 
     it('discards a pending fallback load when a competing same-URL navigation begins', async () => {
       vi.useFakeTimers();
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }));
+      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
       const win = makeFakeWindow('https://chat.google.com/u/0');
       let finishLoad = () => {};
       vi.mocked(win.webContents.loadURL).mockImplementation((url: string) => {
@@ -360,7 +362,7 @@ describe('inOnline feature', () => {
 
     it('ignores subframe navigation while preserving initial account document ownership', async () => {
       vi.useFakeTimers();
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }));
+      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
       const win = makeFakeWindow('https://chat.google.com/u/0');
       const mod = await import('./inOnline.js');
       const dispose = mod.scheduleInitialConnectivity(makeAccountManager(win));
@@ -382,7 +384,7 @@ describe('inOnline feature', () => {
             resolveProbe = resolve;
           });
         });
-        vi.stubGlobal('fetch', fetchMock);
+        electronMock.net.fetch = fetchMock;
         const win = makeFakeWindow('https://chat.google.com/u/0');
         const manager = makeAccountManager(win);
         const mod = await import('./inOnline.js');
@@ -425,7 +427,7 @@ describe('inOnline feature', () => {
             resolveProbe = resolve;
           });
         });
-      vi.stubGlobal('fetch', fetchMock);
+      electronMock.net.fetch = fetchMock;
       const win = makeFakeWindow('https://chat.google.com/u/0');
       const mod = await import('./inOnline.js');
       const dispose = mod.scheduleInitialConnectivity(makeAccountManager(win));
@@ -447,7 +449,7 @@ describe('inOnline feature', () => {
       'disposes owned notification and makes captured clicks inert after %s',
       async (race) => {
         vi.useFakeTimers();
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }));
+        electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
         const win = makeFakeWindow('https://chat.google.com/u/0');
         const manager = makeAccountManager(win);
         const mod = await import('./inOnline.js');
@@ -480,7 +482,7 @@ describe('inOnline feature', () => {
       async (state) => {
         vi.useFakeTimers();
         const fetchMock = vi.fn();
-        vi.stubGlobal('fetch', fetchMock);
+        electronMock.net.fetch = fetchMock;
         const win = makeFakeWindow();
         const manager = makeAccountManager(win);
         if (state === 'missing') vi.mocked(manager.getAccountWebContents).mockReturnValue(null);
@@ -502,7 +504,7 @@ describe('inOnline feature', () => {
         const { app, Notification } = await import('electron');
         vi.spyOn(app, 'getAppPath').mockReturnValue(appPath);
         const fetchMock = vi.fn().mockResolvedValue({ ok: false });
-        vi.stubGlobal('fetch', fetchMock);
+        electronMock.net.fetch = fetchMock;
         const canonicalTarget = pathToFileURL(`${appPath}/lib/offline/index.html`).href;
         const win = makeFakeWindow('https://chat.google.com/u/0');
         vi.mocked(win.webContents.loadURL).mockImplementation(async () => {
@@ -535,7 +537,7 @@ describe('inOnline feature', () => {
       const { app, Notification } = await import('electron');
       const appPath = '/Applications/Gog Chat #?%.app';
       vi.spyOn(app, 'getAppPath').mockReturnValue(appPath);
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }));
+      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
       const canonicalTarget = pathToFileURL(`${appPath}/lib/offline/index.html`).href;
       const win = makeFakeWindow('https://chat.google.com/u/0');
       const manager = makeAccountManager(win);
@@ -573,7 +575,7 @@ describe('inOnline feature', () => {
 
     it('transfers ownership to its own navigation then closes the banner on a same-URL competitor', async () => {
       vi.useFakeTimers();
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }));
+      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
       const win = makeFakeWindow('https://chat.google.com/u/0');
       const manager = makeAccountManager(win);
       vi.mocked(win.webContents.loadURL).mockImplementation(async (url: string) => {
@@ -602,7 +604,7 @@ describe('inOnline feature', () => {
     it.each(['auth', 'reject', 'throw'])(
       'does not notify after a %s routing refusal',
       async (state) => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false }));
+        electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false });
         const win = makeFakeWindow(
           state === 'auth' ? 'https://accounts.google.com/signin' : 'https://chat.google.com/u/0'
         );
@@ -622,7 +624,7 @@ describe('inOnline feature', () => {
 
   describe('IPC handler replies', () => {
     it('replies true when fetch succeeds and skips events without reply', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }));
+      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: true });
       const win = makeFakeWindow() as unknown as Electron.BrowserWindow;
       const feature = await import('./inOnline.js');
       feature.default(win);
@@ -638,14 +640,13 @@ describe('inOnline feature', () => {
           outcome: 'online',
         })
       );
-      vi.unstubAllGlobals();
+      electronMock.net.reset();
     });
 
     it('replies network-error without error text when the probe rejects', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockRejectedValue(new Error('getaddrinfo ENOTFOUND www.google.com?token=secret'))
-      );
+      electronMock.net.fetch = vi
+        .fn()
+        .mockRejectedValue(new Error('getaddrinfo ENOTFOUND www.google.com?token=secret'));
       const win = makeFakeWindow() as unknown as Electron.BrowserWindow;
       const feature = await import('./inOnline.js');
       feature.default(win);
@@ -656,7 +657,7 @@ describe('inOnline feature', () => {
         attemptId: 'down-1',
         outcome: 'network-error',
       });
-      vi.unstubAllGlobals();
+      electronMock.net.reset();
     });
 
     it.each([
@@ -666,7 +667,7 @@ describe('inOnline feature', () => {
       [0, { outcome: 'network-error' }],
       [undefined, { outcome: 'network-error' }],
     ])('classifies a non-OK response with status %s', async (status, expected) => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status }));
+      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false, status });
       const win = makeFakeWindow() as unknown as Electron.BrowserWindow;
       const feature = await import('./inOnline.js');
       feature.default(win);
@@ -677,11 +678,22 @@ describe('inOnline feature', () => {
         attemptId: 'http-1',
         ...expected,
       });
-      vi.unstubAllGlobals();
+      electronMock.net.reset();
+    });
+
+    it('sends the probe without credentials and past the HTTP cache', async () => {
+      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: true });
+      const feature = await import('./inOnline.js');
+      feature.default(makeFakeWindow() as unknown as Electron.BrowserWindow);
+      getOnlineIpc().handler({ attemptId: 'options' }, makeReplyEvent(5));
+      expect(electronMock.net.fetch).toHaveBeenCalledWith(
+        'https://www.google.com/generate_204',
+        expect.objectContaining({ method: 'HEAD', cache: 'no-store', credentials: 'omit' })
+      );
     });
 
     it('keeps response.ok as the only success policy', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, status: 503 }));
+      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: true, status: 503 });
       const win = makeFakeWindow() as unknown as Electron.BrowserWindow;
       const feature = await import('./inOnline.js');
       feature.default(win);
@@ -692,7 +704,7 @@ describe('inOnline feature', () => {
         attemptId: 'ok-policy',
         outcome: 'online',
       });
-      vi.unstubAllGlobals();
+      electronMock.net.reset();
     });
   });
 
@@ -756,13 +768,13 @@ describe('inOnline feature', () => {
           pending.push(entry);
         });
       });
-      vi.stubGlobal('fetch', fetchMock);
+      electronMock.net.fetch = fetchMock;
       return { fetchMock, pending };
     }
 
     afterEach(() => {
       vi.useRealTimers();
-      vi.unstubAllGlobals();
+      electronMock.net.reset();
     });
 
     it('cancels only the matching sender and attempt, including a coalesced start', async () => {
@@ -990,23 +1002,20 @@ describe('inOnline feature', () => {
 
     it('settles an aborted probe during cleanup without throwing', async () => {
       const settled = vi.fn();
-      vi.stubGlobal(
-        'fetch',
-        vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
-          return new Promise((_resolve, reject) => {
-            const signal = init?.signal;
-            const finish = (): void => {
-              settled();
-              reject(new DOMException('Aborted', 'AbortError'));
-            };
-            if (signal?.aborted) {
-              finish();
-              return;
-            }
-            signal?.addEventListener('abort', finish, { once: true });
-          });
-        })
-      );
+      electronMock.net.fetch = vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
+        return new Promise((_resolve, reject) => {
+          const signal = init?.signal;
+          const finish = (): void => {
+            settled();
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          if (signal?.aborted) {
+            finish();
+            return;
+          }
+          signal?.addEventListener('abort', finish, { once: true });
+        });
+      });
       const win = makeFakeWindow() as unknown as Electron.BrowserWindow;
       const feature = await import('./inOnline.js');
       feature.default(win);
@@ -1040,7 +1049,7 @@ describe('inOnline feature', () => {
           }
         });
       });
-      vi.stubGlobal('fetch', fetchMock);
+      electronMock.net.fetch = fetchMock;
       return { fetchMock, pending };
     }
 
@@ -1052,7 +1061,7 @@ describe('inOnline feature', () => {
 
     afterEach(() => {
       vi.useRealTimers();
-      vi.unstubAllGlobals();
+      electronMock.net.reset();
     });
 
     it('replies timeout exactly once when the probe deadline elapses', async () => {
@@ -1072,6 +1081,43 @@ describe('inOnline feature', () => {
       });
       await vi.advanceTimersByTimeAsync(PROBE_DEADLINE_MS * 2);
       expect(event.reply).toHaveBeenCalledTimes(1);
+      feature.cleanupConnectivityHandler();
+    });
+
+    it('tells a timeout, a cancellation and a failure apart whatever error the stack reports', async () => {
+      vi.useFakeTimers();
+      const pending: Array<{ reject: (reason: Error) => void }> = [];
+      electronMock.net.fetch = vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
+        return new Promise<never>((_resolve, reject) => {
+          pending.push({ reject });
+          init?.signal?.addEventListener('abort', () => reject(new Error('net::ERR_ABORTED')));
+        });
+      });
+      const feature = await startFeature();
+      const handler = getOnlineIpc().handler;
+
+      const slow = makeReplyEvent(58);
+      handler({ attemptId: 'slow' }, slow);
+      await vi.advanceTimersByTimeAsync(PROBE_DEADLINE_MS);
+      expect(slow.reply).toHaveBeenCalledWith('onlineStatus', {
+        attemptId: 'slow',
+        outcome: 'timeout',
+      });
+
+      const cancelled = makeReplyEvent(59);
+      handler({ attemptId: 'gone' }, cancelled);
+      handler({ attemptId: 'gone', operation: 'cancel' }, cancelled);
+      await vi.advanceTimersByTimeAsync(PROBE_DEADLINE_MS);
+      expect(cancelled.reply).not.toHaveBeenCalled();
+
+      const failed = makeReplyEvent(60);
+      handler({ attemptId: 'refused' }, failed);
+      pending.at(-1)?.reject(new DOMException('Aborted by the stack', 'AbortError'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(failed.reply).toHaveBeenCalledWith('onlineStatus', {
+        attemptId: 'refused',
+        outcome: 'network-error',
+      });
       feature.cleanupConnectivityHandler();
     });
 
@@ -1167,7 +1213,7 @@ describe('inOnline feature', () => {
       [{ ok: true }, 'online'],
       [{ ok: false, status: 500 }, 'http-error'],
     ])('emits a payload the shared validator round-trips for %o', async (response, outcome) => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+      electronMock.net.fetch = vi.fn().mockResolvedValue(response);
       const feature = await startFeature();
       const event = makeReplyEvent(57);
       getOnlineIpc().handler({ attemptId: 'contract' }, event);
@@ -1182,61 +1228,55 @@ describe('inOnline feature', () => {
   describe('initial connectivity decisions', () => {
     afterEach(() => {
       vi.useRealTimers();
-      vi.unstubAllGlobals();
+      electronMock.net.reset();
     });
 
     it('stays on the page when the fast probe is a 503 and the confirmation is online', async () => {
-      vi.stubGlobal(
-        'fetch',
-        vi
-          .fn()
-          .mockResolvedValueOnce({ ok: false, status: 503 })
-          .mockResolvedValueOnce({ ok: true, status: 204 })
-      );
+      electronMock.net.fetch = vi
+        .fn()
+        .mockResolvedValueOnce({ ok: false, status: 503 })
+        .mockResolvedValueOnce({ ok: true, status: 204 });
       const win = makeFakeWindow('https://chat.google.com/u/0');
       const mod = await import('./inOnline.js');
       await mod.checkForInternet(makeAccountManager(win));
-      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(2);
       expect(win.webContents.loadURL).not.toHaveBeenCalled();
       const { Notification } = await import('electron');
       expect(Notification).not.toHaveBeenCalled();
     });
 
     it('treats two HTTP errors as offline rather than a truthy success', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 503 }));
+      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: false, status: 503 });
       const win = makeFakeWindow('https://chat.google.com/u/0');
       const mod = await import('./inOnline.js');
       await mod.checkForInternet(makeAccountManager(win));
-      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(2);
       expect(win.webContents.loadURL).toHaveBeenCalledTimes(1);
     });
 
     it('skips the confirmation probe when the fast probe is online', async () => {
-      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, status: 204 }));
+      electronMock.net.fetch = vi.fn().mockResolvedValue({ ok: true, status: 204 });
       const win = makeFakeWindow('https://chat.google.com/u/0');
       const mod = await import('./inOnline.js');
       await mod.checkForInternet(makeAccountManager(win));
-      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
       expect(win.webContents.loadURL).not.toHaveBeenCalled();
     });
 
     it('applies the 3000ms fast then 5000ms confirmation deadlines before going offline', async () => {
       vi.useFakeTimers();
       const signals: AbortSignal[] = [];
-      vi.stubGlobal(
-        'fetch',
-        vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
-          return new Promise<never>((_resolve, reject) => {
-            const signal = init?.signal;
-            if (signal) {
-              signals.push(signal);
-              signal.addEventListener('abort', () => reject(new DOMException('x', 'AbortError')), {
-                once: true,
-              });
-            }
-          });
-        })
-      );
+      electronMock.net.fetch = vi.fn((_url: string, init?: { signal?: AbortSignal }) => {
+        return new Promise<never>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (signal) {
+            signals.push(signal);
+            signal.addEventListener('abort', () => reject(new DOMException('x', 'AbortError')), {
+              once: true,
+            });
+          }
+        });
+      });
       const win = makeFakeWindow('https://chat.google.com/u/0');
       const mod = await import('./inOnline.js');
       const run = mod.checkForInternet(makeAccountManager(win));

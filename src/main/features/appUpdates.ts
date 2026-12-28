@@ -4,7 +4,7 @@
  * the validated GitHub release pipeline.
  */
 
-import { app, powerMonitor } from 'electron';
+import { app, net, powerMonitor } from 'electron';
 import log from 'electron-log';
 import { sanitizeLogError } from '../../shared/logSanitizer.js';
 import { configGet, configSet } from '../config.js';
@@ -173,7 +173,7 @@ function releaseUpdateSession(): void {
   }
 }
 
-/** Deadline for the user-initiated GitHub releases fetch. */
+/** Deadline for the GitHub releases request, including its response body. */
 export const MANUAL_UPDATE_FETCH_TIMEOUT_MS = 10_000;
 
 export interface StableGithubRelease {
@@ -365,12 +365,14 @@ export function isVersionNewer(latest: string, current: string): boolean {
 }
 
 async function fetchLatestRelease(repo: string): Promise<StableGithubRelease | null> {
-  const response = await fetch(`https://api.github.com/repos/${repo}/releases`, {
+  const response = await net.fetch(`https://api.github.com/repos/${repo}/releases`, {
     headers: {
       Accept: 'application/vnd.github+json',
       'User-Agent': `GogChat/${app.getVersion()}`,
     },
     signal: AbortSignal.timeout(MANUAL_UPDATE_FETCH_TIMEOUT_MS),
+    cache: 'no-store',
+    credentials: 'omit',
   });
   if (!response.ok) {
     throw new Error(`GitHub releases HTTP ${response.status}`);

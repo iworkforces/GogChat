@@ -186,7 +186,8 @@ test('built connectivity routes and cancels locally for both real account backen
       const fixtureAppPath = fsMod.mkdtempSync(
         pathMod.join(api.app.getPath('userData'), 'gogchat owned #?%-')
       );
-      const originalFetch = globalThis.fetch;
+      const net: typeof import('electron').net = api.require('electron').net;
+      const originalFetch = net.fetch;
       const Notification: typeof import('electron').Notification =
         api.require('electron').Notification;
       const originalShow = Notification.prototype.show;
@@ -261,7 +262,7 @@ test('built connectivity routes and cancels locally for both real account backen
             const host = manager.getAccountWindow(zero);
             const hostBefore = host?.webContents.getURL();
             let probes = 0;
-            globalThis.fetch = async (input, init) => {
+            net.fetch = async (input, init) => {
               const requestUrl = input instanceof Request ? input.url : String(input);
               if (requestUrl !== 'https://www.google.com/generate_204') {
                 return originalFetch(input, init);
@@ -349,7 +350,7 @@ test('built connectivity routes and cancels locally for both real account backen
         failure = String(error);
       } finally {
         recordPages('launched app', launchedManager);
-        globalThis.fetch = originalFetch;
+        net.fetch = originalFetch;
         Notification.prototype.show = originalShow;
         api.app.setAppPath(originalAppPath);
         fsMod.rmSync(fixtureAppPath, { recursive: true, force: true });

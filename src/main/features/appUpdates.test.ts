@@ -3,6 +3,7 @@
  */
 /* global AbortSignal, AbortController, RequestInit, RequestInfo, Response, URL */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { electronMock } from '../../../tests/mocks/electron';
 
 const {
   mockCreateTrackedTimeout,
@@ -54,6 +55,7 @@ vi.mock('electron', () => ({
       if (event === 'before-quit') beforeQuitHandler.current = handler;
     }),
   },
+  net: electronMock.net,
   powerMonitor: {
     removeListener: vi.fn((event: string, handler: () => void) => {
       if (event === 'resume') powerListeners.delete(handler);
@@ -285,20 +287,17 @@ describe('appUpdates background', () => {
       repository: 'https://github.com/iworkforces/GogChat',
       productName: 'GogChat',
     } as never);
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [STABLE_V9],
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [STABLE_V9],
+    });
   });
 
   afterEach(() => {
     resetManualUpdateGateForTests();
     resetBackgroundShutdownForTests();
     vi.useRealTimers();
-    vi.unstubAllGlobals();
+    electronMock.net.reset();
   });
 
   it('schedules the first check at 5 seconds and then every 24 hours', () => {
@@ -340,7 +339,7 @@ describe('appUpdates background', () => {
     vi.mocked(configGet).mockReturnValue(false);
     tick();
     await Promise.resolve();
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+    expect(electronMock.net.fetch).not.toHaveBeenCalled();
     expectNoUpdateUi();
     expect(configGet).toHaveBeenCalledWith('app.autoCheckForUpdates');
 
@@ -368,9 +367,9 @@ describe('appUpdates background', () => {
     const daily = timerCallback(mockCreateTrackedInterval.mock.calls);
     await withNoUnhandledRejection(async () => {
       daily();
-      await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalled());
+      await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalled());
     });
-    expect(vi.mocked(fetch)).toHaveBeenCalledWith(
+    expect(electronMock.net.fetch).toHaveBeenCalledWith(
       'https://api.github.com/repos/iworkforces/GogChat/releases',
       expect.objectContaining({
         signal: expect.any(AbortSignal),
@@ -379,10 +378,9 @@ describe('appUpdates background', () => {
   });
 
   it('does not surface an unhandled rejection from a scheduled tick', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockRejectedValue(new Error('https://user:pass@evil.example/secret'))
-    );
+    electronMock.net.fetch = vi
+      .fn()
+      .mockRejectedValue(new Error('https://user:pass@evil.example/secret'));
     appUpdates();
     const tick = timerCallback(mockCreateTrackedTimeout.mock.calls);
     await withNoUnhandledRejection(async () => {
@@ -402,12 +400,12 @@ describe('appUpdates background', () => {
     delete process.env['TESTING'];
     try {
       await runBackgroundUpdateCheck();
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
       expectNoUpdateUi();
 
       process.env['TESTING'] = 'true';
       await runBackgroundUpdateCheck();
-      expect(vi.mocked(fetch)).toHaveBeenCalled();
+      expect(electronMock.net.fetch).toHaveBeenCalled();
     } finally {
       app.isPackaged = previousPackaged;
       if (previousTesting === undefined) {
@@ -474,13 +472,10 @@ describe('appUpdates background', () => {
       vi.mocked(beginUpdateDialogSession).mockClear();
       vi.mocked(openExternal).mockClear();
       vi.mocked(log.error).mockClear();
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: async () => payload,
-        })
-      );
+      electronMock.net.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => payload,
+      });
 
       await runBackgroundUpdateCheck();
       expectNoUpdateUi();
@@ -492,20 +487,17 @@ describe('appUpdates background', () => {
   });
 
   it('stays silent when the first stable release is older, even if a later entry is newer', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [
-          {
-            ...STABLE_V9,
-            tag_name: 'v1.0.0',
-            html_url: 'https://github.com/iworkforces/GogChat/releases/tag/v1.0.0',
-          },
-          STABLE_V9,
-        ],
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [
+        {
+          ...STABLE_V9,
+          tag_name: 'v1.0.0',
+          html_url: 'https://github.com/iworkforces/GogChat/releases/tag/v1.0.0',
+        },
+        STABLE_V9,
+      ],
+    });
 
     await runBackgroundUpdateCheck();
     expectNoUpdateUi();
@@ -514,27 +506,24 @@ describe('appUpdates background', () => {
 
   it('prompts for the first stable release after a prerelease and downloads only that URL', async () => {
     vi.mocked(presentUpdateDialog).mockResolvedValue({ response: 0 });
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [
-          {
-            ...STABLE_V9,
-            prerelease: true,
-            tag_name: 'v10.0.0-rc.1',
-            html_url: 'https://github.com/iworkforces/GogChat/releases/tag/v10.0.0-rc.1',
-          },
-          {
-            ...STABLE_V9,
-            draft: true,
-            tag_name: 'v10.0.0-draft',
-            html_url: 'https://github.com/iworkforces/GogChat/releases/tag/v10.0.0-draft',
-          },
-          STABLE_V9,
-        ],
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [
+        {
+          ...STABLE_V9,
+          prerelease: true,
+          tag_name: 'v10.0.0-rc.1',
+          html_url: 'https://github.com/iworkforces/GogChat/releases/tag/v10.0.0-rc.1',
+        },
+        {
+          ...STABLE_V9,
+          draft: true,
+          tag_name: 'v10.0.0-draft',
+          html_url: 'https://github.com/iworkforces/GogChat/releases/tag/v10.0.0-draft',
+        },
+        STABLE_V9,
+      ],
+    });
 
     await runBackgroundUpdateCheck();
     expect(presentUpdateDialog).not.toHaveBeenCalledWith(
@@ -560,14 +549,11 @@ describe('appUpdates background', () => {
   });
 
   it('logs sanitized failures for HTTP errors, rejected fetches, and broken JSON', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: false,
-        status: 503,
-        json: async () => [STABLE_V9],
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 503,
+      json: async () => [STABLE_V9],
+    });
     await withNoUnhandledRejection(() => runBackgroundUpdateCheck());
     expectNoUpdateUi();
     expect(loggedText()).toContain('[redacted]');
@@ -577,15 +563,12 @@ describe('appUpdates background', () => {
     expect(openExternal).not.toHaveBeenCalled();
 
     vi.mocked(log.error).mockClear();
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => {
-          throw new Error('https://evil.example/secret-token');
-        },
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => {
+        throw new Error('https://evil.example/secret-token');
+      },
+    });
     await withNoUnhandledRejection(() => runBackgroundUpdateCheck());
     expectNoUpdateUi();
     expect(loggedText()).not.toContain('evil.example');
@@ -602,9 +585,8 @@ describe('appUpdates background', () => {
       }, ms);
       return controller.signal;
     });
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((_input: RequestInfo | URL, init?: RequestInit) => hungFetch(init))
+    electronMock.net.fetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      hungFetch(init)
     );
 
     const first = runBackgroundUpdateCheck();
@@ -628,13 +610,10 @@ describe('appUpdates background', () => {
 
     timeoutSpy.mockRestore();
     vi.useRealTimers();
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [STABLE_V9],
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [STABLE_V9],
+    });
     vi.mocked(presentUpdateDialog).mockClear();
 
     await runBackgroundUpdateCheck();
@@ -646,20 +625,30 @@ describe('appUpdates background', () => {
     );
   });
 
+  it('asks GitHub with its own headers, without credentials and past the HTTP cache', async () => {
+    await runBackgroundUpdateCheck();
+    expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
+    expect(electronMock.net.fetch).toHaveBeenCalledWith(
+      'https://api.github.com/repos/iworkforces/GogChat/releases',
+      expect.objectContaining({
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'GogChat/3.0.0' },
+        credentials: 'omit',
+        cache: 'no-store',
+      })
+    );
+  });
+
   it('discards an in-flight result when auto-check is switched off', async () => {
     let release!: (value: { ok: boolean; json: () => Promise<unknown> }) => void;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        () =>
-          new Promise((resolve) => {
-            release = resolve;
-          })
-      )
+    electronMock.net.fetch = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        })
     );
 
     const pending = runBackgroundUpdateCheck();
-    await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalled());
+    await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalled());
     vi.mocked(configGet).mockReturnValue(false);
     release({ ok: true, json: async () => [STABLE_V9] });
     await pending;
@@ -670,63 +659,57 @@ describe('appUpdates background', () => {
   it('does not fetch or present after shutdown cleanup has started', async () => {
     fireBeforeQuit();
     await runBackgroundUpdateCheck();
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+    expect(electronMock.net.fetch).not.toHaveBeenCalled();
     expectNoUpdateUi();
   });
 
   it('discards an in-flight result when resource cleanup is in progress', async () => {
     let release!: (value: { ok: boolean; json: () => Promise<unknown> }) => void;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        () =>
-          new Promise((resolve) => {
-            release = resolve;
-          })
-      )
+    electronMock.net.fetch = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        })
     );
 
     const pending = runBackgroundUpdateCheck();
-    await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalled());
+    await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalled());
     latchCleanupTask();
     release({ ok: true, json: async () => [STABLE_V9] });
     await pending;
 
     expectNoUpdateUi();
-    vi.mocked(fetch).mockClear();
+    electronMock.net.fetch.mockClear();
     resetManualUpdateGateForTests();
     await runBackgroundUpdateCheck();
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+    expect(electronMock.net.fetch).not.toHaveBeenCalled();
     expectNoUpdateUi();
   });
 
   it('keeps a held session gate when only the shutdown latch is reset', async () => {
     let release!: (value: { ok: boolean; json: () => Promise<unknown> }) => void;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        () =>
-          new Promise((resolve) => {
-            release = resolve;
-          })
-      )
+    electronMock.net.fetch = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        })
     );
 
     const pending = runBackgroundUpdateCheck();
-    await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalledTimes(1));
     resetBackgroundShutdownForTests();
     await runBackgroundUpdateCheck();
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
 
     fireBeforeQuit();
     release({ ok: true, json: async () => [STABLE_V9] });
     await pending;
     expectNoUpdateUi();
 
-    vi.mocked(fetch).mockClear();
+    electronMock.net.fetch.mockClear();
     resetManualUpdateGateForTests();
     await runBackgroundUpdateCheck();
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+    expect(electronMock.net.fetch).not.toHaveBeenCalled();
     expectNoUpdateUi();
   });
 
@@ -750,7 +733,7 @@ describe('appUpdates background', () => {
     } as never);
 
     await runBackgroundUpdateCheck();
-    expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+    expect(electronMock.net.fetch).not.toHaveBeenCalled();
     expectNoUpdateUi();
     expect(loggedText()).toContain('repository metadata is missing');
     expect(loggedText()).not.toContain('evil.example');
@@ -758,21 +741,18 @@ describe('appUpdates background', () => {
 
   it('skips a second background check while the first session is in flight', async () => {
     let release!: (value: { ok: boolean; json: () => Promise<unknown> }) => void;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        () =>
-          new Promise((resolve) => {
-            release = resolve;
-          })
-      )
+    electronMock.net.fetch = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        })
     );
 
     const first = runBackgroundUpdateCheck();
-    await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalledTimes(1));
     const second = runBackgroundUpdateCheck();
     await second;
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
     expect(beginUpdateDialogSession).not.toHaveBeenCalled();
 
     release({ ok: true, json: async () => [STABLE_V9] });
@@ -782,14 +762,11 @@ describe('appUpdates background', () => {
 
   it('skips a scheduled tick while a manual session is in progress', async () => {
     let release!: (value: { ok: boolean; json: () => Promise<unknown> }) => void;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        () =>
-          new Promise((resolve) => {
-            release = resolve;
-          })
-      )
+    electronMock.net.fetch = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        })
     );
 
     const manual = checkForUpdatesManual();
@@ -802,7 +779,7 @@ describe('appUpdates background', () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
     expect(presentUpdateDialog).toHaveBeenCalledTimes(presents);
     expect(beginUpdateDialogSession).toHaveBeenCalledTimes(begins);
 
@@ -813,21 +790,18 @@ describe('appUpdates background', () => {
   it('does not let a manual request reset or supersede an in-flight background session', async () => {
     let release!: (value: { ok: boolean; json: () => Promise<unknown> }) => void;
     let fetches = 0;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() => {
-        fetches += 1;
-        if (fetches === 1) {
-          return new Promise((resolve) => {
-            release = resolve;
-          });
-        }
-        return Promise.resolve({ ok: true, json: async () => [STABLE_V9] });
-      })
-    );
+    electronMock.net.fetch = vi.fn(() => {
+      fetches += 1;
+      if (fetches === 1) {
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      }
+      return Promise.resolve({ ok: true, json: async () => [STABLE_V9] });
+    });
 
     const background = runBackgroundUpdateCheck();
-    await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalledTimes(1));
     expect(beginUpdateDialogSession).not.toHaveBeenCalled();
     expect(presentUpdateDialog).not.toHaveBeenCalled();
 
@@ -838,7 +812,7 @@ describe('appUpdates background', () => {
 
     expect(beginUpdateDialogSession).not.toHaveBeenCalled();
     expect(presentUpdateDialog).not.toHaveBeenCalled();
-    expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+    expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
     await extraManual;
 
     release({ ok: true, json: async () => [STABLE_V9] });
@@ -1140,20 +1114,17 @@ describe('checkForUpdatesManual', () => {
     vi.clearAllMocks();
     vi.mocked(isUpdateSessionDismissed).mockReturnValue(false);
     vi.mocked(presentUpdateDialog).mockResolvedValue({ response: 1 });
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [STABLE_V9],
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [STABLE_V9],
+    });
   });
 
   afterEach(() => {
     resetManualUpdateGateForTests();
     resetBackgroundShutdownForTests();
     vi.useRealTimers();
-    vi.unstubAllGlobals();
+    electronMock.net.reset();
   });
 
   it('shows checking then new-release dialog when update exists', async () => {
@@ -1186,13 +1157,10 @@ describe('checkForUpdatesManual', () => {
   });
 
   it('shows up-to-date when latest is not newer', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [STABLE_CURRENT],
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [STABLE_CURRENT],
+    });
 
     await checkForUpdatesManual();
     expect(presentUpdateDialog).toHaveBeenCalledWith(
@@ -1204,13 +1172,10 @@ describe('checkForUpdatesManual', () => {
   });
 
   it('does not claim up to date when GitHub returns no stable release', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [],
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [],
+    });
 
     await checkForUpdatesManual();
     expect(presentUpdateDialog).toHaveBeenCalledWith(
@@ -1227,7 +1192,7 @@ describe('checkForUpdatesManual', () => {
   });
 
   it('shows error dialog when fetch fails', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network')));
+    electronMock.net.fetch = vi.fn().mockRejectedValue(new Error('network'));
 
     await checkForUpdatesManual();
     expect(presentUpdateDialog).toHaveBeenCalledWith(
@@ -1269,13 +1234,10 @@ describe('checkForUpdatesManual', () => {
     for (const payload of payloads) {
       vi.mocked(openExternal).mockClear();
       vi.mocked(presentUpdateDialog).mockClear();
-      vi.stubGlobal(
-        'fetch',
-        vi.fn().mockResolvedValue({
-          ok: true,
-          json: async () => payload,
-        })
-      );
+      electronMock.net.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => payload,
+      });
 
       await checkForUpdatesManual();
       expect(openExternal).not.toHaveBeenCalled();
@@ -1290,38 +1252,63 @@ describe('checkForUpdatesManual', () => {
       return { response: -1 };
     });
 
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [
-          {
-            ...STABLE_V9,
-            draft: true,
-            tag_name: 'v10.0.0-draft',
-            html_url: 'https://github.com/iworkforces/GogChat/releases/tag/v10.0.0-draft',
-          },
-          {
-            ...STABLE_V9,
-            prerelease: true,
-            tag_name: 'v10.0.0-rc.1',
-            html_url: 'https://github.com/iworkforces/GogChat/releases/tag/v10.0.0-rc.1',
-          },
-          {
-            ...STABLE_V9,
-            tag_name: 'v8.0.0',
-            html_url: 'http://github.com/iworkforces/GogChat/releases/tag/v8.0.0',
-          },
-          STABLE_V9,
-        ],
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [
+        {
+          ...STABLE_V9,
+          draft: true,
+          tag_name: 'v10.0.0-draft',
+          html_url: 'https://github.com/iworkforces/GogChat/releases/tag/v10.0.0-draft',
+        },
+        {
+          ...STABLE_V9,
+          prerelease: true,
+          tag_name: 'v10.0.0-rc.1',
+          html_url: 'https://github.com/iworkforces/GogChat/releases/tag/v10.0.0-rc.1',
+        },
+        {
+          ...STABLE_V9,
+          tag_name: 'v8.0.0',
+          html_url: 'http://github.com/iworkforces/GogChat/releases/tag/v8.0.0',
+        },
+        STABLE_V9,
+      ],
+    });
 
     await checkForUpdatesManual();
     expect(openExternal).toHaveBeenCalledTimes(1);
     expect(openExternal).toHaveBeenCalledWith(
       'https://github.com/iworkforces/GogChat/releases/tag/v9.0.0'
     );
+  });
+
+  it('treats a response body that stalls past 10 seconds as a failed check', async () => {
+    vi.useFakeTimers();
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout').mockImplementation((ms: number) => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(), ms);
+      return controller.signal;
+    });
+    electronMock.net.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => ({
+      ok: true,
+      json: () =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('Premature close')));
+        }),
+    }));
+
+    const check = checkForUpdatesManual();
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(presentUpdateDialog).not.toHaveBeenCalledWith(
+      expect.objectContaining({ phase: 'result' })
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    await check;
+    expect(presentUpdateDialog).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: 'error', message: 'Couldn’t check for updates' })
+    );
+    timeoutSpy.mockRestore();
   });
 
   it('aborts a hung fetch at 10 seconds, settles terminal UI, and releases the gate', async () => {
@@ -1333,9 +1320,8 @@ describe('checkForUpdatesManual', () => {
       }, ms);
       return controller.signal;
     });
-    vi.stubGlobal(
-      'fetch',
-      vi.fn((_input: RequestInfo | URL, init?: RequestInit) => hungFetch(init))
+    electronMock.net.fetch = vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      hungFetch(init)
     );
 
     const first = checkForUpdatesManual();
@@ -1365,13 +1351,10 @@ describe('checkForUpdatesManual', () => {
 
     timeoutSpy.mockRestore();
     vi.useRealTimers();
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [STABLE_V9],
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [STABLE_V9],
+    });
     vi.mocked(presentUpdateDialog).mockClear();
 
     await checkForUpdatesManual();
@@ -1415,7 +1398,7 @@ describe('checkForUpdatesManual', () => {
     for (const scenario of scenarios) {
       vi.mocked(presentUpdateDialog).mockClear();
       vi.mocked(isUpdateSessionDismissed).mockImplementation(() => scenario.dismissed === true);
-      vi.stubGlobal('fetch', vi.fn(scenario.fetch));
+      electronMock.net.fetch = vi.fn(scenario.fetch);
 
       await checkForUpdatesManual();
       await checkForUpdatesManual();
@@ -1437,14 +1420,11 @@ describe('checkForUpdatesManual', () => {
 
   it('returns immediately when a manual check is already in flight', async () => {
     let release!: (value: { ok: boolean; json: () => Promise<unknown> }) => void;
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(
-        () =>
-          new Promise((resolve) => {
-            release = resolve;
-          })
-      )
+    electronMock.net.fetch = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        })
     );
 
     const first = checkForUpdatesManual();
@@ -1469,7 +1449,7 @@ describe('checkForUpdatesManual', () => {
           phase: 'result',
         })
       );
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
     } finally {
       app.isPackaged = previousPackaged;
       if (previousTesting === undefined) {
@@ -1495,7 +1475,7 @@ describe('checkForUpdatesManual', () => {
   });
 
   it('does not open a second error dialog when the user dismissed during a failed fetch', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network')));
+    electronMock.net.fetch = vi.fn().mockRejectedValue(new Error('network'));
     vi.mocked(isUpdateSessionDismissed).mockReturnValue(true);
     await checkForUpdatesManual();
     expect(presentUpdateDialog).toHaveBeenCalledWith(
@@ -1507,13 +1487,10 @@ describe('checkForUpdatesManual', () => {
   });
 
   it('omits empty release notes from the download detail', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => [{ ...STABLE_V9, body: '   ' }],
-      })
-    );
+    electronMock.net.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [{ ...STABLE_V9, body: '   ' }],
+    });
     await checkForUpdatesManual();
     expect(presentUpdateDialog).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1569,7 +1546,7 @@ describe('update prompt snooze', () => {
           pending.push(resolve);
         })
     );
-    vi.stubGlobal('fetch', fetchMock);
+    electronMock.net.fetch = fetchMock;
     return {
       fetchMock,
       release: (index = 0) => pending[index]?.({ ok: true, json: async () => [STABLE_V9] }),
@@ -1578,7 +1555,7 @@ describe('update prompt snooze', () => {
 
   function immediateFetch(): ReturnType<typeof vi.fn> {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => [STABLE_V9] });
-    vi.stubGlobal('fetch', fetchMock);
+    electronMock.net.fetch = fetchMock;
     return fetchMock;
   }
 
@@ -1631,7 +1608,7 @@ describe('update prompt snooze', () => {
     vi.mocked(configGet).mockReturnValue(true);
     vi.mocked(configSet).mockReset();
     vi.useRealTimers();
-    vi.unstubAllGlobals();
+    electronMock.net.reset();
   });
 
   describe('Preferences actions', () => {
@@ -1687,7 +1664,7 @@ describe('update prompt snooze', () => {
       expect(loggedText()).toContain('[redacted]');
       expect(loggedText()).not.toContain('evil.example');
       await runBackgroundUpdateCheck();
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
     });
 
     it('keeps an active snooze and its timer when persisting a resume fails', async () => {
@@ -1702,7 +1679,7 @@ describe('update prompt snooze', () => {
       expect(mockCancelTrackedTimeout).not.toHaveBeenCalled();
       expect(snoozeTimers()).toEqual([expect.objectContaining({ id: timer.id })]);
       await runBackgroundUpdateCheck();
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
       expect(mockRefreshMenu).not.toHaveBeenCalled();
     });
 
@@ -1727,11 +1704,11 @@ describe('update prompt snooze', () => {
 
       await runBackgroundUpdateCheck();
 
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
       expectNoUpdateUi();
       vi.setSystemTime(NOW + 1);
       await flush();
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -1743,7 +1720,7 @@ describe('update prompt snooze', () => {
 
       await runBackgroundUpdateCheck();
 
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
       expect(presentUpdateDialog).toHaveBeenCalledTimes(1);
     });
 
@@ -1818,7 +1795,7 @@ describe('update prompt snooze', () => {
       fireBeforeQuit();
       await runBackgroundUpdateCheck();
 
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
     });
   });
 
@@ -1847,12 +1824,12 @@ describe('update prompt snooze', () => {
     it('uses the normal startup check for an already-expired restored deadline', async () => {
       startWith(NOW - 1);
       await flush();
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
 
       initialCheckTick()();
       await flush();
 
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
       expect(mockRefreshMenu).not.toHaveBeenCalled();
     });
 
@@ -1860,13 +1837,13 @@ describe('update prompt snooze', () => {
       startWith(NOW + 60_000);
       initialCheckTick()();
       await flush();
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
 
       vi.setSystemTime(NOW + 60_000);
       lastSnoozeTimer().fire();
       await flush();
 
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
       expect(presentUpdateDialog).toHaveBeenCalledTimes(1);
       expect(mockRefreshMenu).toHaveBeenCalledTimes(1);
     });
@@ -1881,7 +1858,7 @@ describe('update prompt snooze', () => {
       timer.fire();
       await flush();
 
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
       expect(snoozeTimers()).toHaveLength(1);
     });
 
@@ -1893,14 +1870,14 @@ describe('update prompt snooze', () => {
       vi.setSystemTime(NOW + MAX_DELAY);
       lastSnoozeTimer().fire();
       await flush();
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
       expect(snoozeTimers()).toHaveLength(2);
       expect(lastSnoozeTimer().delay).toBe(deadline - (NOW + MAX_DELAY));
 
       vi.setSystemTime(deadline);
       lastSnoozeTimer().fire();
       await flush();
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
     });
 
     it('re-arms with the remaining wall time when the clock moved backward', async () => {
@@ -1910,7 +1887,7 @@ describe('update prompt snooze', () => {
       lastSnoozeTimer().fire();
       await flush();
 
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
       expect(lastSnoozeTimer().delay).toBe(60_000);
       expect(snoozeTimers()).toHaveLength(2);
     });
@@ -1918,7 +1895,7 @@ describe('update prompt snooze', () => {
     it('does not queue the expiry check behind a held session gate', async () => {
       const { release } = heldFetch();
       const manual = checkForUpdatesManual();
-      await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalledTimes(1));
       startWith(NOW + 1000);
       vi.setSystemTime(NOW + 1000);
 
@@ -1927,21 +1904,21 @@ describe('update prompt snooze', () => {
       await manual;
       await flush();
 
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
     });
 
     it('offers one check on early resume and queues nothing behind a held gate', async () => {
       snoozeUpdatePrompts();
       const { release } = heldFetch();
       const manual = checkForUpdatesManual();
-      await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(electronMock.net.fetch).toHaveBeenCalledTimes(1));
 
       resumeUpdatePrompts();
       release();
       await manual;
       await flush();
 
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
     });
 
     it('offers one check on early resume when the gate is free', async () => {
@@ -1950,7 +1927,7 @@ describe('update prompt snooze', () => {
       resumeUpdatePrompts();
       await flush();
 
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
       expect(presentUpdateDialog).toHaveBeenCalledTimes(1);
     });
 
@@ -1958,7 +1935,7 @@ describe('update prompt snooze', () => {
       resumeUpdatePrompts();
       await flush();
 
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
       expect(mockRefreshMenu).not.toHaveBeenCalled();
     });
 
@@ -1992,11 +1969,11 @@ describe('update prompt snooze', () => {
       for (const listener of powerListeners) listener();
       await flush();
 
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
       expect(mockRefreshMenu).toHaveBeenCalledTimes(1);
       for (const listener of powerListeners) listener();
       await flush();
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
     });
 
     it('re-arms on system resume while the deadline is still in the future', async () => {
@@ -2006,7 +1983,7 @@ describe('update prompt snooze', () => {
       for (const listener of powerListeners) listener();
       await flush();
 
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
       expect(lastSnoozeTimer().delay).toBe(3_000_000);
     });
 
@@ -2017,7 +1994,7 @@ describe('update prompt snooze', () => {
       dailyTick()();
       await flush();
 
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
       expect(mockRefreshMenu).toHaveBeenCalledTimes(1);
     });
 
@@ -2027,7 +2004,7 @@ describe('update prompt snooze', () => {
       dailyTick()();
       await flush();
 
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
       expect(lastSnoozeTimer().delay).toBe(DAY);
     });
   });
@@ -2044,7 +2021,7 @@ describe('update prompt snooze', () => {
       for (const listener of powerListeners) listener();
       await flush();
 
-      expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+      expect(electronMock.net.fetch).not.toHaveBeenCalled();
       expect(snoozeTimers()).toHaveLength(1);
       expectNoUpdateUi();
     });
@@ -2062,7 +2039,7 @@ describe('update prompt snooze', () => {
 
       await checkForUpdatesManual();
 
-      expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1);
+      expect(electronMock.net.fetch).toHaveBeenCalledTimes(1);
       expect(presentUpdateDialog).toHaveBeenCalledWith(
         expect.objectContaining({ phase: 'checking' })
       );
@@ -2080,7 +2057,7 @@ describe('update prompt snooze', () => {
       await flush();
       expect(presentUpdateDialog).not.toHaveBeenCalled();
 
-      vi.stubGlobal('fetch', immediateFetch());
+      electronMock.net.fetch = immediateFetch();
       release();
       await background;
       await manual;
@@ -2120,7 +2097,7 @@ describe('update prompt snooze', () => {
         });
         expect(lastSnoozeTimer().delay).toBe(1500);
         await runBackgroundUpdateCheck();
-        expect(vi.mocked(fetch)).not.toHaveBeenCalled();
+        expect(electronMock.net.fetch).not.toHaveBeenCalled();
       } finally {
         delete globals.__gogchatSetUpdateSnoozedUntil;
         delete globals.__gogchatGetUpdateSnoozeState;

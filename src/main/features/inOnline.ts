@@ -1,5 +1,5 @@
 import type { BrowserWindow, IpcMainEvent, WebContents } from 'electron';
-import { Notification, app } from 'electron';
+import { Notification, app, net } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { pathToFileURL } from 'node:url';
@@ -86,7 +86,8 @@ function isHttpErrorStatus(status: unknown): status is number {
 }
 
 /**
- * Probe internet connectivity using native fetch.
+ * Probe internet connectivity through Chromium's network stack, so the check takes the
+ * same route (system proxy included) as the pages it stands for.
  * Uses Google's generate_204 endpoint which is designed for connectivity checks.
  * Success stays `response.ok`; the probe's own deadline is `timeout`; an abort of
  * `externalSignal` settles as `cancelled`.
@@ -114,10 +115,11 @@ const probeOnline = async (
   }
 
   try {
-    const response = await fetch('https://www.google.com/generate_204', {
+    const response = await net.fetch('https://www.google.com/generate_204', {
       method: 'HEAD',
       signal: controller.signal,
-      cache: 'no-cache',
+      cache: 'no-store',
+      credentials: 'omit',
     });
     if (externalSignal?.aborted) {
       return CANCELLED;
