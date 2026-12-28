@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { finished } from 'node:stream/promises';
 
 import { createPackageWithOptions } from '@electron/asar';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -71,9 +72,13 @@ describe('verify-packaged-preload with app.asar', () => {
   /** Packs a real archive with one unpacked module into a dist/<folder>/GogChat.app. */
   async function pack(dist, folder, files) {
     const app = path.join(dist, folder, 'GogChat.app');
-    await createPackageWithOptions(makeTree(files), path.join(app, 'Contents/Resources/app.asar'), {
-      unpackDir: 'node_modules/unpacked',
-    });
+    const archive = path.join(app, 'Contents/Resources/app.asar');
+    // The promise resolves before the returned stream has written everything.
+    await finished(
+      await createPackageWithOptions(makeTree(files), archive, {
+        unpackDir: 'node_modules/unpacked',
+      })
+    );
     return app;
   }
 

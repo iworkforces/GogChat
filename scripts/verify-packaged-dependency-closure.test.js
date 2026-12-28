@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { finished } from 'node:stream/promises';
 
 import { createPackageWithOptions, uncacheAll } from '@electron/asar';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -232,7 +233,10 @@ describe('packaged app.asar', () => {
     for (const file of without) delete files[file];
     write(source, files);
     const archive = path.join(app, resources, 'app.asar');
-    await createPackageWithOptions(source, archive, { unpackDir: 'node_modules/auto-launch' });
+    // The promise resolves before the returned stream has written everything.
+    await finished(
+      await createPackageWithOptions(source, archive, { unpackDir: 'node_modules/auto-launch' })
+    );
     return archive;
   }
 
