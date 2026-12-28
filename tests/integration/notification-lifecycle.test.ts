@@ -62,20 +62,38 @@ for (const backend of backends) {
         indices: [asAccountIndex(0), asAccountIndex(2)],
       });
       expect(evidence.backendKinds).toEqual([backend, backend]);
-      expect(evidence.firstEvents).toEqual(['old:close', 'replacement:click']);
-      expect(evidence.secondEvents).toEqual(['other-account:click']);
-      expect(evidence.afterClose).toEqual(['other-account:click', 'other-account:close']);
-      expect(evidence.focuses).toEqual([2, 0]);
+      expect(evidence.firstEvents).toEqual(['old:close', 'replacement:click', 'replacement:close']);
+      expect(evidence.secondEvents).toEqual(['clicked-account:click', 'clicked-account:close']);
+      expect(evidence.afterClose).toEqual([...evidence.secondEvents, 'other-account:close']);
+      expect(evidence.firstFocuses).toEqual([2, 0]);
       expect(evidence.closes).toEqual([
+        'clicked-account',
         'old',
-        'other-account',
         'replacement',
+        'other-account',
         'throwing-close',
-        'before-navigation',
+        'before-reload',
+        ...(backend === 'browser-window' ? ['parked'] : []),
       ]);
-      expect(evidence.survivingSender).toBe(true);
-      expect(evidence.afterNavigation).toEqual([]);
-      expect(evidence.staleNavigationFocused).toBe(false);
+      expect(evidence.reload).toEqual({
+        closedByReload: false,
+        closedByClick: true,
+        focuses: [2],
+        accountInFront: true,
+        events: [],
+        survivingSender: true,
+      });
+      expect(evidence.parking).toEqual(
+        backend === 'browser-window'
+          ? {
+              parked: true,
+              closedByParking: false,
+              closedByClick: true,
+              focuses: [2],
+              restored: true,
+            }
+          : undefined
+      );
       await test.info().attach('notification-lifecycle-simulated-native', {
         body: JSON.stringify(evidence, null, 2),
         contentType: 'application/json',

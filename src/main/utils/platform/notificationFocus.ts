@@ -9,6 +9,7 @@ import type { BrowserWindow, IpcMainEvent } from 'electron';
 import { BrowserWindow as ElectronBrowserWindow } from 'electron';
 import log from 'electron-log';
 import { asWebContentsId } from '../../../shared/types/branded.js';
+import type { AccountIndex } from '../../../shared/types/branded.js';
 import { getSharedFeatureContext } from '../lifecycle/featureContextStore.js';
 
 function restoreAndFocusWindow(window: BrowserWindow): void {
@@ -23,25 +24,30 @@ function restoreAndFocusWindow(window: BrowserWindow): void {
 }
 
 /**
- * Focus the account (or window) that sent `event`, falling back to `fallback`.
+ * Focus the account (or window) that sent `event`, falling back to `fallback`. A sender that is
+ * gone, for example because its account was parked, is replaced by `recordedAccount`, the account
+ * the notification was shown for.
  */
 export function focusNotificationSource(
   event: IpcMainEvent | undefined,
-  fallback: BrowserWindow
+  fallback: BrowserWindow,
+  recordedAccount: AccountIndex | null = null
 ): void {
   try {
-    if (event?.sender && !event.sender.isDestroyed()) {
-      const manager = getSharedFeatureContext().accountWindowManager;
-      if (manager) {
-        const accountIndex = manager.getAccountForWebContents(asWebContentsId(event.sender.id));
-        if (accountIndex !== null) {
-          manager.focusAccount(accountIndex);
-          log.debug('[NotificationFocus] Focused account', accountIndex, 'from IPC sender');
-          return;
-        }
+    const sender = event?.sender.isDestroyed() === false ? event.sender : undefined;
+    const manager = getSharedFeatureContext().accountWindowManager;
+    if (manager) {
+      const accountIndex =
+        (sender && manager.getAccountForWebContents(asWebContentsId(sender.id))) ?? recordedAccount;
+      if (accountIndex !== null) {
+        manager.focusAccount(accountIndex);
+        log.debug('[NotificationFocus] Focused account', accountIndex);
+        return;
       }
+    }
 
-      const fromSender = ElectronBrowserWindow.fromWebContents(event.sender);
+    if (sender) {
+      const fromSender = ElectronBrowserWindow.fromWebContents(sender);
       if (fromSender && !fromSender.isDestroyed()) {
         restoreAndFocusWindow(fromSender);
         log.debug('[NotificationFocus] Focused BrowserWindow from sender');

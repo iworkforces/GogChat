@@ -316,23 +316,27 @@ describe('notificationBridge', () => {
     expect(closedFirst.onshow).toHaveBeenCalledTimes(1);
   });
 
-  it('releases a silently throttled show at the dismissal deadline', async () => {
+  it('keeps an instance without a time limit until main reports its click and close', async () => {
     vi.useFakeTimers();
     const { notify, deliver } = await loadDocument();
-    const created = notify('Throttled');
-    created.onclose = vi.fn();
-    created.onclick = vi.fn();
+    const events: string[] = [];
+    const created = notify('Unattended');
+    for (const type of ['click', 'close']) {
+      created.addEventListener(type, () => events.push(type));
+    }
     const ref = { documentId: documentIdOf(), instanceId: 'n0' };
+    vi.advanceTimersByTime(0);
 
-    vi.advanceTimersByTime(10000);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(24 * 60 * 60 * 1000);
+    expect(events).toEqual([]);
+
     deliver({ ...ref, type: 'click' });
     deliver({ ...ref, type: 'close' });
     created.close();
 
-    expect(created.onclose).toHaveBeenCalledTimes(1);
-    expect(created.onclick).not.toHaveBeenCalled();
-    expect(sentRefs('notificationClose')).toEqual([ref]);
-    expect(vi.getTimerCount()).toBe(0);
+    expect(events).toEqual(['click', 'close']);
+    expect(sentRefs('notificationClose')).toEqual([]);
   });
 
   it('delegates permission to the native Notification', async () => {

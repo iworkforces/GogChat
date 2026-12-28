@@ -7,9 +7,11 @@ import {
   validateNotificationCloseRequest,
   validateNotificationData,
 } from '../../shared/dataValidators.js';
+import { onAccountRemoved } from '../utils/account/accountWebContentsHooks.js';
 import {
   buildAccountAwareNotificationPayload,
   cleanupActiveNativeNotifications,
+  closeAccountNotifications,
   closeNativeNotificationFromPage,
   showNativeNotification,
 } from '../utils/platform/nativeNotification.js';
@@ -22,6 +24,7 @@ import {
 let notificationShowCleanup: (() => void) | null = null;
 let notificationCloseCleanup: (() => void) | null = null;
 let notificationClickedCleanup: (() => void) | null = null;
+let accountRemovedCleanup: (() => void) | null = null;
 
 export default (window: BrowserWindow) => {
   void getRateLimiter();
@@ -66,6 +69,8 @@ export default (window: BrowserWindow) => {
     },
   });
 
+  accountRemovedCleanup = onAccountRemoved(closeAccountNotifications);
+
   // Handle notification click from preload (legacy support)
   notificationClickedCleanup = defineIPC({
     kind: 'on',
@@ -95,6 +100,11 @@ export function cleanupNotificationHandler(): void {
     if (notificationCloseCleanup) {
       notificationCloseCleanup();
       notificationCloseCleanup = null;
+    }
+
+    if (accountRemovedCleanup) {
+      accountRemovedCleanup();
+      accountRemovedCleanup = null;
     }
 
     cleanupActiveNativeNotifications();

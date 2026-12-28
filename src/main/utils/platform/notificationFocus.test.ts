@@ -67,6 +67,32 @@ describe('notificationFocus', () => {
     expect(fallback.show).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['is gone', { id: 99, isDestroyed: () => true }],
+    ['no longer belongs to an account', { id: 99, isDestroyed: () => false }],
+  ])('focuses the recorded account when the page %s', async (_state, sender) => {
+    const { focusNotificationSource } = await import('./notificationFocus.js');
+    const fallback = makeWindow();
+
+    focusNotificationSource({ sender } as never, fallback as never, 3 as never);
+
+    expect(focusAccountMock.mock.calls).toEqual([[3]]);
+    expect(fallback.show).not.toHaveBeenCalled();
+  });
+
+  it('prefers the account that owns the live page over the recorded one', async () => {
+    getAccountForWebContentsMock.mockReturnValue(2);
+    const { focusNotificationSource } = await import('./notificationFocus.js');
+
+    focusNotificationSource(
+      { sender: { id: 99, isDestroyed: () => false } } as never,
+      makeWindow() as never,
+      3 as never
+    );
+
+    expect(focusAccountMock.mock.calls).toEqual([[2]]);
+  });
+
   it('falls back to fromWebContents BrowserWindow', async () => {
     const senderWin = makeWindow();
     fromWebContentsMock.mockReturnValue(senderWin);

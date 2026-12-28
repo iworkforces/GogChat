@@ -72,9 +72,12 @@ describe('TIMING', () => {
     expect(TIMING.WINDOW_STATE_SAVE).toBe(500);
     expect(TIMING.CONNECTIVITY_CHECK).toBe(5000);
     expect(TIMING.CONNECTIVITY_CHECK_FAST).toBe(3000);
-    expect(TIMING.NOTIFICATION_AUTO_DISMISS).toBe(10000);
     expect(TIMING.NOTIFICATION_BRIDGE_COOLDOWN_MS).toBe(8000);
     expect(TIMING.EXTERNAL_LINKS_REGUARD).toBe(5 * 60 * 1000);
+  });
+
+  it('has no age limit for notifications', () => {
+    expect(TIMING).not.toHaveProperty('NOTIFICATION_AUTO_DISMISS');
   });
 
   it('should have positive values', () => {

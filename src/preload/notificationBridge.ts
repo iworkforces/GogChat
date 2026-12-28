@@ -9,7 +9,7 @@
  */
 
 import { ipcRenderer, webFrame } from 'electron';
-import { IPC_CHANNELS, TIMING } from '../shared/constants.js';
+import { IPC_CHANNELS } from '../shared/constants.js';
 import {
   isSafeObject,
   validateNotificationCloseRequest,
@@ -20,7 +20,8 @@ import {
 const EVENT_PREFIX = '__gogchatNotification';
 
 /**
- * Bound bursts as well as silent IPC throttling; each entry also expires at the native deadline.
+ * Instances have no time limit, so this bounds the ones the user has not dealt with and the ones main
+ * dropped because of its rate limit, for which no event ever comes back. The next one ends the oldest.
  */
 const MAX_LIVE_INSTANCES = 64;
 
@@ -65,7 +66,6 @@ function buildPageWorldBridge(names: EventNames): string {
     const state = states.get(notification);
     if (state === undefined || state.settled) return;
     state.settled = true;
-    clearTimeout(state.deadline);
     live.delete(state.id);
     if (requestClose) {
       window.dispatchEvent(new CustomEvent(CLOSE_EVENT, { detail: { instanceId: state.id } }));
@@ -106,8 +106,7 @@ function buildPageWorldBridge(names: EventNames): string {
       this.onshow = null;
 
       const id = 'n' + instanceCounter++;
-      const deadline = setTimeout(() => settle(this, true), ${TIMING.NOTIFICATION_AUTO_DISMISS});
-      states.set(this, { id, settled: false, clicked: false, deadline });
+      states.set(this, { id, settled: false, clicked: false });
       live.set(id, this);
       if (live.size > MAX_LIVE) settle(live.values().next().value, true);
 

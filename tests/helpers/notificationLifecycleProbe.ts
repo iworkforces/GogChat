@@ -58,7 +58,7 @@ export async function exerciseNotificationLifecycle(
         await new Promise<void>((resolve, reject) => {
           const finish = () => {
             clearTimeout(timer);
-              sender.removeListener('did-stop-loading', loaded);
+            sender.removeListener('did-stop-loading', loaded);
             sender.removeListener('destroyed', destroyed);
           };
           const loaded = () => {
@@ -71,9 +71,11 @@ export async function exerciseNotificationLifecycle(
           };
           const timer = setTimeout(() => {
             finish();
-              reject(new Error(`Account harness did not finish loading: ${sender.id} ${sender.getURL()}`));
+            reject(
+              new Error(`Account harness did not finish loading: ${sender.id} ${sender.getURL()}`)
+            );
           }, 5000);
-            sender.once('did-stop-loading', loaded);
+          sender.once('did-stop-loading', loaded);
           sender.once('destroyed', destroyed);
         });
       }
@@ -174,13 +176,15 @@ export async function exerciseNotificationLifecycle(
       }
       const old = await show(first, 'old');
       const stale = [...old.listeners('click'), ...old.listeners('close')];
-      const other = await show(second, 'other-account');
+      const clicked = await show(second, 'clicked-account');
+      clicked.emit('click');
+      clicked.emit('click');
+      await show(second, 'other-account');
       const replacement = await show(first, 'replacement');
       for (const callback of stale) callback();
-      other.emit('click');
-      other.emit('click');
       replacement.emit('click');
       replacement.emit('click');
+      const firstFocuses = [...focuses];
       const firstEvents = await snapshot(first);
       const secondEvents = await snapshot(second);
       await pageClose(second, 'other-account');
@@ -189,29 +193,57 @@ export async function exerciseNotificationLifecycle(
       await pageClose(first, 'throwing-close');
       throwing.emit('click');
       throwing.emit('close');
-      const beforeNavigation = await show(first, 'before-navigation');
-      const staleNavigation = [
-        ...beforeNavigation.listeners('click'),
-        ...beforeNavigation.listeners('close'),
-      ];
-      const senderId = first.id;
-      await first.loadURL(`${input.url}?new-document=1`);
-      barriers.delete(first.id);
-      await initialize(first);
-      const focusCount = focuses.length;
-      for (const callback of staleNavigation) callback();
-      const afterNavigation = await snapshot(first);
+      // A reload ends the page's hold on the banner, not the banner: a later click still opens the
+      // account that showed it, here while the other account is in front.
+      const beforeReload = await show(second, 'before-reload');
+      const senderId = second.id;
+      const reloaded = new Promise<void>((resolve) =>
+        second.once('did-finish-load', () => resolve())
+      );
+      second.reload();
+      await reloaded;
+      barriers.delete(second.id);
+      await initialize(second);
+      manager.focusAccount(zero);
+      focuses.length = 0;
+      const closedByReload = closes.includes('before-reload');
+      beforeReload.emit('click');
+      beforeReload.emit('click');
+      const reload = {
+        closedByReload,
+        closedByClick: closes.includes('before-reload'),
+        focuses: [...focuses],
+        accountInFront: manager.isAccountVisible(secondary),
+        events: await snapshot(second),
+        survivingSender: senderFor(secondary).id === senderId,
+      };
+
+      // Parking destroys the page; only the BrowserWindow backend can do that.
+      const beforeParking = input.backend === 'browser-window' && (await show(second, 'parked'));
+      let parking;
+      if (beforeParking) {
+        manager.dehydrateAccount(secondary);
+        const parked = manager.isDehydrated(secondary);
+        const closedByParking = closes.includes('parked');
+        focuses.length = 0;
+        beforeParking.emit('click');
+        parking = {
+          parked,
+          closedByParking,
+          closedByClick: closes.includes('parked'),
+          focuses: [...focuses],
+          restored: !manager.isDehydrated(secondary) && senderFor(secondary).id !== senderId,
+        };
+      }
       return {
         backendKinds,
         firstEvents,
         secondEvents,
         afterClose,
-        afterNavigation,
-        focuses,
-        focusCount,
+        firstFocuses,
         closes,
-        survivingSender: senderFor(zero).id === senderId,
-        staleNavigationFocused: focuses.length !== focusCount,
+        reload,
+        parking,
       };
     } finally {
       Notification.prototype.show = originals.show;

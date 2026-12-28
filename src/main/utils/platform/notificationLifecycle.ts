@@ -3,9 +3,10 @@
  *
  * Ownership is sender → document → instance. The sender is the IPC event's WebContents, never a
  * payload field, and a tag never identifies an instance. Each sender with a live instance holds
- * three WebContents listeners (cross-document navigation start and commit, destruction) that
- * invalidate every instance it owns, so a surviving WebContents cannot leak one document's
- * notifications into the next.
+ * two WebContents listeners (commit of a new document, destruction) that end every registration it
+ * owns, so a surviving WebContents cannot leak one document's notifications into the next. A
+ * navigation that is cancelled leaves the document, and so its registrations, in place. The banner
+ * outlives its registration.
  */
 
 import type { WebContents } from 'electron';
@@ -18,8 +19,8 @@ import type {
   NotificationLifecycleEventType,
 } from '../../../shared/types/domain.js';
 
-/** Why a registered instance is being released by the registry rather than by the OS or a timer. */
-export type InstanceRelease = 'page-close' | 'navigation' | 'destroyed';
+/** Why the registry releases an instance: its page asked for the close, or its document is gone. */
+export type InstanceRelease = 'page-close' | 'document-ended';
 
 type ReleaseInstance = (reason: InstanceRelease) => void;
 
@@ -31,34 +32,29 @@ interface SenderScope {
 /** Live senders keyed by WebContents id; a scope exists only while it owns at least one instance. */
 const scopes = new Map<number, SenderScope>();
 
-function releaseSender(senderId: number, reason: 'navigation' | 'destroyed'): void {
+function endDocuments(senderId: number): void {
   const scope = scopes.get(senderId);
   if (!scope) {
     return;
   }
-  const pending = [...scope.documents.values()].flatMap((document) => [...document.values()]);
-  for (const release of pending) {
-    release(reason);
+  scope.detach();
+  scopes.delete(senderId);
+  for (const document of scope.documents.values()) {
+    for (const release of document.values()) {
+      release('document-ended');
+    }
   }
 }
 
 function openScope(sender: WebContents, senderId: number): SenderScope {
-  const onStart = (details: { isMainFrame: boolean; isSameDocument: boolean }): void => {
-    if (details.isMainFrame && !details.isSameDocument) {
-      releaseSender(senderId, 'navigation');
-    }
-  };
-  const onCommit = (): void => releaseSender(senderId, 'navigation');
-  const onDestroyed = (): void => releaseSender(senderId, 'destroyed');
-  sender.on('did-start-navigation', onStart);
-  sender.on('did-navigate', onCommit);
-  sender.once('destroyed', onDestroyed);
+  const onDocumentEnded = (): void => endDocuments(senderId);
+  sender.on('did-navigate', onDocumentEnded);
+  sender.once('destroyed', onDocumentEnded);
   const scope: SenderScope = {
     documents: new Map(),
     detach: () => {
-      sender.removeListener('did-start-navigation', onStart);
-      sender.removeListener('did-navigate', onCommit);
-      sender.removeListener('destroyed', onDestroyed);
+      sender.removeListener('did-navigate', onDocumentEnded);
+      sender.removeListener('destroyed', onDocumentEnded);
     },
   };
   scopes.set(senderId, scope);
