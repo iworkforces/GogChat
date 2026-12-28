@@ -1,10 +1,13 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  endApp,
   median,
   mergeMedian,
   resolveElectronBinary,
@@ -403,5 +406,107 @@ describe('resolveElectronBinary', () => {
     writeExecutable(wrapper);
 
     expect(resolveElectronBinary(tmpRoot)).toBe(wrapper);
+  });
+});
+
+describe('endApp', () => {
+  const LIMIT_MS = 4_000;
+  let app;
+
+  beforeEach(() => {
+    // Only the harness's own limits run on the fake clock; process events stay real.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    if (app.exitCode === null && app.signalCode === null) {
+      const exit = appEvent(app, 'exit');
+      app.kill('SIGKILL');
+      await exit;
+    }
+  });
+
+  /** The next event of the app or its output, with a time limit. */
+  function appEvent(emitter, name) {
+    return once(emitter, name, { signal: globalThis.AbortSignal.timeout(LIMIT_MS) });
+  }
+
+  /** Start a small Node process that answers SIGTERM with a line of output instead of an exit. */
+  async function startAppThatStaysOnSigterm() {
+    app = spawn(
+      process.execPath,
+      [
+        '-e',
+        `process.on('SIGTERM', () => console.log('got SIGTERM'));
+         process.stdin.on('data', () => process.exit(0));
+         console.log('ready');`,
+      ],
+      { stdio: ['pipe', 'pipe', 'inherit'] }
+    );
+    await appEvent(app.stdout, 'data');
+  }
+
+  it('waits for an app that ends late', async () => {
+    await startAppThatStaysOnSigterm();
+    const gotSigterm = appEvent(app.stdout, 'data');
+    let ended = false;
+    const end = endApp(app).then(() => {
+      ended = true;
+    });
+
+    await gotSigterm;
+    expect(ended).toBe(false);
+
+    app.stdin.write('end\n');
+    await end;
+    expect(app.exitCode).toBe(0);
+    expect(app.signalCode).toBeNull();
+  });
+
+  it('sends SIGKILL to an app that ignores SIGTERM for three seconds', async () => {
+    await startAppThatStaysOnSigterm();
+    const kill = vi.spyOn(app, 'kill');
+    const gotSigterm = appEvent(app.stdout, 'data');
+    const exit = appEvent(app, 'exit');
+    const end = endApp(app);
+
+    await gotSigterm;
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(kill.mock.calls).toEqual([['SIGTERM']]);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(kill.mock.calls).toEqual([['SIGTERM'], ['SIGKILL']]);
+    expect(await exit).toEqual([null, 'SIGKILL']);
+    await end;
+  });
+
+  it('fails with the process named when the app survives SIGKILL', async () => {
+    await startAppThatStaysOnSigterm();
+    const kill = vi.spyOn(app, 'kill').mockReturnValue(true);
+    const outcome = endApp(app).then(
+      () => 'ended',
+      (error) => error.message
+    );
+
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(kill.mock.calls).toEqual([['SIGTERM'], ['SIGKILL']]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(await outcome).toContain(`pid ${app.pid}`);
+  });
+
+  it.each([
+    ['by itself', ''],
+    ['by a signal', "process.kill(process.pid, 'SIGKILL');"],
+  ])('neither signals nor waits for an app that already ended %s', async (_how, source) => {
+    app = spawn(process.execPath, ['-e', source], { stdio: 'ignore' });
+    await appEvent(app, 'exit');
+    const kill = vi.spyOn(app, 'kill');
+
+    await endApp(app);
+
+    expect(kill).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });

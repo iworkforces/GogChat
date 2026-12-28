@@ -13,10 +13,12 @@
  * Polls the temp userData dir for `performance-metrics.json`. Once it appears
  * AND is stable for one tick, validates the versioned schema, then writes the
  * aggregate (or single run) to `./performance-metrics.json` in the repo root.
+ * Each app has exited, and its profile is deleted, before the next run starts.
  *
  * Exit codes:
  *   0 — every requested run produced a complete+valid artifact; aggregate written
- *   1 — crash, timeout, schema invalid, incomplete run, or partial success
+ *   1 — crash, timeout, schema invalid, incomplete run, partial success, or an
+ *       app that survives SIGKILL
  */
 
 import { spawn } from 'node:child_process';
@@ -32,6 +34,9 @@ const repoRoot = path.resolve(__dirname, '..');
 const TIMEOUT_MS = Number(process.env.HEADLESS_TIMEOUT_MS || 60_000);
 const AUTO_QUIT_MS = Number(process.env.GOGCHAT_AUTO_QUIT_AFTER_MS || 12_000);
 const POLL_INTERVAL_MS = 250;
+// How long an app may take to exit after each signal before the next step.
+const SIGTERM_GRACE_MS = 3_000;
+const SIGKILL_GRACE_MS = 5_000;
 
 // N-run median support. Defaults to 1 (existing single-run behavior preserved).
 // Set GOGCHAT_PERF_RUNS=5 (etc.) for CI-style median aggregation.
@@ -179,18 +184,15 @@ async function runOnce(runIndex, totalRuns) {
 
   let resolved = false;
   let timedOut = false;
-  let lastChildExit = null;
 
   child.on('exit', (code, signal) => {
-    lastChildExit = { code, signal };
     log(`Run ${runIndex}/${totalRuns}: Electron exited (code=${code}, signal=${signal})`);
   });
 
   // Hard timeout
   const overallTimer = setTimeout(() => {
     timedOut = true;
-    log(`Run ${runIndex}/${totalRuns}: Overall timeout (${TIMEOUT_MS}ms) — killing Electron.`);
-    safeKill(child);
+    log(`Run ${runIndex}/${totalRuns}: Overall timeout (${TIMEOUT_MS}ms) — ending Electron.`);
   }, TIMEOUT_MS);
 
   const stableNeeded = 2; // poll-cycles file size must be stable
@@ -198,7 +200,7 @@ async function runOnce(runIndex, totalRuns) {
   let stableCount = 0;
   let lastSize = -1;
 
-  while (!resolved && !timedOut && lastChildExit == null) {
+  while (!resolved && !timedOut && !hasEnded(child)) {
     if (fs.existsSync(metricsPathInUserData)) {
       try {
         const { size } = fs.statSync(metricsPathInUserData);
@@ -237,13 +239,9 @@ async function runOnce(runIndex, totalRuns) {
     }
   }
 
-  // Always terminate the child if still alive.
-  if (lastChildExit == null) {
-    safeKill(child);
-    await waitExit(child);
-  }
+  await endApp(child);
 
-  // Cleanup temp userData (best-effort)
+  // Cleanup temp userData (best-effort), now that no app uses it any more
   try {
     fs.rmSync(userDataDir, { recursive: true, force: true });
   } catch {
@@ -256,11 +254,11 @@ async function runOnce(runIndex, totalRuns) {
       validation = { valid: false, reasons: ['timeout waiting for metrics file'] };
     } else {
       log(
-        `Run ${runIndex}/${totalRuns}: FAILURE: Electron exited before producing metrics (code=${lastChildExit?.code})`
+        `Run ${runIndex}/${totalRuns}: FAILURE: Electron exited before producing metrics (code=${child.exitCode})`
       );
       validation = {
         valid: false,
-        reasons: [`electron exited before metrics (code=${lastChildExit?.code})`],
+        reasons: [`electron exited before metrics (code=${child.exitCode})`],
       };
     }
   }
@@ -517,30 +515,40 @@ async function main() {
   process.exit(0);
 }
 
-function safeKill(child) {
-  if (!child || child.killed) return;
-  try {
-    child.kill('SIGTERM');
-  } catch {
-    /* ignore */
-  }
-  // Force kill after grace period
-  setTimeout(() => {
-    if (child && !child.killed) {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        /* ignore */
-      }
-    }
-  }, 3000).unref();
+/** An app has ended once its exit was observed, not once a signal was sent. */
+function hasEnded(child) {
+  return child.exitCode !== null || child.signalCode !== null;
 }
 
-function waitExit(child) {
+/**
+ * End a measured app and return once it has exited, so that the next run has the
+ * machine to itself. Escalates to SIGKILL when the app ignores SIGTERM and throws
+ * when it survives even that. Returns at once when the app has already ended.
+ */
+export async function endApp(child) {
+  if (hasEnded(child)) return;
+  child.kill('SIGTERM');
+  if (await exitsWithin(child, SIGTERM_GRACE_MS)) return;
+  child.kill('SIGKILL');
+  if (await exitsWithin(child, SIGKILL_GRACE_MS)) return;
+  throw new Error(
+    `Electron (pid ${child.pid}) is still running ${SIGKILL_GRACE_MS}ms after SIGKILL; ` +
+      'no further run is started beside it'
+  );
+}
+
+/** Resolves with true on the `exit` event, or with false when it does not come in time. */
+function exitsWithin(child, timeoutMs) {
   return new Promise((resolve) => {
-    if (!child || child.exitCode != null || child.killed) return resolve();
-    child.once('exit', () => resolve());
-    setTimeout(resolve, 5000).unref();
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      child.off('exit', onExit);
+      resolve(false);
+    }, timeoutMs);
+    child.once('exit', onExit);
   });
 }
 
