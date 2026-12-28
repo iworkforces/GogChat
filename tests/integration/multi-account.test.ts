@@ -157,7 +157,12 @@ test.describe('Multi-Account Management', () => {
       askManager(
         electronApp,
         async (manager, target) => {
-          await manager.getAccountWebContents(0 as AccountIndex)?.loadURL(target);
+          const page = manager.getAccountWebContents(0 as AccountIndex)!;
+          // The end of a page that still loads would count as the end of the next one.
+          if (page.isLoading()) {
+            await new Promise<void>((resolve) => page.once('did-stop-loading', () => resolve()));
+          }
+          await page.loadURL(target);
           return {
             signingIn: manager.isBootstrap(0 as AccountIndex),
             accounts: manager.getBootstrapAccounts(),
