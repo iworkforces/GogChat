@@ -369,7 +369,9 @@ export function enlargeOn(
  * `setBounds` before `maximize` is what makes a later unmaximize return
  * to those normal bounds. Null coordinates center at the saved size.
  * No-op when the account has no saved entry. Call before the first show.
- * A hidden launch leaves maximize and fullscreen to that first show.
+ * A hidden launch leaves maximize and fullscreen to that first show. Any other time, fullscreen of
+ * an account other than 0 waits for its first focus: macOS moves the focus along, and a restored
+ * account must not take it from account 0.
  */
 export function applyAccountWindowState(window: BrowserWindow, accountIndex: AccountIndex): void {
   if (window.isDestroyed()) return;
@@ -378,15 +380,18 @@ export function applyAccountWindowState(window: BrowserWindow, accountIndex: Acc
   const width = Math.round(state.bounds.width);
   const height = Math.round(state.bounds.height);
   const { x, y } = state.bounds;
-  const waitsForShow = areWindowsHeld() && (state.isMaximized || state.isFullScreen === true);
+  const isFullScreen = state.isFullScreen === true;
+  const waitsForShow = areWindowsHeld() && (state.isMaximized || isFullScreen);
+  const waitsForFocus = !waitsForShow && isFullScreen && accountIndex !== 0;
   if (waitsForShow) enlargeOn('show', window, state);
+  if (waitsForFocus) enlargeOn('focus', window, state);
   if (x === null || y === null) {
     window.setSize(width, height);
     window.center();
   } else {
     window.setBounds(clampOntoADisplay({ x: Math.round(x), y: Math.round(y), width, height }));
   }
-  if (!waitsForShow) enlarge(window, state);
+  if (!waitsForShow && !waitsForFocus) enlarge(window, state);
 }
 
 function createThrottle(wait: number, fn: () => void): Throttle {

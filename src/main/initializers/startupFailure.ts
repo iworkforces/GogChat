@@ -9,18 +9,8 @@
 
 import { app, dialog } from 'electron';
 import log from 'electron-log';
+import { describeError } from '../../shared/logSanitizer.js';
 import { isStartupAdmissionOpen } from '../utils/lifecycle/startupAdmission.js';
-
-/**
- * Error class and code, and nothing else of the error. Both have to look like a name, because
- * an error can carry an address or a path in any field.
- */
-function describeError(error: unknown): string {
-  if (!(error instanceof Error)) return 'unknown error';
-  const name = /^[A-Za-z]{1,64}$/.test(error.name) ? error.name : 'unknown error';
-  const code: unknown = Reflect.get(error, 'code');
-  return typeof code === 'string' && /^[A-Z_]{1,64}$/.test(code) ? `${name}, ${code}` : name;
-}
 
 /**
  * End a startup that cannot go on.

@@ -3,6 +3,7 @@ import Store from 'electron-store';
 import log from 'electron-log';
 import { getPackageInfo } from './utils/platform/packageInfo.js';
 import { ConfigError } from './utils/lifecycle/errors.js';
+import { describeError } from '../shared/logSanitizer.js';
 import { asType, asUnsafe } from '../shared/typeUtils.js';
 
 /**
@@ -72,7 +73,7 @@ function validateAndUpdateCacheVersion(store: Store<StoreType>, cacheVersion: st
       );
     }
   } catch (error: unknown) {
-    log.error('[Config] Failed to validate cache version:', error);
+    log.error('[Config] Failed to validate cache version:', describeError(error));
   }
 }
 

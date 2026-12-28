@@ -93,11 +93,10 @@ export const test = base.extend<ElectronTestFixtures>({
           env,
         });
 
-        // Product windows start show:false and only show() on ready-to-show.
-        // Unauthenticated Chat often never paints on macos-latest, so that
-        // event never fires. Force-show is best-effort: Playwright Electron
-        // evaluate can throw "Resulting promise was garbage collected" after
-        // many sequential launches. Do not fail the fixture for that.
+        // The app shows its window by itself, after the retained accounts. This
+        // only saves the tests the wait. Force-show is best-effort: Playwright
+        // Electron evaluate can throw "Resulting promise was garbage collected"
+        // after many sequential launches. Do not fail the fixture for that.
         wrapEvaluateWithGcRetry(app);
         await showMainWindowBestEffort(app);
 

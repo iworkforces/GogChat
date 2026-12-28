@@ -543,6 +543,25 @@ describe('accountWindowsStore restore', () => {
     });
   });
 
+  it('leaves full screen of a restored account to its first focus, so account 0 stays in front', async () => {
+    const win = fakeWindow();
+    const state = {
+      bounds: { x: 20, y: 30, width: 880, height: 640 },
+      isMaximized: false,
+      isFullScreen: true,
+    };
+    h.store['accountWindows'] = { 2: state };
+    applyAccountWindowState(asWindow(win), asAccountIndex(2));
+    win.emit('show');
+    expect(win.setBounds).toHaveBeenCalledWith(state.bounds);
+    expect(win.setFullScreen).not.toHaveBeenCalled();
+    expect(captureAccountWindowSnapshot(asWindow(win))).toEqual(state);
+
+    win.emit('focus');
+    win.emit('focus');
+    expect(win.setFullScreen).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
   it('moves a window that misses every display onto the primary work area', () => {
     const win = fakeWindow();
     h.store['accountWindows'] = {

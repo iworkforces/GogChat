@@ -1,11 +1,9 @@
 /**
  * Bootstrap Watcher Utility
  *
- * Watches bootstrap account windows for authentication completion.
- * Extracted from bootstrapPromotion.ts to break the feature→feature import
- * between externalLinks→bootstrapPromotion.
- *
- * Used by both bootstrapPromotion.ts (init) and externalLinks.ts (routing).
+ * Watches the page of an account until its first sign-in has finished.
+ * bootstrapPromotion.ts starts it for every account page, and deepLinkHandler.ts
+ * asks whether a sign-in is still going on.
  */
 
 import type { BrowserWindow, WebContents } from 'electron';
@@ -47,24 +45,25 @@ function removeSafely(target: { isDestroyed: () => boolean }, remove: () => void
 
 // ─── per-account watcher ──────────────────────────────────────────────────────
 
+/** True until the page of this account has shown Chat once, so a login may be going on in it. */
+export function isSignInPending(accountIndex: AccountIndex): boolean {
+  return cleanupByAccount.has(accountIndex);
+}
+
 /**
- * Watch a bootstrap account until its first sign-in has finished, in its own page or in any popup
- * the login opens. Every listener is removed then, or when the window closes.
+ * Watch an account until its first sign-in has finished, in its own page or in any popup the login
+ * opens. For an account that is signed in already, that is its first Chat page. Every listener is
+ * removed then, or when the window closes. A bootstrap account is promoted as well.
  *
- * No-op if the account is not marked as bootstrap or has no live page. Returns a function that
- * removes all listeners early (idempotent); `cleanupBootstrapPromotion` reaches it too.
+ * No-op if the account has no live page. Returns a function that removes all listeners early
+ * (idempotent); `cleanupBootstrapPromotion` reaches it too.
  */
-export function watchBootstrapAccount(accountIndex: AccountIndex): () => void {
+export function watchFirstSignIn(accountIndex: AccountIndex): () => void {
   const mgr = getAccountWindowManager();
 
   const noop = () => {
     /* intentional no-op */
   };
-
-  if (!mgr.isBootstrap(accountIndex)) {
-    log.debug(`[BootstrapPromotion] Account-${accountIndex} is not a bootstrap window — skipping`);
-    return noop;
-  }
 
   const accountWc = mgr.getAccountWebContents(accountIndex);
   if (!accountWc || accountWc.isDestroyed()) {

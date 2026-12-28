@@ -59,7 +59,6 @@ const mockIsBootstrap = vi.fn();
 const mockMarkAsBootstrap = vi.fn();
 const mockHasAccount = vi.fn();
 const mockFocusAccount = vi.fn();
-const mockWatchBootstrapAccount = vi.fn();
 const mockGetAccountURL = vi.fn();
 const mockLoadAccountURL = vi.fn().mockReturnValue(true);
 
@@ -79,10 +78,6 @@ vi.mock('../../../src/main/utils/account/accountWindowManager', () => ({
 vi.mock('../../../src/main/utils/account/accountNavigation.js', () => ({
   getAccountURL: (...args: unknown[]) => mockGetAccountURL(...args),
   loadAccountURL: (...args: unknown[]) => mockLoadAccountURL(...args),
-}));
-
-vi.mock('../../../src/main/utils/account/bootstrapWatcher', () => ({
-  watchBootstrapAccount: (...args: unknown[]) => mockWatchBootstrapAccount(...args),
 }));
 
 // ── helpers ───────────────────────────────────────────────────────────────────

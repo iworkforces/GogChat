@@ -19,6 +19,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { inspect } from 'node:util';
 import type { Mock } from 'vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Store from 'electron-store';
@@ -249,7 +250,7 @@ describe('initializeStore', () => {
     expect(existsSync(inProfile(KEY_FILE))).toBe(false);
     expect(log.error).toHaveBeenCalledWith(
       '[Config] Migration failed, continuing with legacy key:',
-      expect.objectContaining({ message: 'disk full' })
+      'Error'
     );
   });
 
@@ -304,7 +305,7 @@ describe('initializeStore', () => {
     expect(readdirSync(h.dir)).toEqual([SETTINGS]);
     expect(log.error).toHaveBeenCalledWith(
       '[Config] Migration failed, continuing with legacy key:',
-      expect.any(SyntaxError)
+      'SyntaxError'
     );
   });
 
@@ -320,11 +321,12 @@ describe('initializeStore', () => {
   });
 
   it.each([
-    ['EACCES', Object.assign(new Error('busy'), { code: 'EACCES' })],
-    ['a plain Error', new Error('no-code')],
-    ['a string', 'boom'],
-    ['null', null],
-  ])('aborts migration when moving the legacy config fails with %s', async (_label, thrown) => {
+    ['EACCES', Object.assign(new Error('busy'), { code: 'EACCES' }), 'Error, EACCES'],
+    ['a plain Error', new Error('no-code'), 'Error'],
+    ['a string', 'boom', 'unknown error'],
+    ['null', null, 'unknown error'],
+  ])('aborts migration when moving the legacy config fails with %s', async (...testCase) => {
+    const [, thrown, logged] = testCase;
     seedSettings(derivedKey(), { app: { startHidden: true } });
     h.beforeRename = () => {
       throw thrown;
@@ -336,7 +338,7 @@ describe('initializeStore', () => {
     expect(readdirSync(h.dir)).toEqual([SETTINGS]);
     expect(log.error).toHaveBeenCalledWith(
       '[Config] Migration failed, continuing with legacy key:',
-      thrown
+      logged
     );
   });
 
@@ -359,11 +361,11 @@ describe('initializeStore', () => {
     expect(existsSync(inProfile('encryption-key.enc.new'))).toBe(false);
     expect(log.error).toHaveBeenCalledWith(
       '[Config] Failed to restore legacy config:',
-      expect.objectContaining({ message: 'restore failed' })
+      'Error, EIO'
     );
     expect(log.error).toHaveBeenCalledWith(
       '[Config] Migration failed, continuing with legacy key:',
-      moveError
+      'Error, EIO'
     );
 
     h.beforeRename = null;
@@ -470,6 +472,31 @@ describe('settings that cannot be read right now', () => {
   });
 });
 
+describe('settings and a temporary folder that cannot be written', () => {
+  afterEach(() => {
+    chmodSync(h.dir, 0o700);
+    vi.unstubAllEnvs();
+  });
+
+  it('fails without a path or the text of an error in the log', async () => {
+    chmodSync(h.dir, 0o500);
+    vi.stubEnv('TMPDIR', h.dir);
+
+    await expect(launch()).rejects.toMatchObject({ code: 'EACCES' });
+
+    expect(log.error).toHaveBeenCalledWith(
+      '[Config] The settings cannot be opened:',
+      'Error, EACCES'
+    );
+    const logged = inspect(
+      [log.warn, log.error].flatMap((method) => vi.mocked(method).mock.calls),
+      { depth: null }
+    );
+    expect(logged).not.toContain(h.dir);
+    expect(logged).not.toContain('permission denied');
+  });
+});
+
 describe('an open Keychain question', () => {
   /** Start the app, and let one timer pass while macOS waits for the user. */
   async function launchWhileAsking(): Promise<{
@@ -551,7 +578,7 @@ describe('a key encrypted under an outdated Keychain key', () => {
     expect(contents(KEY_FILE)).toEqual(key);
     expect(log.warn).toHaveBeenCalledWith(
       '[EncryptionKey] encryption-key.enc cannot be encrypted again, keeping the old file:',
-      expect.objectContaining({ message: 'disk full' })
+      'Error'
     );
   });
 });
@@ -717,10 +744,7 @@ describe('validateAndUpdateCacheVersion', () => {
     const { getStore } = await launch();
 
     expect(getStore()).toBeDefined();
-    expect(log.error).toHaveBeenCalledWith(
-      '[Config] Failed to validate cache version:',
-      expect.any(Error)
-    );
+    expect(log.error).toHaveBeenCalledWith('[Config] Failed to validate cache version:', 'Error');
   });
 
   it('should handle missing _meta fields gracefully', async () => {

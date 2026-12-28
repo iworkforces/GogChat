@@ -83,6 +83,13 @@ function openAccount(app: LaunchedElectronApp, index: number): Promise<unknown> 
   }, `${CHAT}u/${index}/`);
 }
 
+/** Open a `gogchat://` or Chat link from another app. */
+function openLink(app: LaunchedElectronApp, url: string): Promise<void> {
+  return app.evaluate(({ app: electronApp }, link) => {
+    electronApp.emit('open-url', { preventDefault: () => {} }, link);
+  }, url);
+}
+
 /** Run a script in the page of an account. */
 function runInAccount(app: LaunchedElectronApp, index: number, script: string): Promise<unknown> {
   return app.evaluate(
@@ -212,9 +219,7 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
       await expect.poll(async () => (await stateOf(app, 1)).page).toBe(LOGIN);
       // A link that arrives now has to wait for the login, and opens in this account.
       const room = `${CHAT}u/1/room/abc`;
-      await app.evaluate(({ app: electronApp }, url) => {
-        electronApp.emit('open-url', { preventDefault: () => {} }, url);
-      }, room);
+      await openLink(app, room);
       expect((await stateOf(app, 1)).page).toBe(LOGIN);
 
       await runInAccount(app, 1, `location.assign('${FINISHED_LOGIN}')`);
@@ -234,6 +239,23 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
       await expect
         .poll(() => stateOf(app, 2))
         .toEqual({ signingIn: false, canForget: [true], page: CHAT });
+      expect(await popupIsOpen(app)).toBe(false);
+    });
+
+    test('ends in a popup for an account that a link has opened, and then opens a second link', async () => {
+      await serveGoogle(app, 3, LANDING);
+      await openLink(app, `${CHAT}u/3/`);
+      await expect.poll(async () => (await stateOf(app, 3)).page).toBe(LANDING);
+      await runInAccount(app, 3, `window.open('${LOGIN}', '', 'width=400,height=500')`);
+
+      const room = `${CHAT}u/3/room/abc`;
+      await openLink(app, room);
+      expect((await stateOf(app, 3)).page).toBe(LANDING);
+      expect(await requestsOf(app, 3)).not.toContain(room);
+      await expect.poll(() => finishInPopup(app, 3)).toBe(true);
+
+      await expect.poll(async () => (await stateOf(app, 3)).page).toBe(room);
+      expect((await requestsOf(app, 3)).filter((url) => url === room)).toHaveLength(1);
       expect(await popupIsOpen(app)).toBe(false);
     });
 

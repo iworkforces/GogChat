@@ -54,6 +54,10 @@ vi.mock('../utils/account/accountWindowManager.js', () => ({
   peekAccountWindowManager: mocks.peekAccountWindowManager,
   getMostRecentWindow: mocks.getMostRecentWindow,
 }));
+vi.mock('../utils/account/bootstrapWatcher.js', () => ({
+  isSignInPending: vi.fn().mockReturnValue(false),
+}));
+
 vi.mock('../utils/account/accountNavigation.js', () => ({
   loadAccountURL: mocks.loadAccountURL,
   getAccountURL: mocks.getAccountURL,
@@ -160,7 +164,7 @@ describe('deep links and single instance — log redaction', () => {
       expect(mocks.loadAccountURL).toHaveBeenCalledExactlyOnceWith(manager, 2, VALIDATED_DEEP_LINK);
       expect(messagesAt(spies, 'info')).toEqual([
         '[DeepLink] Received deep link',
-        '[DeepLink] Google auth in progress, buffering URL',
+        '[DeepLink] Sign-in in progress, buffering URL',
         '[DeepLink] Processing buffered deep link',
         '[DeepLink] Navigating to',
       ]);

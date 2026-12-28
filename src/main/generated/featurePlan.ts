@@ -27,25 +27,25 @@ const get = (name: string): FeatureSpec => {
 export const FEATURE_PLAN: Readonly<Record<FeaturePriority, readonly (readonly FeatureSpec[])[]>> =
   {
     security: [[get('reportExceptions'), get('mediaPermissions')]],
-    critical: [[get('userAgent')]],
+    critical: [[get('userAgent'), get('bootstrapPromotion')]],
     ui: [[get('singleInstance'), get('deepLinkHandler')]],
     deferred: [
       [
         get('aboutPanel'),
         get('badgeIcons'),
-        get('bootstrapPromotion'),
+        get('windowState'),
         get('openAtLogin'),
         get('appUpdates'),
         get('firstLaunch'),
         get('enforceMacOSAppLocation'),
         get('passkeySupport'),
         get('handleNotification'),
+        get('externalLinks'),
         get('closeToTray'),
         get('rendererRecovery'),
         get('contextMenu'),
         get('inOnline'),
       ],
-      [get('windowState'), get('externalLinks')],
       [get('appMenu')],
       [get('cdpTelemetry')],
     ],

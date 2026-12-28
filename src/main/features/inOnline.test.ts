@@ -299,15 +299,25 @@ describe('inOnline feature', () => {
           )
         );
       });
-      for (const [index, webContents] of pages) {
+      const open = (index: number): void => {
         hooks.notifyAccountWebContentsCreated({
           accountIndex: asAccountIndex(index),
-          webContents: asType<Electron.WebContents>(webContents),
+          webContents: asType<Electron.WebContents>(page(index)),
           backend: 'browser-window',
         });
-      }
+      };
+      for (const index of indices) open(index);
       return {
         page,
+        feature,
+        /** A parked account returns with the address it had. */
+        returnOn: (index: number, url: string) => {
+          pages.set(index, new FakePage());
+          open(index);
+          page(index).start(url);
+          page(index).commit(url);
+          page(index).stop();
+        },
         manager,
         shown,
         settle: async () => {
@@ -346,15 +356,14 @@ describe('inOnline feature', () => {
       expect(electronMock.net.fetch).not.toHaveBeenCalled();
     });
 
-    it.each([-7, -21, -100, -101, -105, -106, -107, -109, -111, -118, -130, -137, -324, -803])(
-      'takes %i for a network failure',
-      async (code) => {
-        const { page, settle } = await setUp();
-        page(0).failToLoad(code);
-        await settle();
-        expect(page(0).loadURL).toHaveBeenCalledTimes(1);
-      }
-    );
+    it.each([
+      -7, -21, -100, -101, -105, -106, -107, -109, -111, -118, -130, -131, -137, -324, -354, -803,
+    ])('takes %i for a network failure', async (code) => {
+      const { page, settle } = await setUp();
+      page(0).failToLoad(code);
+      await settle();
+      expect(page(0).loadURL).toHaveBeenCalledTimes(1);
+    });
 
     it.each<[string, (page: FakePage) => void]>([
       ['a failed subframe', (page) => page.fail(REFUSED, `${CHAT}frame`, false)],
@@ -449,6 +458,59 @@ describe('inOnline feature', () => {
       expect(opened()).toEqual(['#1', '#2', '#6', '#1']);
     });
 
+    it('goes on counting when Chat starts to load and the connection then breaks', async () => {
+      const { page, settle, notifications } = await setUp();
+      page(0).failToLoad();
+      await settle();
+      page(0).moveInPage(`${OFFLINE_PAGE}#4`);
+
+      page(0).start();
+      page(0).commit();
+      page(0).fail(-101);
+      page(0).stop();
+      await settle();
+      expect(page(0).loadURL).toHaveBeenLastCalledWith(`${OFFLINE_PAGE}#5`);
+      expect(notifications()).toHaveLength(1);
+      expect(notifications()[0]?.close).not.toHaveBeenCalled();
+    });
+
+    it('goes on counting when a parked account returns on the offline page', async () => {
+      const { feature, page, end, returnOn, settle, shutDown, notifications } = await setUp();
+      feature.default();
+      page(0).failToLoad();
+      await settle();
+      page(0).moveInPage(`${OFFLINE_PAGE}#5`);
+      end(0);
+      page(0).destroy();
+
+      returnOn(0, `${OFFLINE_PAGE}#5`);
+      page(0).failToLoad();
+      await settle();
+      expect(page(0).loadURL).toHaveBeenCalledExactlyOnceWith(`${OFFLINE_PAGE}#6`);
+      expect(notifications()).toHaveLength(1);
+
+      shutDown();
+      expect(page(0).events).toBe(0);
+    });
+
+    it.each<[string, (page: FakePage) => void]>([
+      ['a failed subframe', (page) => page.fail(REFUSED, `${CHAT}frame`, false)],
+      ['a cancelled download', (page) => page.fail(-3)],
+    ])('starts again at one after Chat has loaded with %s', async (_label, happen) => {
+      const { page, settle, notifications } = await setUp();
+      page(0).failToLoad();
+      await settle();
+      page(0).start();
+      page(0).commit();
+      happen(page(0));
+      page(0).stop();
+      expect(notifications()[0]?.close).toHaveBeenCalledTimes(1);
+
+      page(0).failToLoad();
+      await settle();
+      expect(page(0).loadURL).toHaveBeenLastCalledWith(`${OFFLINE_PAGE}#1`);
+    });
+
     it('shows one notification for all accounts, which leads to an affected one', async () => {
       const { page, manager, settle, notifications } = await setUp([0, 1, 2]);
       page(1).failToLoad();
@@ -463,11 +525,14 @@ describe('inOnline feature', () => {
       notification?.emit('click');
       expect(manager.focusAccount).toHaveBeenLastCalledWith(1);
       page(1).commit();
+      page(1).stop();
       expect(notification?.close).not.toHaveBeenCalled();
       notification?.emit('click');
       expect(manager.focusAccount).toHaveBeenLastCalledWith(2);
 
       page(2).commit();
+      expect(notification?.close).not.toHaveBeenCalled();
+      page(2).stop();
       expect(notification?.close).toHaveBeenCalledTimes(1);
       notification?.emit('click');
       expect(manager.focusAccount).toHaveBeenCalledTimes(2);

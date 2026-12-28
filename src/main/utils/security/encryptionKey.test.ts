@@ -86,7 +86,7 @@ describe('readKeyFile', () => {
     expect(await readKeyFile(keyFile, true)).toEqual({ status: 'unavailable' });
     expect(log.warn).toHaveBeenCalledWith(
       '[EncryptionKey] encryption-key.enc cannot be read:',
-      expect.objectContaining({ code: 'EACCES' })
+      'Error, EACCES'
     );
   });
 
@@ -130,7 +130,7 @@ describe('createEncryptionKey', () => {
     expect(existsSync(keyFile)).toBe(false);
     expect(log.warn).toHaveBeenCalledWith(
       '[EncryptionKey] A new key cannot be stored, using the derived key:',
-      expect.objectContaining({ code: 'EACCES' })
+      'Error, EACCES'
     );
   });
 });

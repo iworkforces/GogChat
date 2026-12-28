@@ -25,3 +25,14 @@ export function sanitizeLogError(_value: unknown): Error {
   error.stack = REDACTED;
   return error;
 }
+
+/**
+ * Error class and code, and nothing else of the error. Both have to look like a name, because
+ * an error can carry an address or a path in any field.
+ */
+export function describeError(error: unknown): string {
+  if (!(error instanceof Error)) return 'unknown error';
+  const name = /^[A-Za-z]{1,64}$/.test(error.name) ? error.name : 'unknown error';
+  const code: unknown = Reflect.get(error, 'code');
+  return typeof code === 'string' && /^[A-Z_]{1,64}$/.test(code) ? `${name}, ${code}` : name;
+}

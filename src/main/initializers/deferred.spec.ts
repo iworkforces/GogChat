@@ -35,15 +35,6 @@ export const DEFERRED_FEATURES = [
     },
   },
   {
-    name: 'bootstrapPromotion',
-    phase: 'deferred',
-    description: 'Bootstrap window promotion after first login',
-    init: async () => {
-      const module = await import('../features/bootstrapPromotion.js');
-      module.default();
-    },
-  },
-  {
     name: 'windowState',
     phase: 'deferred',
     dependencies: ['singleInstance', 'deepLinkHandler', 'bootstrapPromotion'],

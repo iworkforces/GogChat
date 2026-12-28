@@ -41,7 +41,6 @@ const mocks = vi.hoisted(() => ({
   createAccountWindow: vi.fn(),
   loadAccountURL: vi.fn(),
   getAccountURL: vi.fn(),
-  watchBootstrapAccount: vi.fn(),
   setHooksManager: vi.fn(),
 }));
 
@@ -72,9 +71,6 @@ vi.mock('../utils/account/accountNavigation.js', () => ({
 vi.mock('../utils/account/accountWebContentsHooks.js', () => ({
   setAccountWebContentsHooksManager: mocks.setHooksManager,
   onAccountWebContentsCreated: vi.fn(() => () => {}),
-}));
-vi.mock('../utils/account/bootstrapWatcher.js', () => ({
-  watchBootstrapAccount: mocks.watchBootstrapAccount,
 }));
 vi.mock('../utils/lifecycle/resourceCleanup.js', () => ({
   cancelTrackedInterval: (handle: NodeJS.Timeout) => clearInterval(handle),
@@ -269,7 +265,6 @@ describe('externalLinks — log redaction', () => {
 
       expect(mocks.createAccountWindow).toHaveBeenCalledExactlyOnceWith(ACCOUNT_2_URL, 2);
       expect(mocks.markAsBootstrap).toHaveBeenCalledExactlyOnceWith(2);
-      expect(mocks.watchBootstrapAccount).toHaveBeenCalledExactlyOnceWith(2);
       expect(messagesAt(spies, 'debug')).toEqual([
         '[ExternalLinks] Marked new account 2 window as bootstrap',
       ]);

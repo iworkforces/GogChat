@@ -27,6 +27,7 @@ import * as path from 'node:path';
 import { app } from 'electron';
 import log from 'electron-log';
 import type Store from 'electron-store';
+import { describeError } from '../../../shared/logSanitizer.js';
 import type { StoreType } from '../../../shared/types/config.js';
 import type { KeyFile } from '../security/encryptionKey.js';
 import {
@@ -76,7 +77,7 @@ async function migrate(
   try {
     return { store: (await rekeyConfigStore(legacy)) ?? legacy };
   } catch (error: unknown) {
-    log.error('[Config] Migration failed, continuing with legacy key:', error);
+    log.error('[Config] Migration failed, continuing with legacy key:', describeError(error));
     // Opening a file that was not restored would create defaults in its place.
     const isRestored = exists(path.join(directory, SETTINGS_FILE));
     const store = isRestored ? openWithAny(open, directory, [deriveLegacyKey()]) : null;
@@ -104,7 +105,7 @@ async function openWithKeyFile(
       try {
         setAside(keyPath);
       } catch (error: unknown) {
-        log.warn('[Config] The damaged key file cannot be set aside:', error);
+        log.warn('[Config] The damaged key file cannot be set aside:', describeError(error));
       }
     }
     if (store) return { store };
@@ -157,7 +158,7 @@ export async function openSettings(open: OpenStore): Promise<OpenedSettings> {
     if (outcome.store) return { store: outcome.store, sessionOnly: false };
     saved = outcome.saved;
   } catch (error: unknown) {
-    log.error('[Config] The settings cannot be opened:', error);
+    log.error('[Config] The settings cannot be opened:', describeError(error));
   }
   log.warn(
     `[Config] Using ${saved ? 'a copy of the saved' : 'default'} settings for this session only, the saved files stay as they are`

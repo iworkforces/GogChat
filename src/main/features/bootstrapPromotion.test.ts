@@ -11,20 +11,18 @@
  *   - child-window (popup) auth path triggers the same promotion
  *   - early window closure removes all listeners gracefully
  *   - non-authenticated URLs are ignored
- *   - init() is a no-op when no accounts are marked as bootstrap
- *   - watchBootstrapAccount() from bootstrapWatcher promotes secondary accounts
- *   - init() watches all currently-bootstrap accounts simultaneously
+ *   - init() watches every account page, also those created later or not marked as bootstrap
+ *   - watchFirstSignIn() from bootstrapWatcher promotes secondary accounts
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'events';
+import type { WebContents } from 'electron';
+import { asAccountIndex } from '../../shared/types/branded.js';
+import { asType } from '../../shared/typeUtils.js';
+import type { IAccountWindowManager } from '../../shared/types/window.js';
 import type * as BootstrapWatcher from '../utils/account/bootstrapWatcher.js';
-import {
-  expectNoSentinels,
-  makeSecretError,
-  messagesAt,
-  spiesOf,
-} from '../../../tests/mocks/logCapture';
+import { expectNoSentinels, messagesAt, spiesOf } from '../../../tests/mocks/logCapture';
 
 // ─── Shared mock state ────────────────────────────────────────────────────────
 
@@ -55,6 +53,15 @@ function makeFakeWindow() {
   return win;
 }
 
+/** What the account managers report about a page. */
+function pageOf(index: number, win: ReturnType<typeof makeFakeWindow>) {
+  return {
+    accountIndex: asAccountIndex(index),
+    webContents: asType<WebContents>(win.webContents),
+    backend: 'browser-window' as const,
+  };
+}
+
 // Controllable in-memory fake for AccountWindowManager.
 function makeFakeMgr(
   bootstrapAccounts: Set<number>,
@@ -68,7 +75,10 @@ function makeFakeMgr(
       if (!win || win.isDestroyed()) return null;
       return win.webContents;
     },
-    getBootstrapAccounts: () => Array.from(bootstrapAccounts),
+    enumerateAccountWebContents: () =>
+      Array.from(windowMap)
+        .filter(([, win]) => !win.isDestroyed())
+        .map(([index, win]) => pageOf(index, win)),
     promoteBootstrap: vi.fn((idx: number) => {
       const was = bootstrapAccounts.has(idx);
       bootstrapAccounts.delete(idx);
@@ -121,7 +131,7 @@ describe('bootstrapPromotion feature', () => {
   let windowMap: Map<number, ReturnType<typeof makeFakeWindow>>;
   let mgr: ReturnType<typeof makeFakeMgr>;
   let account0Win: ReturnType<typeof makeFakeWindow>;
-  let watchBootstrapAccount: typeof BootstrapWatcher.watchBootstrapAccount;
+  let watchFirstSignIn: typeof BootstrapWatcher.watchFirstSignIn;
   let cleanupBootstrapPromotion: typeof BootstrapWatcher.cleanupBootstrapPromotion;
 
   beforeEach(async () => {
@@ -133,18 +143,13 @@ describe('bootstrapPromotion feature', () => {
     windowMap = new Map([[0, account0Win]]);
     mgr = makeFakeMgr(bootstrapAccounts, windowMap);
     getAccountWindowManagerMock.mockReturnValue(mgr);
-    ({ watchBootstrapAccount, cleanupBootstrapPromotion } =
+    const hooks = await import('../utils/account/accountWebContentsHooks.js');
+    hooks.setAccountWebContentsHooksManager(asType<IAccountWindowManager>(mgr));
+    ({ watchFirstSignIn, cleanupBootstrapPromotion } =
       await import('../utils/account/bootstrapWatcher.js'));
   });
 
   // ── No-op cases ─────────────────────────────────────────────────────────────
-
-  it('is a no-op when no accounts are marked as bootstrap', async () => {
-    bootstrapAccounts.clear(); // no bootstrap accounts
-    const feature = await import('./bootstrapPromotion.js');
-    feature.default();
-    expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
-  });
 
   it('is a no-op when account-0 window does not exist', async () => {
     windowMap.delete(0); // no window registered
@@ -374,9 +379,9 @@ describe('bootstrapPromotion feature', () => {
     ).not.toThrow();
   });
 
-  // ── watchBootstrapAccount: secondary account (account-1) ─────────────────────
+  // ── watchFirstSignIn: secondary account (account-1) ─────────────────────
 
-  describe('watchBootstrapAccount()', () => {
+  describe('watchFirstSignIn()', () => {
     let account1Win: ReturnType<typeof makeFakeWindow>;
 
     beforeEach(() => {
@@ -387,7 +392,7 @@ describe('bootstrapPromotion feature', () => {
 
     it('returns a no-op when the account is not marked as bootstrap', async () => {
       bootstrapAccounts.delete(1); // account-1 NOT bootstrap
-      const detach = watchBootstrapAccount(1);
+      const detach = watchFirstSignIn(1);
       expect(detach).toBeTypeOf('function');
       expect(() => detach()).not.toThrow();
       expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
@@ -395,20 +400,20 @@ describe('bootstrapPromotion feature', () => {
 
     it('returns a no-op when the account window does not exist', async () => {
       windowMap.delete(1);
-      const detach = watchBootstrapAccount(1);
+      const detach = watchFirstSignIn(1);
       expect(() => detach()).not.toThrow();
       expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
     });
 
     it('returns a no-op when the account window is already destroyed', async () => {
       account1Win._destroyed = true;
-      const detach = watchBootstrapAccount(1);
+      const detach = watchFirstSignIn(1);
       expect(() => detach()).not.toThrow();
       expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
     });
 
     it('promotes account-1 when did-navigate fires with an authenticated URL', async () => {
-      watchBootstrapAccount(1);
+      watchFirstSignIn(1);
 
       account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/', 200);
 
@@ -417,7 +422,7 @@ describe('bootstrapPromotion feature', () => {
     });
 
     it('does NOT promote account-1 on a non-authenticated URL', async () => {
-      watchBootstrapAccount(1);
+      watchFirstSignIn(1);
 
       account1Win.webContents.emit('did-navigate', {}, 'https://accounts.google.com/signin', 200);
 
@@ -425,7 +430,7 @@ describe('bootstrapPromotion feature', () => {
     });
 
     it('self-cleans after account-1 promotion (no double-fire)', async () => {
-      watchBootstrapAccount(1);
+      watchFirstSignIn(1);
 
       account1Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/1/', 200);
       expect(mgr.promoteBootstrap).toHaveBeenCalledOnce();
@@ -436,7 +441,7 @@ describe('bootstrapPromotion feature', () => {
     });
 
     it('returned detach function prevents promotion before auth fires', async () => {
-      const detach = watchBootstrapAccount(1);
+      const detach = watchFirstSignIn(1);
 
       // Detach before any auth.
       detach();
@@ -446,7 +451,7 @@ describe('bootstrapPromotion feature', () => {
     });
 
     it('returned detach function is idempotent (double-call does not error)', async () => {
-      const detach = watchBootstrapAccount(1);
+      const detach = watchFirstSignIn(1);
 
       expect(() => {
         detach();
@@ -455,7 +460,7 @@ describe('bootstrapPromotion feature', () => {
     });
 
     it('promotes account-1 via child (popup) window auth', async () => {
-      watchBootstrapAccount(1);
+      watchFirstSignIn(1);
 
       const childWin = makeFakeWindow();
       account1Win.webContents.emit('did-create-window', childWin, {});
@@ -466,7 +471,7 @@ describe('bootstrapPromotion feature', () => {
     });
 
     it('destroys account-1 child window after popup auth completes', async () => {
-      watchBootstrapAccount(1);
+      watchFirstSignIn(1);
 
       const childWin = makeFakeWindow();
       account1Win.webContents.emit('did-create-window', childWin, {});
@@ -476,7 +481,7 @@ describe('bootstrapPromotion feature', () => {
     });
 
     it('loads Chat in the account-1 window after popup auth', async () => {
-      watchBootstrapAccount(1);
+      watchFirstSignIn(1);
 
       const childWin = makeFakeWindow();
       account1Win.webContents.emit('did-create-window', childWin, {});
@@ -487,7 +492,7 @@ describe('bootstrapPromotion feature', () => {
     });
 
     it.each(['the window', 'a popup'])('leaves no listener after a login in %s', (place) => {
-      watchBootstrapAccount(1);
+      watchFirstSignIn(1);
       const [open, closed] = [makeFakeWindow(), makeFakeWindow()];
       account1Win.webContents.emit('did-create-window', closed, {});
       closed.destroy();
@@ -504,7 +509,7 @@ describe('bootstrapPromotion feature', () => {
     });
 
     it('does nothing if account-1 window closes before auth completes', async () => {
-      watchBootstrapAccount(1);
+      watchFirstSignIn(1);
 
       account1Win.destroy();
 
@@ -513,7 +518,7 @@ describe('bootstrapPromotion feature', () => {
 
     it('promotes account-1 and account-0 independently when both are bootstrap', async () => {
       const feature = await import('./bootstrapPromotion.js');
-      watchBootstrapAccount(1); // watch secondary
+      watchFirstSignIn(1); // watch secondary
       feature.default(); // also watch account-0 via init
 
       // Account-1 authenticates first.
@@ -525,6 +530,65 @@ describe('bootstrapPromotion feature', () => {
       account0Win.webContents.emit('did-navigate', {}, 'https://chat.google.com/u/0/', 200);
       expect(mgr.promoteBootstrap).toHaveBeenCalledTimes(2);
       expect(mgr.promoteBootstrap).toHaveBeenCalledWith(0);
+    });
+  });
+
+  // ── accounts that are not marked as bootstrap ────────────────────────────────
+
+  describe('an account that was restored or opened by a link', () => {
+    it.each([
+      ['before', true],
+      ['after', false],
+    ])(
+      'loads Chat after a login in a popup, when it was created %s init()',
+      async (_label, early) => {
+        const hooks = await import('../utils/account/accountWebContentsHooks.js');
+        const { loadAccountURL } = await import('../utils/account/accountNavigation.js');
+        const feature = await import('./bootstrapPromotion.js');
+        const restored = makeFakeWindow();
+        if (early) windowMap.set(3, restored);
+        feature.default();
+        if (!early) {
+          windowMap.set(3, restored);
+          hooks.notifyAccountWebContentsCreated(pageOf(3, restored));
+        }
+
+        const popup = makeFakeWindow();
+        restored.webContents.emit('did-create-window', popup, {});
+        popup.webContents.emit('did-navigate', {}, 'https://chat.google.com/', 200);
+
+        expect(loadAccountURL).toHaveBeenCalledExactlyOnceWith(mgr, 3, 'https://chat.google.com/');
+        expect(popup._destroyed).toBe(true);
+        expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
+      }
+    );
+
+    it('keeps its Chat popups once Chat has loaded in its page', async () => {
+      const { loadAccountURL } = await import('../utils/account/accountNavigation.js');
+      const feature = await import('./bootstrapPromotion.js');
+      const restored = makeFakeWindow();
+      windowMap.set(3, restored);
+      feature.default();
+      restored.webContents.emit('did-navigate', {}, 'https://chat.google.com/', 200);
+
+      const popup = makeFakeWindow();
+      restored.webContents.emit('did-create-window', popup, {});
+      popup.webContents.emit('did-navigate', {}, 'https://chat.google.com/room/abc', 200);
+
+      expect(loadAccountURL).not.toHaveBeenCalled();
+      expect(popup._destroyed).toBe(false);
+    });
+
+    it('is no longer watched after its page is gone', async () => {
+      const hooks = await import('../utils/account/accountWebContentsHooks.js');
+      const feature = await import('./bootstrapPromotion.js');
+      const restored = makeFakeWindow();
+      windowMap.set(3, restored);
+      feature.default();
+      expect(restored.webContents.listenerCount('did-navigate')).toBe(1);
+      hooks.notifyAccountWebContentsDestroyed(asAccountIndex(3));
+      expect(restored.webContents.listenerCount('did-navigate')).toBe(0);
+      expect(restored.webContents.listenerCount('did-create-window')).toBe(0);
     });
   });
 
@@ -566,42 +630,6 @@ describe('bootstrapPromotion feature', () => {
       expect(mgr.promoteBootstrap).not.toHaveBeenCalled();
     });
   });
-  // ── init() error path ─────────────────────────────────────────────────────────────────
-
-  describe('init() error handling', () => {
-    it('logs error and does not throw when getAccountWindowManager throws', async () => {
-      getAccountWindowManagerMock.mockImplementation(() => {
-        throw new Error('Manager not initialized');
-      });
-
-      const log = (await import('electron-log')).default;
-      const feature = await import('./bootstrapPromotion.js');
-
-      expect(() => feature.default()).not.toThrow();
-      expect(log.error).toHaveBeenCalledWith(
-        '[BootstrapPromotion] Failed to initialize:',
-        expect.any(Error)
-      );
-    });
-
-    it('logs error when getBootstrapAccounts throws', async () => {
-      getAccountWindowManagerMock.mockReturnValue({
-        ...mgr,
-        getBootstrapAccounts: () => {
-          throw new Error('Failed to get bootstrap accounts');
-        },
-      });
-
-      const log = (await import('electron-log')).default;
-      const feature = await import('./bootstrapPromotion.js');
-
-      expect(() => feature.default()).not.toThrow();
-      expect(log.error).toHaveBeenCalledWith(
-        '[BootstrapPromotion] Failed to initialize:',
-        expect.any(Error)
-      );
-    });
-  });
 });
 
 describe('bootstrapPromotion feature — log redaction', () => {
@@ -612,7 +640,7 @@ describe('bootstrapPromotion feature — log redaction', () => {
   let mgr: ReturnType<typeof makeFakeMgr>;
   let account0Win: ReturnType<typeof makeFakeWindow>;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.resetModules();
     vi.clearAllMocks();
     account0Win = makeFakeWindow();
@@ -620,6 +648,8 @@ describe('bootstrapPromotion feature — log redaction', () => {
     windowMap = new Map([[0, account0Win]]);
     mgr = makeFakeMgr(bootstrapAccounts, windowMap);
     getAccountWindowManagerMock.mockReturnValue(mgr);
+    const hooks = await import('../utils/account/accountWebContentsHooks.js');
+    hooks.setAccountWebContentsHooksManager(asType<IAccountWindowManager>(mgr));
   });
 
   it('logs real authentication flow messages without the authenticated URL', async () => {
@@ -632,37 +662,8 @@ describe('bootstrapPromotion feature — log redaction', () => {
     expect(mgr.promoteBootstrap).toHaveBeenCalledExactlyOnceWith(0);
     expect(messagesAt(spies, 'info')).toEqual([
       '[BootstrapPromotion] Watching account-0 for authentication',
-      '[BootstrapPromotion] Feature initialized; watching accounts: 0',
       '[BootstrapPromotion] Account-0 authenticated in main window',
     ]);
-    expectNoSentinels(spies, 3);
-  });
-
-  it('logs the no-bootstrap skip', async () => {
-    const spies = spiesOf((await import('electron-log')).default);
-    bootstrapAccounts.clear();
-    const feature = await import('./bootstrapPromotion.js');
-    feature.default();
-
-    expect(messagesAt(spies, 'debug')).toEqual([
-      '[BootstrapPromotion] No bootstrap accounts — skipping',
-    ]);
-    expectNoSentinels(spies);
-  });
-
-  it('replaces an initialization Error carrying secrets with the fixed placeholder', async () => {
-    const spies = spiesOf((await import('electron-log')).default);
-    getAccountWindowManagerMock.mockImplementation(() => {
-      throw makeSecretError();
-    });
-    const feature = await import('./bootstrapPromotion.js');
-    feature.default();
-
-    const [message, logged] = spies.error.mock.calls[0] as [string, Error];
-    expect(message).toBe('[BootstrapPromotion] Failed to initialize:');
-    expect(logged.message).toBe('[redacted]');
-    expect(logged.stack).toBe('[redacted]');
-    expect(logged.cause).toBeUndefined();
-    expectNoSentinels(spies);
+    expectNoSentinels(spies, 2);
   });
 });

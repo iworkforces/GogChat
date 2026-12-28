@@ -129,7 +129,7 @@ export class AccountWindowManager implements IAccountWindowManager {
   private readonly dehydratedAccounts = new Map<AccountIndex, DehydratedSnapshot>();
   /**
    * T12/M3 — Pending dehydration timers per account. A timer is started by
-   * blur/hide and cancelled by focus/show, hydrate, register, and destroy.
+   * hide and cancelled by focus/show, hydrate, register, and destroy.
    * Tracked via {@link createTrackedTimeout} so app shutdown clears them.
    */
   private readonly dehydrateTimers = new Map<AccountIndex, NodeJS.Timeout>();

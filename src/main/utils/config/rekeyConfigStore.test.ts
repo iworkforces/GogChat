@@ -292,7 +292,7 @@ describe('rekeyConfigStore', () => {
     expect(files()).toEqual([CONFIG]);
     expect(log.error).toHaveBeenCalledWith(
       '[Config] Migration failed, continuing with legacy key:',
-      expect.any(SyntaxError)
+      'SyntaxError'
     );
   });
 

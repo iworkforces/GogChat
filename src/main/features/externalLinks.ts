@@ -11,7 +11,6 @@ import {
   cancelTrackedInterval,
   createTrackedInterval,
 } from '../utils/lifecycle/resourceCleanup.js';
-import { watchBootstrapAccount } from '../utils/account/bootstrapWatcher.js';
 import { asAccountIndex, type AccountIndex } from '../../shared/types/branded.js';
 import {
   createAccountWindow,
@@ -105,7 +104,6 @@ function routeAccountUrl(sendingAccountIndex: AccountIndex, url: string): boolea
   if (!accountExists) {
     createAccountWindow(url, targetAccountIndex);
     manager.markAsBootstrap(targetAccountIndex);
-    watchBootstrapAccount(targetAccountIndex);
     log.debug(`[ExternalLinks] Marked new account ${targetAccountIndex} window as bootstrap`);
   } else {
     // Hydrate first — dehydrated BW accounts have hasAccount=true but no live

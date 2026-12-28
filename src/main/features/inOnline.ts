@@ -13,6 +13,7 @@ import { getIconCache } from '../utils/platform/iconCache.js';
 import type { IAccountWindowManager } from '../../shared/types/window.js';
 import type { AccountIndex } from '../../shared/types/branded.js';
 import { loadAccountURLAndWait } from '../utils/account/accountNavigation.js';
+import { onAccountWebContentsCreated } from '../utils/account/accountWebContentsHooks.js';
 import type { FailedLoad } from '../utils/account/failedLoads.js';
 
 let checkIfOnlineCleanup: (() => void) | null = null;
@@ -282,6 +283,76 @@ interface OfflineAccount {
 const offlineAccounts = new Map<WebContents, OfflineAccount>();
 /** One for all accounts. It closes when the last of them is back. */
 let offlineNotification: Notification | null = null;
+let stopWatchingPages: (() => void) | null = null;
+/** Chromium's code for a load that something else has replaced. */
+const ERR_ABORTED = -3;
+
+const offlinePage = (): string =>
+  pathToFileURL(path.join(app.getAppPath(), 'lib/offline/index.html')).href;
+
+/** The number behind the `#` of the offline page, or null for any other page. */
+function failuresIn(url: string): number | null {
+  const prefix = `${offlinePage()}#`;
+  return url.startsWith(prefix) ? Number(url.slice(prefix.length)) : null;
+}
+
+/** Follow an account that is on the offline page, until another page has loaded to the end. */
+function followOfflineAccount(
+  accountIndex: AccountIndex,
+  webContents: WebContents,
+  failures: number
+): void {
+  if (offlineAccounts.has(webContents) || webContents.isDestroyed()) return;
+  let isAnotherPage = false;
+  const onNavigate = (_event: unknown, url: string): void => {
+    const failuresNow = failuresIn(url);
+    isAnotherPage = failuresNow === null;
+    account.failures = failuresNow ?? account.failures;
+  };
+  const onNavigateInPage = (_event: unknown, url: string): void => {
+    account.failures = failuresIn(url) ?? account.failures;
+  };
+  // The connection can also break after the first part of Chat has arrived.
+  const onFail = (...[, code, , , isMainFrame]: [unknown, number, string, string, boolean]) => {
+    if (isMainFrame && code !== ERR_ABORTED) isAnotherPage = false;
+  };
+  const onStop = (): void => {
+    if (isAnotherPage) account.stop();
+  };
+  const account: OfflineAccount = {
+    accountIndex,
+    failures,
+    stop: () => {
+      webContents.removeListener('did-navigate', onNavigate);
+      webContents.removeListener('did-navigate-in-page', onNavigateInPage);
+      webContents.removeListener('did-fail-load', onFail);
+      webContents.removeListener('did-stop-loading', onStop);
+      webContents.removeListener('destroyed', account.stop);
+      offlineAccounts.delete(webContents);
+      if (offlineAccounts.size > 0) return;
+      offlineNotification?.close();
+      offlineNotification = null;
+    },
+  };
+  offlineAccounts.set(webContents, account);
+  webContents.on('did-navigate', onNavigate);
+  webContents.on('did-navigate-in-page', onNavigateInPage);
+  webContents.on('did-fail-load', onFail);
+  webContents.on('did-stop-loading', onStop);
+  webContents.once('destroyed', account.stop);
+}
+
+/** A parked account returns in a new page, on the address that it had. */
+function followReturningAccounts(): () => void {
+  return onAccountWebContentsCreated(({ accountIndex, webContents }) => {
+    const onNavigate = (_event: unknown, url: string): void => {
+      const failures = failuresIn(url);
+      if (failures !== null) followOfflineAccount(accountIndex, webContents, failures);
+    };
+    webContents.on('did-navigate', onNavigate);
+    return () => webContents.removeListener('did-navigate', onNavigate);
+  });
+}
 
 /**
  * Put the offline page in the place of an account page that could not be loaded. The number of
@@ -293,34 +364,12 @@ export async function showOfflinePage(
   { accountIndex, webContents, isCurrent }: FailedLoad
 ): Promise<void> {
   if (!isCurrent()) return;
-  const page = pathToFileURL(path.join(app.getAppPath(), 'lib/offline/index.html')).href;
   const known = offlineAccounts.get(webContents);
   const failures = (known?.failures ?? 0) + 1;
-  const loaded = await loadAccountURLAndWait(manager, accountIndex, `${page}#${failures}`);
+  const loaded = await loadAccountURLAndWait(manager, accountIndex, `${offlinePage()}#${failures}`);
   // Refused on a Google sign-in page, or replaced by another navigation.
   if (!loaded || known || webContents.isDestroyed()) return;
-
-  const onNavigate = (_event: unknown, url: string): void => {
-    if (url.startsWith(`${page}#`)) account.failures = Number(url.slice(page.length + 1));
-    else account.stop();
-  };
-  const account: OfflineAccount = {
-    accountIndex,
-    failures,
-    stop: () => {
-      webContents.removeListener('did-navigate', onNavigate);
-      webContents.removeListener('did-navigate-in-page', onNavigate);
-      webContents.removeListener('destroyed', account.stop);
-      offlineAccounts.delete(webContents);
-      if (offlineAccounts.size > 0) return;
-      offlineNotification?.close();
-      offlineNotification = null;
-    },
-  };
-  offlineAccounts.set(webContents, account);
-  webContents.on('did-navigate', onNavigate);
-  webContents.on('did-navigate-in-page', onNavigate);
-  webContents.once('destroyed', account.stop);
+  followOfflineAccount(accountIndex, webContents, failures);
 
   if (offlineNotification) return;
   offlineNotification = new Notification({
@@ -336,10 +385,13 @@ export async function showOfflinePage(
   });
   offlineNotification.show();
 }
+
 /**
  * Setup IPC handlers for connectivity checks
  */
 export default (_window?: BrowserWindow) => {
+  stopWatchingPages?.();
+  stopWatchingPages = followReturningAccounts();
   // No defineIPC rateLimit: a 1/s cap would drop a replacement before
   // same-sender supersession. Fetch cadence is gated after the handler runs.
   checkIfOnlineCleanup = defineIPC({
@@ -370,6 +422,8 @@ export function cleanupConnectivityHandler(): void {
   try {
     log.debug('[Connectivity] Cleaning up connectivity handler');
     abortAllProbes();
+    stopWatchingPages?.();
+    stopWatchingPages = null;
     for (const account of offlineAccounts.values()) account.stop();
     if (checkIfOnlineCleanup) {
       checkIfOnlineCleanup();

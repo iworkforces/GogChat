@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { app, safeStorage } from 'electron';
 import log from 'electron-log';
+import { describeError } from '../../../shared/logSanitizer.js';
 import { writeFileAtomic } from './atomicFile.js';
 
 export const ENCRYPTION_KEY_FILE = 'encryption-key.enc';
@@ -35,7 +36,7 @@ export async function isKeychainAvailable(): Promise<boolean> {
     await safeStorage.encryptStringAsync('probe');
     return true;
   } catch (error: unknown) {
-    log.warn('[EncryptionKey] The Keychain is unavailable:', error);
+    log.warn('[EncryptionKey] The Keychain is unavailable:', describeError(error));
     return false;
   }
 }
@@ -57,7 +58,7 @@ export async function readKeyFile(file: string, keychainAvailable: boolean): Pro
     if (!fs.statSync(file, { throwIfNoEntry: false })) return { status: 'missing' };
     encrypted = fs.readFileSync(file);
   } catch (error: unknown) {
-    log.warn(`[EncryptionKey] ${name} cannot be read:`, error);
+    log.warn(`[EncryptionKey] ${name} cannot be read:`, describeError(error));
     return { status: 'unavailable' };
   }
   if (!keychainAvailable) {
@@ -94,7 +95,10 @@ export async function createEncryptionKey(): Promise<string> {
     log.info('[EncryptionKey] Generated new encryption key, stored in SafeStorage');
     return key;
   } catch (error: unknown) {
-    log.warn('[EncryptionKey] A new key cannot be stored, using the derived key:', error);
+    log.warn(
+      '[EncryptionKey] A new key cannot be stored, using the derived key:',
+      describeError(error)
+    );
     return deriveLegacyKey();
   }
 }
@@ -106,6 +110,9 @@ export async function renewKeyFile(file: string, key: string): Promise<void> {
     writeFileAtomic(file, await safeStorage.encryptStringAsync(key));
     log.info(`[EncryptionKey] Encrypted ${name} again`);
   } catch (error: unknown) {
-    log.warn(`[EncryptionKey] ${name} cannot be encrypted again, keeping the old file:`, error);
+    log.warn(
+      `[EncryptionKey] ${name} cannot be encrypted again, keeping the old file:`,
+      describeError(error)
+    );
   }
 }

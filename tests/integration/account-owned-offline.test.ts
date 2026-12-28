@@ -56,10 +56,18 @@ async function outerStep<T>(
   }
 }
 
-/** Answers the launch, which needs a first page. After a request for /stop it drops everyone. */
+/**
+ * Answers the launch, which needs a first page. After a request for /stop it drops everyone, and
+ * /broken only after a part of the page.
+ */
 async function startLocalServer(): Promise<{ url: string; close: () => void }> {
   let stopped = false;
   const server = http.createServer((request, response) => {
+    if (request.url === '/broken') {
+      response.writeHead(200, { 'content-type': 'text/html', 'content-length': '9000' });
+      response.write('<title>broken</title>', () => request.socket.destroy());
+      return;
+    }
     if (stopped) {
       request.socket.destroy();
       return;
@@ -250,12 +258,6 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
             first.session === session.fromPartition('persist:account-0') &&
             second.session === session.fromPartition('persist:account-1');
 
-          manager.focusAccount(one);
-          banners[0]?.emit('click');
-          seen['focusedByBanner'] =
-            manager.isAccountVisible(zero) &&
-            manager.getMostRecentWindow() === manager.getAccountWindow(zero);
-
           await setNetwork(zero, false);
           await retry(first);
           await step('account 0 again, whose check succeeds and Chat fails', offline(first, 2));
@@ -268,6 +270,13 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
           seen['otherAccount'] = first.getURL().slice(offlinePage.length);
           seen['bannerStillOpen'] = banners.length;
 
+          // Only account 0 is still affected, so a click has to lead there.
+          manager.focusAccount(one);
+          banners[0]?.emit('click');
+          seen['focusedByBanner'] =
+            manager.isAccountVisible(zero) &&
+            manager.getMostRecentWindow() === manager.getAccountWindow(zero);
+
           // The check that used to run 3 seconds after the launch replaced working pages.
           checks = 0;
           checkStatus = 503;
@@ -278,12 +287,25 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
           seen['checksOnWorkingPage'] = checks;
           seen['workingPage'] = second.getURL();
 
+          const committed = new Promise((resolve) => first.once('did-navigate', resolve));
+          first.loadURL(`${localUrl}broken`).catch(() => {});
+          await step('the first part of a page in account 0', committed);
+          await step('account 0 after that page broke off', offline(first, 3));
+
           await setNetwork(one, false);
           second.reload();
           await step('account 1 after a reload without network', offline(second, 1));
 
+          manager.dehydrateAccount(one);
+          manager.hydrateAccount(one);
+          const returned = pageOf(one);
+          await step('account 1 parked and back on the offline page', offline(returned, 1));
+          checkStatus = 204;
+          await retry(returned);
+          await step('account 1, whose check succeeds and Chat fails', offline(returned, 2));
+
           await setNetwork(one, true);
-          await step('Chat in account 1 before parking', second.loadURL(chat));
+          await step('Chat in account 1 before parking', returned.loadURL(chat));
           await setNetwork(one, false);
           manager.dehydrateAccount(one);
           seen['parked'] = manager.isDehydrated(one);

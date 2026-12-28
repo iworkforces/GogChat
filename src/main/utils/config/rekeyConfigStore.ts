@@ -23,6 +23,7 @@ import * as path from 'node:path';
 import { app } from 'electron';
 import log from 'electron-log';
 import Store from 'electron-store';
+import { describeError } from '../../../shared/logSanitizer.js';
 import type { StoreType } from '../../../shared/types/config.js';
 import { writeFileAtomic } from '../security/atomicFile.js';
 import type { KeyFile } from '../security/encryptionKey.js';
@@ -138,7 +139,7 @@ function removeLeftovers(files: string[]): void {
   try {
     files.forEach(remove);
   } catch (error: unknown) {
-    log.error('[Config] Failed to finish encryption migration cleanup:', error);
+    log.error('[Config] Failed to finish encryption migration cleanup:', describeError(error));
   }
 }
 
@@ -148,7 +149,7 @@ function areStagedSettingsComplete(journal: string): boolean {
     if (!exists(journal)) return false;
     return ['aside', 'installed', 'keyed'].includes(fs.readFileSync(journal, 'utf8'));
   } catch (error: unknown) {
-    log.info('[Config] The migration journal cannot be read:', error);
+    log.info('[Config] The migration journal cannot be read:', describeError(error));
     return false;
   }
 }
@@ -169,7 +170,7 @@ function findSettings(
         if (store) return { found: { file, key, saved: store.store }, hasUnreadable };
       }
     } catch (error: unknown) {
-      log.warn(`[Config] ${path.basename(file)} cannot be read:`, error);
+      log.warn(`[Config] ${path.basename(file)} cannot be read:`, describeError(error));
       hasUnreadable = true;
     }
   }
@@ -245,7 +246,7 @@ export function recoverRekey(directory: string, keys: RekeyKeys): Recovery {
     );
     return { settled: true, live };
   } catch (error: unknown) {
-    log.error('[Config] Failed to restore legacy config:', error);
+    log.error('[Config] Failed to restore legacy config:', describeError(error));
     return { settled: false, saved: found?.saved };
   }
 }
@@ -257,7 +258,7 @@ function rollback(paths: RekeyPaths, isMovedAside: boolean): void {
     removeLeftovers([paths.stagedSettings, paths.stagedKey, paths.journal]);
     if (isMovedAside) fs.renameSync(paths.backup, paths.settings);
   } catch (error: unknown) {
-    log.error('[Config] Failed to restore legacy config:', error);
+    log.error('[Config] Failed to restore legacy config:', describeError(error));
   }
 }
 
