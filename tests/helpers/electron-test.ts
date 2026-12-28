@@ -126,9 +126,10 @@ export function isEvaluateGarbageCollectedError(error: unknown): boolean {
   return /resulting promise was garbage collected/i.test(formatUnknownError(error));
 }
 
-type ElectronChildProcess = {
+export type ElectronChildProcess = {
   pid?: number;
   exitCode: number | null;
+  signalCode?: string | null;
   killed: boolean;
   once: (event: 'exit', listener: () => void) => void;
   kill?: (signal?: string) => boolean | void;
@@ -146,11 +147,12 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-function isChildGone(child: ElectronChildProcess): boolean {
+export function isChildGone(child: ElectronChildProcess): boolean {
   try {
     // `killed` is set when kill() is *called*, not when the process has exited.
     // Treating it as gone skipped the exit wait and the next launch lost firstWindow.
-    return child.exitCode !== null;
+    // A process that a signal ended has a `signalCode` and no `exitCode`.
+    return child.exitCode !== null || Boolean(child.signalCode);
   } catch {
     return true;
   }

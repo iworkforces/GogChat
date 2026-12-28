@@ -25,11 +25,11 @@ import {
   ELECTRON_FIRST_WINDOW_TIMEOUT_MS,
   expect,
   launchElectronAppWithWindow,
-  peekElectronChildProcess,
   test,
   wrapEvaluateWithGcRetry,
 } from '../helpers/electron-test.js';
 import type { LaunchedElectronApp } from '../helpers/electron-test.js';
+import { quitApp } from '../helpers/profileRestart.js';
 
 const projectRoot = join(import.meta.dirname, '../..');
 const harnessUrl = pathToFileURL(join(projectRoot, 'tests/fixtures/electron-harness.html')).href;
@@ -130,34 +130,6 @@ async function launchExact(userDataDir: string): Promise<LaunchedElectronApp> {
     }
   }
   throw new Error(`relaunch failed for ${userDataDir}: ${String(lastError)}`);
-}
-
-async function quitApp(app: LaunchedElectronApp): Promise<void> {
-  const child = peekElectronChildProcess(app);
-  if (!child) throw new Error('Electron child process is unavailable');
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const exited = new Promise<void>((resolve) => {
-    child.once('exit', () => resolve());
-  });
-  try {
-    await app
-      .evaluate(({ app: electronApp }) => {
-        electronApp.quit();
-      })
-      .catch(() => undefined);
-    await Promise.race([
-      exited,
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-          () => reject(new Error('quit did not finish before the shutdown ceiling')),
-          12_000
-        );
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
-  expect(child.exitCode).toBe(0);
 }
 
 function expectNear(actual: Rect, expected: Rect, detail: string): void {

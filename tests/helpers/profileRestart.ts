@@ -13,10 +13,11 @@ import {
   closeElectronApp,
   ELECTRON_FIRST_WINDOW_TIMEOUT_MS,
   electronHarnessFileUrl,
+  isChildGone,
   peekElectronChildProcess,
   wrapEvaluateWithGcRetry,
 } from './electron-test.js';
-import type { LaunchedElectronApp } from './electron-test.js';
+import type { ElectronChildProcess, LaunchedElectronApp } from './electron-test.js';
 
 const QUIT_CEILING_MS = 15_000;
 
@@ -52,32 +53,47 @@ export async function activeUserDataDir(app: LaunchedElectronApp): Promise<strin
   return (await app.evaluate(({ app: electronApp }) => electronApp.getPath('userData'))) as string;
 }
 
-/** Quit through `app.quit()` and wait for the child to exit; kill only if the wait is exceeded. */
+/**
+ * Quit through `app.quit()` and require a clean exit: the app ends by itself,
+ * within the limit and with code 0. The outcome is read before
+ * `closeElectronApp`, which ends the process and would hide a hang or a crash.
+ */
 export async function quitApp(app: LaunchedElectronApp): Promise<void> {
   const child = peekElectronChildProcess(app);
-  if (!child) {
-    throw new Error('Electron child process is unavailable');
+  const failure = child ? await requestQuit(app, child) : 'Electron child process is unavailable';
+  await closeElectronApp(app);
+  if (failure) {
+    throw new Error(failure);
   }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const exited = new Promise<void>((resolve) => {
-    child.once('exit', () => resolve());
-  });
-  try {
-    await app
+}
+
+/** Ask the app to quit. Returns what was wrong with its exit, if anything. */
+async function requestQuit(
+  app: LaunchedElectronApp,
+  child: ElectronChildProcess
+): Promise<string | undefined> {
+  if (!isChildGone(child)) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ended = new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+      timer = setTimeout(resolve, QUIT_CEILING_MS);
+    });
+    // Not awaited: a hung main process never answers, and the limit must still hold.
+    void app
       .evaluate(({ app: electronApp }) => {
         electronApp.quit();
       })
       .catch(() => undefined);
-    await Promise.race([
-      exited,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, QUIT_CEILING_MS);
-      }),
-    ]);
-  } finally {
+    await ended;
     clearTimeout(timer);
-    await closeElectronApp(app);
   }
+  if (child.signalCode) {
+    return `the app was ended by ${child.signalCode} while it quit`;
+  }
+  if (child.exitCode === null) {
+    return `the app did not exit by itself within ${QUIT_CEILING_MS / 1000} seconds and had to be killed`;
+  }
+  return child.exitCode === 0 ? undefined : `the app quit with exit code ${child.exitCode}`;
 }
 
 /** Launch the exact directory an earlier run used; the shared helper would pick a fresh suffix. */
