@@ -5,11 +5,6 @@
       "type": "local",
       "command": ["sentrux", "--mcp"],
       "enabled": true
-    },
-    "prdiffer-mcp": {
-      "type": "remote",
-      "url": "http://127.0.0.1:9102/mcp",
-      "enabled": true
     }
   }
 }
