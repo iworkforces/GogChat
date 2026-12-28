@@ -15,6 +15,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { _electron as electron } from '@playwright/test';
 import Conf from 'conf';
+import { createProfileHome } from '../../scripts/profile-home.js';
 import { schema } from '../../src/main/utils/config/configSchema.js';
 import { APP_IDENTITY } from '../../src/shared/appIdentity.js';
 import type { StoreType } from '../../src/shared/types/config.js';
@@ -109,7 +110,7 @@ async function launchHidden(
       ...launchArgs(projectRoot, profileDir),
       ...(backend === 'web-contents-view' ? ['--hidden'] : []),
     ],
-    env: launchEnv() as Record<string, string>,
+    env: { ...launchEnv(), HOME: createProfileHome(profileDir) },
     timeout: 45_000,
   })) as LaunchedElectronApp;
   await app.firstWindow({ timeout: ELECTRON_FIRST_WINDOW_TIMEOUT_MS });
@@ -121,7 +122,7 @@ async function launchAgain(profileDir: string): Promise<void> {
   const binary = createRequire(import.meta.url)('electron') as string;
   const second = spawn(binary, launchArgs(projectRoot, profileDir), {
     cwd: projectRoot,
-    env: launchEnv(),
+    env: { ...launchEnv(), HOME: createProfileHome(profileDir) },
     stdio: 'ignore',
   });
   await once(second, 'exit');
