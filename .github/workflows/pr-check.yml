@@ -46,7 +46,9 @@ jobs:
         run: bash ./scripts/lint.sh
 
       - name: Test with coverage
-        run: node --require ./tests/polyfill-crypto.cjs ./node_modules/vitest/vitest.mjs run --coverage 2>&1 | tee coverage-output.txt
+        run: |
+          set -o pipefail
+          node --require ./tests/polyfill-crypto.cjs ./node_modules/vitest/vitest.mjs run --coverage 2>&1 | tee coverage-output.txt
 
       - name: 'Architecture: Circular deps'
         run: bunx madge --circular --extensions ts src/
