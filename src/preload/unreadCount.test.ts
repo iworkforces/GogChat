@@ -92,6 +92,7 @@ describe('unreadCount', () => {
   });
 
   afterEach(() => {
+    document.body.innerHTML = '';
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -105,13 +106,13 @@ describe('unreadCount', () => {
     handler!.handler(new Event('DOMContentLoaded'));
   };
 
-  it('registers DOMContentLoaded, visibilitychange, and beforeunload listeners', async () => {
+  it('registers DOMContentLoaded, visibilitychange, and pagehide listeners', async () => {
     const { installUnreadCount } = await import('./unreadCount');
     installUnreadCount();
     const types = windowListeners.map((l) => l.type);
     expect(types).toContain('DOMContentLoaded');
     expect(types).toContain('visibilitychange');
-    expect(types).toContain('beforeunload');
+    expect(types).toContain('pagehide');
   });
 
   it('attaches a body-level observer with childList+subtree only (no characterData)', async () => {
@@ -368,7 +369,7 @@ describe('unreadCount', () => {
     expect(mockSendUnreadCount).toHaveBeenLastCalledWith(7);
   });
 
-  it('disconnects all observers and clears timer on beforeunload', async () => {
+  it('disconnects all observers and clears timer on pagehide', async () => {
     const container = document.createElement('div');
     container.className = 'RuSDjb';
     document.body.appendChild(container);
@@ -388,8 +389,8 @@ describe('unreadCount', () => {
     const scoped = findContainerObservers()[0]!;
     scoped.callback([] as unknown as MutationRecord[], {} as MutationObserver);
 
-    const buHandler = windowListeners.find((l) => l.type === 'beforeunload');
-    buHandler!.handler(new Event('beforeunload'));
+    const buHandler = windowListeners.find((l) => l.type === 'pagehide');
+    buHandler!.handler(new Event('pagehide'));
 
     expect(findBodyObserver()!.disconnect).toHaveBeenCalled();
     expect(scoped.disconnect).toHaveBeenCalled();
@@ -397,6 +398,28 @@ describe('unreadCount', () => {
     vi.advanceTimersByTime(200);
     // Only initial emit (count=0, prev=-1)
     expect(mockSendUnreadCount).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps observing after beforeunload alone, because the page may stay', async () => {
+    vi.mocked(document.querySelectorAll).mockRestore();
+    const container = document.createElement('div');
+    container.className = 'RuSDjb';
+    container.innerHTML = '<span class="OK1FOb" aria-label="6 unread messages">6</span>';
+    document.body.appendChild(container);
+
+    const { installUnreadCount } = await import('./unreadCount');
+    installUnreadCount();
+    fireDOMContentLoaded();
+    expect(mockSendUnreadCount).toHaveBeenLastCalledWith(6);
+    const scoped = findContainerObservers()[0]!;
+
+    window.dispatchEvent(new Event('beforeunload'));
+    container.firstElementChild!.textContent = '7';
+    scoped.callback([] as unknown as MutationRecord[], {} as MutationObserver);
+    vi.advanceTimersByTime(200);
+
+    expect(observers.every(({ disconnect }) => disconnect.mock.calls.length === 0)).toBe(true);
+    expect(mockSendUnreadCount).toHaveBeenLastCalledWith(7);
   });
 
   it('emits count on visibilitychange', async () => {

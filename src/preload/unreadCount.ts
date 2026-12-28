@@ -231,5 +231,5 @@ export function installUnreadCount(): void {
   });
 
   window.addEventListener('DOMContentLoaded', initObserver);
-  window.addEventListener('beforeunload', cleanup);
+  window.addEventListener('pagehide', cleanup);
 }

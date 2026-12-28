@@ -83,13 +83,13 @@ describe('faviconChanged', () => {
     }
   });
 
-  it('registers DOMContentLoaded and beforeunload listeners', async () => {
+  it('registers DOMContentLoaded and pagehide listeners', async () => {
     const { installFaviconChanged } = await import('./faviconChanged');
     installFaviconChanged();
 
     const types = windowListeners.map((l) => l.type);
     expect(types).toContain('DOMContentLoaded');
-    expect(types).toContain('beforeunload');
+    expect(types).toContain('pagehide');
   });
 
   it('initializes MutationObserver on document.head at DOMContentLoaded', async () => {
@@ -258,7 +258,7 @@ describe('faviconChanged', () => {
     expect(mockSendFaviconChanged).toHaveBeenCalledWith('https://example.com/new.ico');
   });
 
-  it('disconnects observer on beforeunload', async () => {
+  it('disconnects observer on pagehide', async () => {
     const { installFaviconChanged } = await import('./faviconChanged');
     installFaviconChanged();
 
@@ -267,10 +267,33 @@ describe('faviconChanged', () => {
     dcHandler!.handler(new Event('DOMContentLoaded'));
 
     // Fire cleanup
-    const buHandler = windowListeners.find((l) => l.type === 'beforeunload');
-    buHandler!.handler(new Event('beforeunload'));
+    const buHandler = windowListeners.find((l) => l.type === 'pagehide');
+    buHandler!.handler(new Event('pagehide'));
 
     expect(mockDisconnect).toHaveBeenCalled();
+  });
+
+  it('keeps reporting after beforeunload alone, because the page may stay', async () => {
+    const faviconEl = { href: 'https://example.com/orig.ico' } as HTMLLinkElement;
+    vi.spyOn(document, 'querySelector').mockImplementation((sel: string) =>
+      sel === 'link[rel="shortcut icon"]' ? faviconEl : null
+    );
+    const { installFaviconChanged } = await import('./faviconChanged');
+    installFaviconChanged();
+    windowListeners
+      .find((l) => l.type === 'DOMContentLoaded')!
+      .handler(new Event('DOMContentLoaded'));
+
+    window.dispatchEvent(new Event('beforeunload'));
+    faviconEl.href = 'https://example.com/unread.ico';
+    mutationCallback!(
+      [{ type: 'attributes' }] as unknown as MutationRecord[],
+      {} as MutationObserver
+    );
+    vi.advanceTimersByTime(75);
+
+    expect(mockDisconnect).not.toHaveBeenCalled();
+    expect(mockSendFaviconChanged).toHaveBeenLastCalledWith('https://example.com/unread.ico');
   });
 
   it('disconnects previous observer when initObserver is called again', async () => {
@@ -439,7 +462,7 @@ describe('faviconChanged', () => {
     expect(mockSendFaviconChanged).toHaveBeenCalledWith('https://example.com/b.ico');
   });
 
-  it('cancels pending debounce timer on observer disconnect / beforeunload [debounce cleanup]', async () => {
+  it('cancels pending debounce timer on observer disconnect / pagehide [debounce cleanup]', async () => {
     const faviconEl = { href: 'https://example.com/orig.ico' } as HTMLLinkElement;
     vi.spyOn(document, 'querySelector').mockImplementation((sel: string) => {
       if (sel === 'link[rel="shortcut icon"]') return faviconEl;
@@ -460,8 +483,8 @@ describe('faviconChanged', () => {
     );
 
     // Cleanup before debounce window elapses
-    const buHandler = windowListeners.find((l) => l.type === 'beforeunload');
-    buHandler!.handler(new Event('beforeunload'));
+    const buHandler = windowListeners.find((l) => l.type === 'pagehide');
+    buHandler!.handler(new Event('pagehide'));
 
     expect(mockDisconnect).toHaveBeenCalled();
 

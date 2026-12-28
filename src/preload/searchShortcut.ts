@@ -43,7 +43,7 @@ export function installSearchShortcut(): void {
     };
   });
 
-  window.addEventListener('beforeunload', () => {
+  window.addEventListener('pagehide', () => {
     if (unsubscribe) {
       unsubscribe();
       unsubscribe = null;

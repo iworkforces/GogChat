@@ -195,12 +195,38 @@ describe('preload offline recovery', () => {
     const attemptId = checkIfOnline.mock.calls[0]?.[0] as string;
     expect(attemptId).toEqual(expect.any(String));
 
-    window.dispatchEvent(new Event('beforeunload'));
+    window.dispatchEvent(new Event('pagehide'));
     listeners[0]?.({ attemptId, outcome: 'online' });
     vi.advanceTimersByTime(ONLINE_CHECK_DEADLINE_MS);
     expect(locationReplace).not.toHaveBeenCalled();
     expect(failedEventCount).toBe(0);
     expect(locationReload).not.toHaveBeenCalled();
+  });
+
+  it('leaves a running check, Retry and Cancel alone on beforeunload', async () => {
+    vi.useFakeTimers();
+    const { ipcRenderer } = await import('electron');
+    const { IPC_CHANNELS } = await import('../shared/constants.js');
+    delete (window as { gogchat?: unknown }).gogchat;
+    vi.mocked(ipcRenderer.removeListener).mockClear();
+    installOffline();
+    window.dispatchEvent(new Event('DOMContentLoaded'));
+    window.dispatchEvent(new Event('app:checkIfOnline'));
+
+    window.dispatchEvent(new Event('beforeunload'));
+    vi.advanceTimersByTime(ONLINE_CHECK_DEADLINE_MS);
+    expect(failureDetails).toEqual([{ outcome: 'timeout' }]);
+
+    vi.mocked(ipcRenderer.send).mockClear();
+    window.dispatchEvent(new Event('app:checkIfOnline'));
+    window.dispatchEvent(new Event('app:cancelOnlineCheck'));
+    const attemptId = expect.any(String);
+    expect(vi.mocked(ipcRenderer.send).mock.calls).toEqual([
+      [IPC_CHANNELS.CHECK_IF_ONLINE, { attemptId }],
+      [IPC_CHANNELS.CHECK_IF_ONLINE, { operation: 'cancel', attemptId }],
+    ]);
+    expect(ipcRenderer.removeListener).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event('pagehide'));
   });
 
   it('falls back to ipcRenderer when the gogchat bridge is absent', async () => {
@@ -235,7 +261,7 @@ describe('preload offline recovery', () => {
     statusListener?.({}, { attemptId, outcome: 'network-error' });
     expect(failedEventCount).toBe(1);
 
-    window.dispatchEvent(new Event('beforeunload'));
+    window.dispatchEvent(new Event('pagehide'));
     expect(ipcRenderer.removeListener).toHaveBeenCalledWith(
       IPC_CHANNELS.ONLINE_STATUS,
       expect.any(Function)
@@ -262,7 +288,7 @@ describe('preload offline recovery', () => {
     vi.advanceTimersByTime(ONLINE_CHECK_DEADLINE_MS);
     expect(locationReplace).not.toHaveBeenCalled();
     expect(failedEventCount).toBe(0);
-    window.dispatchEvent(new Event('beforeunload'));
+    window.dispatchEvent(new Event('pagehide'));
   });
 
   it.each([
@@ -367,6 +393,6 @@ describe('preload offline recovery', () => {
     expect(locationReplace).not.toHaveBeenCalled();
     statusListener({}, { attemptId, outcome: 'http-error', httpStatus: 502 });
     expect(failureDetails).toEqual([{ outcome: 'http-error', httpStatus: 502 }]);
-    window.dispatchEvent(new Event('beforeunload'));
+    window.dispatchEvent(new Event('pagehide'));
   });
 });

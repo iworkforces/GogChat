@@ -47,7 +47,7 @@ describe('searchShortcut', () => {
     listener?.();
     expect(document.activeElement?.id).toBe('search');
 
-    window.dispatchEvent(new Event('beforeunload'));
+    window.dispatchEvent(new Event('pagehide'));
     expect(ipcRenderer.removeListener).toHaveBeenCalledWith(
       IPC_CHANNELS.SEARCH_SHORTCUT,
       expect.any(Function)
@@ -84,7 +84,7 @@ describe('searchShortcut', () => {
     expect(document.activeElement?.id).toBe('search');
   });
 
-  it('unsubscribes on beforeunload', () => {
+  it('unsubscribes on pagehide, not on beforeunload', () => {
     const unsub = vi.fn();
     Object.defineProperty(window, 'gogchat', {
       configurable: true,
@@ -93,6 +93,8 @@ describe('searchShortcut', () => {
     installSearchShortcut();
     window.dispatchEvent(new Event('DOMContentLoaded'));
     window.dispatchEvent(new Event('beforeunload'));
-    expect(unsub).toHaveBeenCalled();
+    expect(unsub).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event('pagehide'));
+    expect(unsub).toHaveBeenCalledTimes(1);
   });
 });
