@@ -142,6 +142,21 @@ describe('Windows package scaffold scripts', () => {
     expect(config).toContain('Supported packaging arches: arm64');
   });
 
+  it('leaves the minimum macOS version to the Electron bundle in every builder config', () => {
+    const configs = fs
+      .readdirSync(PROJECT_ROOT)
+      .filter((name) => /^electron-builder.*\.yml$/.test(name));
+    expect(configs).toEqual(
+      expect.arrayContaining(['electron-builder.yml', 'electron-builder.sign.yml'])
+    );
+
+    // Electron raises this value in its own bundle; a number typed here would overwrite it.
+    for (const name of configs) {
+      const config = fs.readFileSync(path.join(PROJECT_ROOT, name), 'utf-8');
+      expect(config, name).not.toMatch(/minimumSystemVersion/i);
+    }
+  });
+
   it('keeps the base mac protocol registration unchanged', () => {
     const config = readElectronBuilderConfig();
 

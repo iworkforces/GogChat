@@ -54,6 +54,7 @@ bun run package:mac:artifacts
 - Packaging assets include `electron-builder.yml`, `electron-builder.sign.yml`, and `entitlements.mac*.plist`.
 - `electron-builder.yml` excludes proven build-only toolchains (`@rslib`, `@rspack`, `@ast-grep`); keep that aligned with `scripts/verify-packaged-dependency-closure.js`.
 - Both arches share the same `resources/icons/normal/mac.icns` and entitlements.
+- Do not set `minimumSystemVersion` in any builder config. The packaged app keeps the value of the Electron bundle it is built from.
 - Do not edit files inside a mounted DMG as the source of truth.
 - Do not claim full Intel runtime support in user-facing docs without packaged smoke on real Intel hardware (or an explicit owner waiver).
 - Do not add Windows support claims here. Windows publication wording requires clean packaged smoke evidence on Windows x64 and real Windows arm64.
