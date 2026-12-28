@@ -98,7 +98,7 @@ Hotspots (>400 prod lines): `accountViewManager.ts` (805), `accountWindowManager
 
 - Build-time `FeatureSpec[]` → topo-batched `FEATURE_PLAN`. Dynamic `import()` in specs (except `userAgent` static in `ui.spec.ts`).
 - Dual backends behind `IAccountWindowManager`. Partitions `persist:account-N`.
-- Notification stack: preload bridge → IPC validate → `nativeNotification`; OS permission in `notificationAccess` on `ready-to-show`.
+- Notification stack: preload bridge → IPC validate → `nativeNotification`; OS permission in `notificationAccess` when account 0's window (or the WCV host) is first shown.
 - Shutdown: 2s/stage, 8s overall; diagnostics + About/Update destroyers are dynamic imports (bundle budget).
 - Release set = both mac DMGs **and** both Windows NSIS installers, each with one unsigned JSON sidecar. Candidate tag `v3.21.4`. Sidecars are metadata, not attestations or packaged-runtime proof.
 

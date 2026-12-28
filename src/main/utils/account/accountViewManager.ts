@@ -229,16 +229,12 @@ export class AccountViewManager implements IAccountWindowManager {
       this.destroyAll();
     });
 
-    // Always attach ready-to-show so notification permission runs even when startHidden.
-    window.once('ready-to-show', () => {
-      if (!defaults.startHidden && !window.isDestroyed()) {
-        window.show();
-      }
-      if (!this.isolated) {
-        // Same first-run macOS notification UX as windowWrapper (BW path).
+    if (!this.isolated) {
+      // Same first-run macOS notification UX as windowWrapper (BW path).
+      window.once('show', () => {
         ensureNotificationPermission({ parentWindow: window });
-      }
-    });
+      });
+    }
 
     this.hostWindow = window;
     // Layout listener is already registered. Restore, then watch, so a
@@ -319,6 +315,7 @@ export class AccountViewManager implements IAccountWindowManager {
     });
 
     host.contentView.addChildView(view);
+    view.webContents.session.setSpellCheckerEnabled(!getWindowDefaults().disableSpellChecker);
 
     // Install per-session security handlers. They reach into
     // `webContents.session` which is the per-partition session, so each
@@ -449,6 +446,14 @@ export class AccountViewManager implements IAccountWindowManager {
     } catch {
       // webContents may be destroyed mid-switch
     }
+  }
+
+  /**
+   * Switch the visible view to `accountIndex`. Unlike {@link focusAccount} this never shows
+   * the host, so a hidden launch can end on account 0.
+   */
+  selectAccount(accountIndex: AccountIndex): void {
+    if (this.views.has(accountIndex)) this.applyResourceTransition({ visible: accountIndex });
   }
 
   /**

@@ -6,7 +6,7 @@ This directory is the canonical home for app startup/shutdown sequencing and bui
 
 ## Files
 
-- `registerAppReady.ts` - owns `app.whenReady()` sequencing (phases, store, `prepareAccountBackend`, account-0, finalizer arming, deferred schedule).
+- `registerAppReady.ts` - owns `app.whenReady()` sequencing (phases, store, `prepareAccountBackend`, account-0, finalizer arming, retained accounts, window reveal, deferred schedule).
 - `registerShutdown.ts` - async shutdown path before `app.exit()`.
 - `registerGlobalCleanups.ts` - lazy `import()` of cleanup owners (one leftover `require()` for session maintenance; avoid startup import cycles).
 - `singletonDestroyers.ts` / `shutdownDiagnostics.ts` - ordered teardown helpers used by shutdown. About/Update destroyers and shutdown diagnostics are **dynamic-imported** (keep aurora HTML and diagnostic log strings out of the main entry); then perf/IPC/icon singletons.
@@ -27,8 +27,9 @@ This directory is the canonical home for app startup/shutdown sequencing and bui
 
 1. Security before network (mediaPermissions is fire-and-forget TCC — does not block the phase).
 2. Critical before account bootstrap completes.
-3. UI after account manager/window state exists.
-4. Deferred after first-window work.
+3. Reveal after the retained accounts exist and before UI, so a link that launched the app can take focus afterwards: secondaries with `showInactive()`, then `focusAccount(0)`. With `app.startHidden` or `--hidden`, `holdWindows()` runs before account-0 is created and startup only calls `selectAccount(0)`; `dockActivate.ts` or `singleInstance.ts` reveals the windows later. `finishHiddenStartup()` follows the UI phase, because macOS can send `activate` for the launch itself.
+4. UI after account manager/window state exists.
+5. Deferred after first-window work.
 
 Keep the phase boundary meaningful. If a feature can wait, keep it deferred.
 

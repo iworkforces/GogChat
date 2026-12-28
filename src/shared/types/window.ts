@@ -103,6 +103,12 @@ export interface IAccountWindowManager {
    * focuses the host. No-op if the account is unknown.
    */
   focusAccount(accountIndex: AccountIndex): void;
+  /**
+   * Make the given account the one that the next Dock click or second launch brings
+   * forward, without showing or focusing a window. WebContentsView backend also switches
+   * the visible view. No-op if the account is unknown.
+   */
+  selectAccount(accountIndex: AccountIndex): void;
   getAllWindows(): Electron.BrowserWindow[];
   getMostRecentWindow(): Electron.BrowserWindow | null;
   hasAccount(accountIndex: AccountIndex): boolean;

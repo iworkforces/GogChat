@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { asAccountIndex } from '../../shared/types/branded.js';
 import type { registerAppReady as RegisterAppReady } from './registerAppReady.js';
 import type { closeStartupAdmission as CloseStartupAdmission } from '../utils/lifecycle/startupAdmission.js';
+import type * as StartupReveal from '../utils/account/startupReveal.js';
 
 type ReadyHandler = () => Promise<void> | void;
 type WcListener = (...args: unknown[]) => void;
@@ -31,14 +32,22 @@ const mocks = vi.hoisted(() => {
     order.push(`preconnect:${opts.url}`);
   });
 
+  const mainWindow = { id: 1, isDestroyed: () => false, showInactive: vi.fn() };
+  const secondWindow = {
+    id: 2,
+    isDestroyed: () => false,
+    showInactive: vi.fn(() => order.push('show-inactive:2')),
+  };
+
   const accountWindowManager = {
     markAsBootstrap: vi.fn(),
     createAccountWindow: vi.fn<(url: string, index: number) => void>(),
     getAccountWebContents: vi.fn(() => account0Wc),
     hostWebContents: hostOnlyWc,
+    getAllWindows: vi.fn((): unknown[] => [mainWindow, secondWindow]),
+    selectAccount: vi.fn((index: number) => order.push(`select-account:${index}`)),
+    focusAccount: vi.fn((index: number) => order.push(`focus-account:${index}`)),
   };
-
-  const mainWindow = { id: 1, isDestroyed: () => false };
 
   return {
     order,
@@ -48,6 +57,8 @@ const mocks = vi.hoisted(() => {
     preconnect,
     accountWindowManager,
     mainWindow,
+    secondWindow,
+    getWindowDefaults: vi.fn(() => ({ startHidden: false })),
     whenReadyThen: vi.fn((handler: ReadyHandler) => {
       return Promise.resolve()
         .then(handler)
@@ -57,6 +68,7 @@ const mocks = vi.hoisted(() => {
       whenReady: vi.fn(),
       quit: vi.fn(),
       isPackaged: true,
+      commandLine: { hasSwitch: vi.fn((_name: string) => false) },
     },
     sessionFromPartition: vi.fn(() => ({ preconnect })),
     initializeErrorHandler: vi.fn(),
@@ -136,6 +148,9 @@ vi.mock('../config.js', () => ({
 vi.mock('../utils/account/accountWindowPersistenceBridge.js', () => ({
   prepareAccountWindows: mocks.prepareAccountWindows,
 }));
+vi.mock('../utils/platform/windowUtils.js', () => ({
+  getWindowDefaults: mocks.getWindowDefaults,
+}));
 vi.mock('../utils/account/retainedAccounts.js', () => ({
   listRetainedAccountIndices: mocks.listRetainedAccountIndices,
 }));
@@ -172,6 +187,7 @@ import {
 } from '../../../tests/mocks/logCapture';
 let registerAppReady: typeof RegisterAppReady;
 let closeStartupAdmission: typeof CloseStartupAdmission;
+let startupReveal: typeof StartupReveal;
 
 const scheduledImmediates: Array<(...args: unknown[]) => void> = [];
 
@@ -224,6 +240,7 @@ describe('registerAppReady characterization', () => {
     vi.resetModules();
     ({ registerAppReady } = await import('./registerAppReady.js'));
     ({ closeStartupAdmission } = await import('../utils/lifecycle/startupAdmission.js'));
+    startupReveal = await import('../utils/account/startupReveal.js');
     mocks.order.length = 0;
     mocks.wcListeners.clear();
     scheduledImmediates.length = 0;
@@ -255,6 +272,13 @@ describe('registerAppReady characterization', () => {
     mocks.listRetainedAccountIndices.mockReturnValue([0]);
     mocks.accountWindowManager.getAccountWebContents.mockReturnValue(mocks.account0Wc);
     mocks.app.isPackaged = true;
+    mocks.app.commandLine.hasSwitch.mockImplementation(() => false);
+    mocks.getWindowDefaults.mockReturnValue({ startHidden: false });
+    mocks.accountWindowManager.createAccountWindow.mockReset();
+    mocks.createAccountWindow.mockImplementation(() => {
+      mocks.order.push('create-account-0');
+      return mocks.mainWindow;
+    });
     delete process.env['GOGCHAT_DISABLE_PRECONNECT'];
   });
 
@@ -350,6 +374,96 @@ describe('registerAppReady characterization', () => {
     await vi.waitFor(() => expect(mocks.listRetainedAccountIndices).toHaveBeenCalled());
     expect(mocks.accountWindowManager.createAccountWindow).not.toHaveBeenCalled();
     expect(mocks.runPhase).not.toHaveBeenCalledWith('ui', expect.anything());
+  });
+
+  describe('reveal', () => {
+    function retainTwoAccounts(): void {
+      mocks.listRetainedAccountIndices.mockReturnValue([0, 2]);
+      mocks.accountWindowManager.createAccountWindow.mockImplementation((_url, index) => {
+        mocks.order.push(`create-account-${index}`);
+      });
+    }
+
+    async function finishStartup(): Promise<void> {
+      await runReady();
+      await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
+      flushImmediate();
+      await vi.waitFor(() => expect(mocks.runDeferredPhase).toHaveBeenCalled());
+    }
+
+    it('shows retained windows without focus, then account 0, before the UI phase and before any page loads', async () => {
+      retainTwoAccounts();
+      await finishStartup();
+
+      const from = mocks.order.indexOf('create-account-2');
+      expect(mocks.order.slice(from, mocks.order.indexOf('phase:ui') + 1)).toEqual([
+        'create-account-2',
+        'show-inactive:2',
+        'focus-account:0',
+        'phase:ui',
+      ]);
+      expect(mocks.mainWindow.showInactive).not.toHaveBeenCalled();
+      expect(mocks.notifyDocumentLoadComplete).not.toHaveBeenCalled();
+      expect(startupReveal.areWindowsHeld()).toBe(false);
+    });
+
+    it.each(['app.startHidden', '--hidden'])('shows no window with %s', async (cause) => {
+      if (cause === '--hidden') {
+        mocks.app.commandLine.hasSwitch.mockImplementation((name) => name === 'hidden');
+      } else {
+        mocks.getWindowDefaults.mockReturnValue({ startHidden: true });
+      }
+      retainTwoAccounts();
+      mocks.createAccountWindow.mockImplementation(() => {
+        // A saved maximized state is applied on creation, so the hold has to be in place by then.
+        mocks.order.push(`create-account-0:held=${startupReveal.areWindowsHeld()}`);
+        return mocks.mainWindow;
+      });
+      await finishStartup();
+
+      expect(mocks.order).toContain('create-account-0:held=true');
+      expect(mocks.accountWindowManager.focusAccount).not.toHaveBeenCalled();
+      expect(mocks.secondWindow.showInactive).not.toHaveBeenCalled();
+      expect(mocks.mainWindow.showInactive).not.toHaveBeenCalled();
+      const selected = mocks.order.indexOf('select-account:0');
+      expect(selected).toBeGreaterThan(mocks.order.indexOf('create-account-2'));
+      expect(selected).toBeLessThan(mocks.order.indexOf('phase:ui'));
+    });
+
+    it('counts a hidden launch as starting until the UI phase has finished', async () => {
+      mocks.getWindowDefaults.mockReturnValue({ startHidden: true });
+      const held = Promise.withResolvers<void>();
+      const entered = Promise.withResolvers<void>();
+      mocks.runPhase.mockImplementation(async (phase: string) => {
+        if (phase !== 'ui') return;
+        entered.resolve();
+        await held.promise;
+      });
+      await runReady();
+      await entered.promise;
+      expect(startupReveal.isHiddenStartup()).toBe(true);
+
+      held.resolve();
+      await vi.waitFor(() => expect(scheduledImmediates).toHaveLength(1));
+      expect(startupReveal.isHiddenStartup()).toBe(false);
+      expect(startupReveal.areWindowsHeld()).toBe(true);
+    });
+
+    it('shows nothing when the app quits while the retained accounts are restored', async () => {
+      retainTwoAccounts();
+      mocks.accountWindowManager.createAccountWindow.mockImplementation(() => {
+        closeStartupAdmission();
+      });
+      await runReady();
+      await vi.waitFor(() =>
+        expect(mocks.accountWindowManager.createAccountWindow).toHaveBeenCalled()
+      );
+      for (let microtask = 0; microtask < 12; microtask += 1) await Promise.resolve();
+
+      expect(mocks.accountWindowManager.focusAccount).not.toHaveBeenCalled();
+      expect(mocks.secondWindow.showInactive).not.toHaveBeenCalled();
+      expect(mocks.runPhase).not.toHaveBeenCalledWith('ui', expect.anything());
+    });
   });
 
   describe('account-0-content-loaded', () => {

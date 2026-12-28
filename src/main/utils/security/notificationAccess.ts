@@ -71,8 +71,11 @@ export function resetNotificationPermissionSchedulingForTests(): void {
   notificationPermissionPromptDeclinedThisSession = false;
 }
 
+/** CI and Electron test runs have nobody to answer the question. */
 function isCiEnvironment(): boolean {
-  return process.env['CI'] === '1' || process.env['CI'] === 'true';
+  return (
+    process.env['CI'] === '1' || process.env['CI'] === 'true' || process.env['TESTING'] === 'true'
+  );
 }
 
 function logEnsureResult(
@@ -197,7 +200,7 @@ async function runFirstRunPromptThenProbe(parentWindow: BrowserWindow): Promise<
  * Non-blocking: schedules the first-run dialog (when a parent window is given) and/or
  * the silent OS probe via setImmediate so callers never wait on TCC/XPC before loadURL.
  *
- * Prefer calling after the window is ready-to-show with `{ parentWindow }` so the
+ * Prefer calling when the window is first shown with `{ parentWindow }` so the
  * in-app dialog is visible and any OS sheet is attached to a shown window.
  */
 export function ensureNotificationPermission(

@@ -62,9 +62,9 @@ export const DEFERRED_FEATURES = [
     phase: 'deferred',
     platforms: [SUPPORTED_PLATFORM_NAMES.macOS],
     description: 'Auto-launch on system startup',
-    init: async (context) => {
+    init: async () => {
       const module = await import('../features/openAtLogin.js');
-      module.default(context);
+      module.default();
     },
   },
   {

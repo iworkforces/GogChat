@@ -95,8 +95,10 @@ export class AccountWindowRegistry {
     const focusHandler = () => {
       this.mostRecentAccountIndex = accountIndex;
     };
+    // macOS also sends `show` for a window shown without focus, and whenever a covered window
+    // comes back into view. Neither makes it the window the user worked with last.
     const showHandler = () => {
-      this.mostRecentAccountIndex = accountIndex;
+      if (window.isFocused()) this.mostRecentAccountIndex = accountIndex;
     };
     const closedHandler = () => {
       if (this.windows.get(accountIndex)?.window !== window) return;

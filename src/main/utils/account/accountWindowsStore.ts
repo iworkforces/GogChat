@@ -23,6 +23,7 @@ import { asType } from '../../../shared/typeUtils.js';
 import { asAccountIndex } from '../../../shared/types/branded.js';
 import type { AccountIndex } from '../../../shared/types/branded.js';
 import type { AccountWindowState, AccountWindowsMap } from '../../../shared/types/window.js';
+import { areWindowsHeld } from './startupReveal.js';
 
 /** Matches `configSchema.ts` window / accountWindows defaults. */
 const FACTORY_WIDTH = 800;
@@ -54,6 +55,8 @@ export interface CapturedAccountWindow {
 
 let accountWindowsWriteQueue: Promise<void> = Promise.resolve();
 const watchedWindows = new Map<BrowserWindow, WatchedWindow>();
+/** Saved maximize or full screen of windows that a hidden launch has not shown yet. */
+const unshownStates = new WeakMap<BrowserWindow, AccountWindowState>();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -169,6 +172,17 @@ export function readAccountWindowState(accountIndex: AccountIndex): AccountWindo
   return copyState(entry);
 }
 
+function isOrWillBeMaximized(window: BrowserWindow): boolean {
+  return window.isMaximized() === true || unshownStates.get(window)?.isMaximized === true;
+}
+
+function isOrWillBeFullScreen(window: BrowserWindow): boolean {
+  return (
+    (typeof window.isFullScreen === 'function' && window.isFullScreen()) ||
+    unshownStates.get(window)?.isFullScreen === true
+  );
+}
+
 function boundsOf(window: BrowserWindow): { x: number; y: number; width: number; height: number } {
   if (typeof window.getNormalBounds === 'function') {
     return window.getNormalBounds();
@@ -178,6 +192,7 @@ function boundsOf(window: BrowserWindow): { x: number; y: number; width: number;
 
 /**
  * Normal bounds (not the maximized screen rect) plus the maximized flag.
+ * A window that waits for its first show reports the state it will get then.
  * Returns `null` when the live numbers cannot be persisted.
  */
 export function readNormalBounds(window: BrowserWindow): AccountWindowState | null {
@@ -185,9 +200,9 @@ export function readNormalBounds(window: BrowserWindow): AccountWindowState | nu
     const raw = boundsOf(window);
     const state: AccountWindowState = {
       bounds: { x: raw.x, y: raw.y, width: raw.width, height: raw.height },
-      isMaximized: window.isMaximized() === true,
+      isMaximized: isOrWillBeMaximized(window),
     };
-    if (typeof window.isFullScreen === 'function' && window.isFullScreen()) {
+    if (isOrWillBeFullScreen(window)) {
       state.isFullScreen = true;
     }
     return isAccountWindowState(state) ? state : null;
@@ -226,9 +241,9 @@ export function captureAccountWindowSnapshot(window: BrowserWindow): CapturedAcc
       width: isPositiveSize(raw.width) ? raw.width : FACTORY_WIDTH,
       height: isPositiveSize(raw.height) ? raw.height : FACTORY_HEIGHT,
     },
-    isMaximized: window.isMaximized() === true,
+    isMaximized: isOrWillBeMaximized(window),
   };
-  if (typeof window.isFullScreen === 'function' && window.isFullScreen()) {
+  if (isOrWillBeFullScreen(window)) {
     fallback.isFullScreen = true;
   }
   return fallback;
@@ -315,12 +330,21 @@ function clampOntoADisplay(bounds: WorkArea): WorkArea {
   }
 }
 
+/** Fullscreen wins over maximize. On macOS both show the window. */
+function enlarge(window: BrowserWindow, state: AccountWindowState): void {
+  if (state.isFullScreen === true && typeof window.setFullScreen === 'function') {
+    window.setFullScreen(true);
+  } else if (state.isMaximized) {
+    window.maximize();
+  }
+}
+
 /**
  * Place `window` on its saved normal bounds, then maximize or fullscreen.
  * `setBounds` before `maximize` is what makes a later unmaximize return
  * to those normal bounds. Null coordinates center at the saved size.
- * Fullscreen wins over maximize. No-op when the account has no saved entry.
- * Call before the first show.
+ * No-op when the account has no saved entry. Call before the first show.
+ * A hidden launch leaves maximize and fullscreen to that first show.
  */
 export function applyAccountWindowState(window: BrowserWindow, accountIndex: AccountIndex): void {
   if (window.isDestroyed()) return;
@@ -329,19 +353,23 @@ export function applyAccountWindowState(window: BrowserWindow, accountIndex: Acc
   const width = Math.round(state.bounds.width);
   const height = Math.round(state.bounds.height);
   const { x, y } = state.bounds;
+  const waitsForShow = areWindowsHeld() && (state.isMaximized || state.isFullScreen === true);
+  // Recorded before the move below: its listener saves the window at once.
+  if (waitsForShow) unshownStates.set(window, state);
   if (x === null || y === null) {
     window.setSize(width, height);
     window.center();
   } else {
     window.setBounds(clampOntoADisplay({ x: Math.round(x), y: Math.round(y), width, height }));
   }
-  if (state.isFullScreen === true && typeof window.setFullScreen === 'function') {
-    window.setFullScreen(true);
+  if (!waitsForShow) {
+    enlarge(window, state);
     return;
   }
-  if (state.isMaximized) {
-    window.maximize();
-  }
+  window.once('show', () => {
+    unshownStates.delete(window);
+    enlarge(window, state);
+  });
 }
 
 function createThrottle(wait: number, fn: () => void): Throttle {

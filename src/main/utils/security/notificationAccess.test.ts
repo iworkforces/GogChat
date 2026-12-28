@@ -139,6 +139,14 @@ describe('notificationAccess', () => {
       expect(mockLogInfo).toHaveBeenCalledWith(expect.stringContaining('ensure → skipped-ci'));
     });
 
+    it('returns skipped-ci in a test run, which has nobody to answer the question', () => {
+      vi.stubEnv('TESTING', 'true');
+      try {
+        expect(ensureNotificationPermission()).toBe('skipped-ci');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
     it('returns already-requested when config flag is true and logs', () => {
       mockConfigGet.mockReturnValue(true);
       expect(ensureNotificationPermission()).toBe('already-requested');

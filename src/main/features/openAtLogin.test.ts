@@ -62,13 +62,13 @@ describe('openAtLogin', () => {
 
   it('returns early in development mode', () => {
     mockIsDev = true;
-    openAtLogin({ mainWindow: null });
+    openAtLogin();
     expect(AutoLaunch).not.toHaveBeenCalled();
   });
 
   it('creates AutoLaunch instance when auto-launch is enabled', () => {
     vi.mocked(store.get).mockReturnValue(true);
-    openAtLogin({ mainWindow: null });
+    openAtLogin();
     expect(AutoLaunch).toHaveBeenCalled();
   });
 
@@ -76,19 +76,26 @@ describe('openAtLogin', () => {
     mockSupportsAutoLaunch.mockReturnValue(false);
     vi.mocked(store.get).mockReturnValue(true);
 
-    openAtLogin({ mainWindow: null });
+    openAtLogin();
 
     expect(AutoLaunch).not.toHaveBeenCalled();
   });
 
-  it('hides window when launched with --hidden flag', () => {
-    vi.mocked(app.commandLine.hasSwitch).mockReturnValue(true);
-    const fakeWindow = { hide: vi.fn() };
-    vi.mocked(store.get).mockReturnValue(true);
+  it.each([false, true])(
+    'enables auto-launch and leaves the window to startup (--hidden=%s)',
+    async (hidden) => {
+      vi.mocked(app.commandLine.hasSwitch).mockReturnValue(hidden);
+      vi.mocked(store.get).mockReturnValue(true);
+      const enable = vi.spyOn(autoLaunch(), 'enable');
+      const mainWindow = { hide: vi.fn(), show: vi.fn() };
 
-    openAtLogin({ mainWindow: fakeWindow as { hide: () => void } });
-    expect(fakeWindow.hide).toHaveBeenCalled();
-  });
+      Reflect.apply(openAtLogin, undefined, [{ mainWindow }]);
+
+      await vi.waitFor(() => expect(enable).toHaveBeenCalledTimes(1));
+      expect(mainWindow.hide).not.toHaveBeenCalled();
+      expect(mainWindow.show).not.toHaveBeenCalled();
+    }
+  );
 
   it.each([true, false])(
     'leaves the login item alone while the saved settings cannot be read (default %s)',
@@ -102,7 +109,7 @@ describe('openAtLogin', () => {
       vi.mocked(isSessionOnlyStore).mockReturnValueOnce(true);
       vi.mocked(store.get).mockReturnValue(autoLaunchAtLogin);
 
-      openAtLogin({ mainWindow: null });
+      openAtLogin();
 
       expect(loginItem.isEnabled).not.toHaveBeenCalled();
       expect(loginItem.enable).not.toHaveBeenCalled();

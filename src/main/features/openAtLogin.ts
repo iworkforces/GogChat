@@ -1,5 +1,4 @@
 import AutoLaunch from 'auto-launch';
-import type { BrowserWindow } from 'electron';
 import { app } from 'electron';
 import store, { isSessionOnlyStore } from '../config.js';
 import environment from '../../environment.js';
@@ -23,7 +22,7 @@ const autoLaunch = (): AutoLaunch => {
   return autoLaunchInstance;
 };
 
-export default ({ mainWindow }: { mainWindow?: BrowserWindow | null }): void => {
+export default (): void => {
   if (environment.isDev) return;
   if (!supports.autoLaunch()) return;
 
@@ -35,10 +34,6 @@ export default ({ mainWindow }: { mainWindow?: BrowserWindow | null }): void => 
   if (!store.get('app.autoLaunchAtLogin')) {
     void autoLaunchInstance.disable();
     return;
-  }
-
-  if (app.commandLine.hasSwitch('hidden') && mainWindow) {
-    mainWindow.hide();
   }
 
   void autoLaunchInstance.isEnabled().then((isEnabled) => {

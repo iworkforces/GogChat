@@ -97,6 +97,7 @@ const h = vi.hoisted(() => {
     public loadURL: ReturnType<typeof vi.fn>;
     public destroy: ReturnType<typeof vi.fn>;
     public isVisible: ReturnType<typeof vi.fn>;
+    public isFocused = vi.fn((): boolean => false);
     public removeListener: (event: string, listener: (...a: unknown[]) => void) => MockBW;
 
     constructor(options?: unknown) {
@@ -651,6 +652,31 @@ describe('AccountWindowManager — registry queries', () => {
     expect(m.getMostRecentWindow()).toBe(b);
   });
 
+  it('focusAccount makes its window the Dock-click target before macOS reports the focus', () => {
+    const m = new AccountWindowManager(makeFactory());
+    m.createAccountWindow('https://a/', asAccountIndex(0));
+    const second = m.createAccountWindow('https://b/', asAccountIndex(2));
+    for (const window of h.createdWindows) window.focus.mockImplementation(() => undefined);
+
+    m.focusAccount(asAccountIndex(2));
+    expect(m.getMostRecentWindow()).toBe(second);
+  });
+
+  it('selectAccount picks the window a Dock click brings forward without showing it', () => {
+    const m = new AccountWindowManager(makeFactory());
+    const primary = m.createAccountWindow('https://a/', asAccountIndex(0));
+    m.createAccountWindow('https://b/', asAccountIndex(2));
+    expect(m.getMostRecentWindow()).toBeNull();
+
+    m.selectAccount(asAccountIndex(0));
+    m.selectAccount(asAccountIndex(9));
+
+    expect(m.getMostRecentWindow()).toBe(primary);
+    for (const window of h.createdWindows) {
+      expect(window.show).not.toHaveBeenCalled();
+      expect(window.focus).not.toHaveBeenCalled();
+    }
+  });
   it('re-registering the same window with a new index detaches old listeners', () => {
     const m = new AccountWindowManager();
     const w = new h.MockBW() as unknown as Electron.BrowserWindow;

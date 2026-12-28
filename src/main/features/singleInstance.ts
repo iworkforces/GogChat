@@ -4,6 +4,7 @@ import { getMenuAction } from './menuActionRegistry.js';
 import { extractDeepLinkFromArgv } from '../utils/account/deepLinkUtils.js';
 import type { IAccountWindowManager } from '../../shared/types/window.js';
 import { getMostRecentWindow } from '../utils/account/accountWindowManager.js';
+import { revealHeldWindows } from '../utils/account/startupReveal.js';
 
 const enforceSingleInstance = (): boolean => {
   const gotTheLock = app.requestSingleInstanceLock();
@@ -22,6 +23,7 @@ const restoreFirstInstance = (_context: { accountWindowManager?: IAccountWindowM
     // Use getMostRecentWindow() to get the current window dynamically
     const window = getMostRecentWindow();
     if (window) {
+      revealHeldWindows(window);
       if (window.isMinimized()) {
         window.restore();
       }

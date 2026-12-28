@@ -9,11 +9,15 @@ import { installPermissionHandlers } from './utils/security/permissionHandler.js
 import { installHeaderFix } from './utils/security/cspHeaderHandler.js';
 import { installBenignWarningFilter } from './utils/ipc/benignLogFilter.js';
 import { ensureNotificationPermission } from './utils/security/notificationAccess.js';
-import { createAccountWebPreferences } from './utils/account/accountWebPreferences.js';
+import {
+  createAccountWebPreferences,
+  parseAccountIndexFromPartition,
+} from './utils/account/accountWebPreferences.js';
 
 installBenignWarningFilter();
 
 export default (url: string, partition?: string): BrowserWindow => {
+  const defaults = getWindowDefaults();
   const webPrefs = createAccountWebPreferences(partition !== undefined ? { partition } : {});
   const window = new BrowserWindow({
     webPreferences: webPrefs,
@@ -25,22 +29,20 @@ export default (url: string, partition?: string): BrowserWindow => {
     center: true,
     title: 'GogChat',
     backgroundColor: '#E8EAED',
-    autoHideMenuBar: getWindowDefaults().hideMenuBar,
+    autoHideMenuBar: defaults.hideMenuBar,
   });
 
   // Chromium-level permission handlers (media TCC + non-media allowlist)
   installPermissionHandlers(window);
 
-  window.once('ready-to-show', () => {
-    const defaults = getWindowDefaults();
-    if (!defaults.startHidden) {
-      window.show();
-    }
-    window.webContents.session.setSpellCheckerEnabled(!defaults.disableSpellChecker);
-    // After the window is ready (and preferably shown): first-run dialog + OS probe.
-    // Parent window makes the in-app prompt visible; probe may surface the OS sheet.
-    ensureNotificationPermission({ parentWindow: window });
-  });
+  window.webContents.session.setSpellCheckerEnabled(!defaults.disableSpellChecker);
+
+  if (parseAccountIndexFromPartition(partition) === 0) {
+    // The first-run question is a sheet on this window, so it waits until the window is on screen.
+    window.once('show', () => {
+      ensureNotificationPermission({ parentWindow: window });
+    });
+  }
 
   attachEventLogging(window);
   attachHealthMonitoring(window);

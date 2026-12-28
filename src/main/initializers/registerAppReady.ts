@@ -23,6 +23,13 @@ import {
 import { registerGlobalCleanups } from './registerGlobalCleanups.js';
 import { initializeStore } from '../config.js';
 import { prepareAccountWindows } from '../utils/account/accountWindowPersistenceBridge.js';
+import {
+  areWindowsHeld,
+  finishHiddenStartup,
+  holdWindows,
+  showWindowsBehind,
+} from '../utils/account/startupReveal.js';
+import { getWindowDefaults } from '../utils/platform/windowUtils.js';
 import { createTrackedInterval } from '../utils/lifecycle/resourceCleanup.js';
 import environment from '../../environment.js';
 import { runPhase } from '../utils/lifecycle/featureRunner.js';
@@ -55,7 +62,7 @@ interface AppReadyOptions {
  * Register the app.whenReady() handler with all initialization logic.
  *
  * This is the core app lifecycle handler extracted from index.ts.
- * Phases execute in order: security → critical → store → account windows → ui → deferred.
+ * Phases execute in order: security → critical → store → account windows → reveal → ui → deferred.
  */
 export function registerAppReady(options: AppReadyOptions): void {
   const { windowFactory, setMainWindow, getMainWindow, registerCleanupTask } = options;
@@ -130,6 +137,9 @@ export function registerAppReady(options: AppReadyOptions): void {
       const accountWindowManager = getAccountWindowManager(windowFactory);
       if (!isStartupAdmissionOpen()) return;
       perfMonitor.mark('account-manager-init');
+      if (getWindowDefaults().startHidden || app.commandLine.hasSwitch('hidden')) {
+        holdWindows(accountWindowManager);
+      }
 
       // Preconnect on the network thread before BrowserWindow construction so
       // DNS + TCP + TLS handshake starts in parallel with renderer startup (~50-200 ms on cold).
@@ -200,9 +210,21 @@ export function registerAppReady(options: AppReadyOptions): void {
         }
       }
 
+      // ===== REVEAL =====
+      // Before the UI phase, so that a link that launched the app can take focus afterwards.
+      // No page event decides this: the live Chat page never paints while it is hidden.
+      if (!isStartupAdmissionOpen()) return;
+      if (areWindowsHeld()) {
+        accountWindowManager.selectAccount(asAccountIndex(0));
+      } else {
+        showWindowsBehind(accountWindowManager, mainWindow);
+        accountWindowManager.focusAccount(asAccountIndex(0));
+      }
+
       // ===== UI PHASE =====
       await runPhase('ui', context);
       if (!isStartupAdmissionOpen()) return;
+      finishHiddenStartup();
 
       perfMonitor.mark('features-loaded');
 

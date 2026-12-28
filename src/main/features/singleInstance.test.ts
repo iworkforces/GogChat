@@ -25,6 +25,7 @@ function makeFakeWindow() {
     isDestroyed: () => boolean;
     destroy: () => void;
     show: ReturnType<typeof vi.fn>;
+    showInactive: ReturnType<typeof vi.fn>;
     hide: ReturnType<typeof vi.fn>;
     restore: ReturnType<typeof vi.fn>;
     focus: ReturnType<typeof vi.fn>;
@@ -41,6 +42,7 @@ function makeFakeWindow() {
   };
 
   win.show = vi.fn();
+  win.showInactive = vi.fn();
   win.hide = vi.fn();
   win.restore = vi.fn();
   win.focus = vi.fn();
@@ -172,6 +174,26 @@ describe('singleInstance feature', () => {
       expect(fakeWindow.focus).toHaveBeenCalled();
     });
 
+    it('reveals the held windows of a hidden launch behind the front one', async () => {
+      const { restoreFirstInstance } = await import('./singleInstance.js');
+      const { holdWindows, areWindowsHeld } = await import('../utils/account/startupReveal.js');
+      const secondWindow = makeFakeWindow();
+      holdWindows({ getAllWindows: () => [fakeWindow, secondWindow] } as never);
+
+      restoreFirstInstance({});
+      const secondInstanceHandler = appMock.on.mock.calls.find(
+        (call: unknown[]) => (call[0] as string) === 'second-instance'
+      )?.[1] as (event: unknown, argv: string[]) => void;
+      expect(secondWindow.showInactive).not.toHaveBeenCalled();
+      secondInstanceHandler({}, ['node', 'app']);
+
+      expect(secondWindow.showInactive).toHaveBeenCalledTimes(1);
+      expect(secondWindow.focus).not.toHaveBeenCalled();
+      expect(fakeWindow.showInactive).not.toHaveBeenCalled();
+      expect(fakeWindow.show).toHaveBeenCalledTimes(1);
+      expect(fakeWindow.focus).toHaveBeenCalledTimes(1);
+      expect(areWindowsHeld()).toBe(false);
+    });
     it('restores window if it is minimized', async () => {
       fakeWindow.isMinimized.mockReturnValue(true);
       const { restoreFirstInstance } = await import('./singleInstance.js');

@@ -50,6 +50,7 @@ const h = vi.hoisted(() => {
     public isDestroyed: ReturnType<typeof vi.fn>;
     public close: ReturnType<typeof vi.fn>;
     public destroy: ReturnType<typeof vi.fn>;
+    public session = { setSpellCheckerEnabled: vi.fn() };
 
     constructor() {
       super();
@@ -299,6 +300,7 @@ vi.mock('../platform/windowUtils.js', () => ({
   getWindowDefaults: vi.fn(() => ({
     hideMenuBar: false,
     startHidden: false,
+    disableSpellChecker: false,
   })),
 }));
 
@@ -346,6 +348,8 @@ import {
 import { installPermissionHandlers } from '../security/permissionHandler.js';
 import { installHeaderFix } from '../security/cspHeaderHandler.js';
 import { ensureNotificationPermission } from '../security/notificationAccess.js';
+import { getWindowDefaults } from '../platform/windowUtils.js';
+import { holdWindows, revealHeldWindows } from './startupReveal.js';
 import { startSessionMaintenance, stopSessionMaintenance } from './accountSessionMaintenance.js';
 import {
   attachRoutingProbes,
@@ -493,7 +497,7 @@ describe('AccountViewManager — construction', () => {
     expect(created).not.toHaveBeenCalled();
     const host = lastWindow();
     host.emit('focus');
-    host.emit('ready-to-show');
+    host.emit('show');
     expect(h.activityTracker.recordActivity).not.toHaveBeenCalled();
     expect(ensureNotificationPermission).not.toHaveBeenCalled();
     manager.destroyAll();
@@ -526,22 +530,39 @@ describe('AccountViewManager — createAccountWindow', () => {
     expect(result).toBe(lastWindow());
   });
 
-  it('requests notification permission on host ready-to-show with parentWindow', async () => {
-    const { ensureNotificationPermission } = await import('../security/notificationAccess.js');
-    vi.mocked(ensureNotificationPermission).mockClear();
+  it('asks for notification permission when the host is first shown', () => {
     const m = new AccountViewManager();
     m.createAccountWindow('https://x/', asAccountIndex(0));
-    // Deferred until the host is ready-to-show (same as BrowserWindow path)
-    expect(ensureNotificationPermission).not.toHaveBeenCalled();
+    m.createAccountWindow('https://y/', asAccountIndex(1));
     const host = lastWindow();
-    host.emit('ready-to-show');
+    expect(ensureNotificationPermission).not.toHaveBeenCalled();
+    m.focusAccount(asAccountIndex(0));
     expect(ensureNotificationPermission).toHaveBeenCalledTimes(1);
     expect(ensureNotificationPermission).toHaveBeenCalledWith({ parentWindow: host });
-    m.createAccountWindow('https://y/', asAccountIndex(1));
-    // Host reused — ready-to-show already fired; no second ensure
+    host.hide();
+    m.focusAccount(asAccountIndex(1));
+    expect(host.show).toHaveBeenCalledTimes(2);
     expect(ensureNotificationPermission).toHaveBeenCalledTimes(1);
   });
 
+  it.each([true, false])(
+    'applies the spell-checker preference to every new view (disabled=%s)',
+    (disableSpellChecker) => {
+      vi.mocked(getWindowDefaults).mockReturnValue({
+        hideMenuBar: false,
+        startHidden: false,
+        disableSpellChecker,
+      });
+      const m = new AccountViewManager();
+      m.createAccountWindow('https://x/', asAccountIndex(0));
+      m.createAccountWindow('https://y/', asAccountIndex(2));
+      for (const index of [0, 2]) {
+        expect(viewOf(m, index).webContents.session.setSpellCheckerEnabled.mock.calls).toEqual([
+          [!disableSpellChecker],
+        ]);
+      }
+    }
+  );
   it('attaches a WebContentsView per account to host.contentView', () => {
     const m = new AccountViewManager();
     m.createAccountWindow('https://a/', asAccountIndex(0));
@@ -1372,30 +1393,68 @@ describe('AccountViewManager — host window lifecycle integration', () => {
     expect(view.setBounds).toHaveBeenCalledWith({ x: 0, y: 0, width: 1200, height: 900 });
   });
 
-  it('host "ready-to-show" causes show() when startHidden=false', () => {
+  it('stays hidden while accounts are created and appears when account 0 is focused', () => {
     const m = new AccountViewManager();
     m.createAccountWindow('https://x/', asAccountIndex(0));
+    m.createAccountWindow('https://y/', asAccountIndex(2));
     const host = lastWindow();
-    host.show.mockClear();
-    host.emit('ready-to-show');
-    expect(host.show).toHaveBeenCalled();
+    expect(host.listenerCount('ready-to-show')).toBe(0);
+    expect(host.show).not.toHaveBeenCalled();
+
+    m.focusAccount(asAccountIndex(0));
+
+    expect(host.show).toHaveBeenCalledTimes(1);
+    expect(host.focus).toHaveBeenCalled();
+    expect(m.isAccountVisible(asAccountIndex(0))).toBe(true);
+    expect(m.isAccountVisible(asAccountIndex(2))).toBe(false);
   });
 
-  it('host ready-to-show does not show when startHidden is true', async () => {
-    const { getWindowDefaults } = await import('../platform/windowUtils.js');
-    vi.mocked(getWindowDefaults).mockReturnValueOnce({
-      hideMenuBar: false,
-      startHidden: true,
-    });
+  it('puts account 0 in front of a hidden host without showing or focusing it', () => {
     const m = new AccountViewManager();
     m.createAccountWindow('https://x/', asAccountIndex(0));
+    m.createAccountWindow('https://y/', asAccountIndex(2));
     const host = lastWindow();
-    host.show.mockClear();
-    host.emit('ready-to-show');
+    expect(m.isAccountVisible(asAccountIndex(2))).toBe(true);
+
+    m.selectAccount(asAccountIndex(0));
+    m.selectAccount(asAccountIndex(9));
+
+    expect(m.isAccountVisible(asAccountIndex(0))).toBe(true);
+    expect(m.isAccountVisible(asAccountIndex(2))).toBe(false);
+    expect(m.getAccountIndex(host as unknown as Electron.BrowserWindow)).toBe(0);
+    expect(viewOf(m, 0).lastBounds).toEqual({ x: 0, y: 0, width: 800, height: 600 });
     expect(host.show).not.toHaveBeenCalled();
+    expect(host.focus).not.toHaveBeenCalled();
+    expect(viewOf(m, 0).webContents.focus).not.toHaveBeenCalled();
+  });
+
+  it('restores a saved maximized host at the first show of a hidden launch', async () => {
+    h.mockStore['accountWindows'] = {
+      0: { bounds: { x: 40, y: 50, width: 900, height: 700 }, isMaximized: true },
+    };
+    const m = new AccountViewManager();
+    holdWindows(m);
+    try {
+      m.createAccountWindow('https://x/', asAccountIndex(0));
+      const host = lastWindow();
+      expect(host.bounds).toEqual({ x: 40, y: 50, width: 900, height: 700 });
+      expect(host.maximize).not.toHaveBeenCalled();
+      expect(host.show).not.toHaveBeenCalled();
+      host.emit('move');
+      m.saveAccountWindowState(asAccountIndex(0));
+      await flushAccountWindowsWrites();
+      expect(m.getAccountWindowState(asAccountIndex(0))).toEqual({
+        bounds: { x: 40, y: 50, width: 900, height: 700 },
+        isMaximized: true,
+      });
+
+      m.focusAccount(asAccountIndex(0));
+      expect(host.maximize).toHaveBeenCalledTimes(1);
+    } finally {
+      revealHeldWindows(lastWindow() as unknown as Electron.BrowserWindow);
+    }
   });
 });
-
 // ---------------------------------------------------------------------------
 // Todo 13 — WCV resource-state / throttle transition matrix
 // ---------------------------------------------------------------------------

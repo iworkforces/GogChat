@@ -15,6 +15,7 @@ export class MockBrowserWindow extends EventEmitter {
   private static nextId = 1;
   private static windows: MockBrowserWindow[] = [];
   private visible = true;
+  private focused = false;
   private maximized = false;
   private minimized = false;
   private fullScreen = false;
@@ -76,6 +77,10 @@ export class MockBrowserWindow extends EventEmitter {
     return this.visible;
   }
 
+  isFocused(): boolean {
+    return this.focused;
+  }
+
   isMaximized(): boolean {
     return this.maximized;
   }
@@ -132,6 +137,7 @@ export class MockBrowserWindow extends EventEmitter {
   }
 
   focus(): void {
+    this.focused = true;
     this.emit('focus');
   }
 

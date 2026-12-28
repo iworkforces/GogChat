@@ -338,6 +338,12 @@ export class AccountWindowManager implements IAccountWindowManager {
     return this.registry.getAccountForWebContents(webContentsId);
   }
 
+  selectAccount(accountIndex: AccountIndex): void {
+    if (this.registry.hasAccount(accountIndex)) {
+      this.registry.setMostRecentAccountIndex(accountIndex);
+    }
+  }
+
   /**
    * Show and focus the BrowserWindow for `accountIndex` (hydrate if dehydrated).
    */
@@ -357,6 +363,7 @@ export class AccountWindowManager implements IAccountWindowManager {
     if (window.isMinimized()) {
       window.restore();
     }
+    this.registry.setMostRecentAccountIndex(accountIndex);
     window.show();
     window.focus();
   }
@@ -512,7 +519,7 @@ export class AccountWindowManager implements IAccountWindowManager {
   private registerNewlyCreatedWindow(window: BrowserWindow, accountIndex: AccountIndex): void {
     try {
       this.registerWindow(window, accountIndex);
-      // Saved bounds before ready-to-show. Hydrate does not use this path.
+      // Saved bounds before the first show. Hydrate does not use this path.
       applyAccountWindowState(window, accountIndex);
       retainAccount(accountIndex);
       if (

@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { BrowserWindow } from 'electron';
 import { asType } from '../shared/typeUtils.js';
+import type { IAccountWindowManager } from '../shared/types/window.js';
 
 const mocks = vi.hoisted(() => ({
   getMostRecentWindow: vi.fn((): BrowserWindow | null => null),
@@ -17,6 +18,7 @@ vi.mock('./utils/account/accountWindowManager.js', () => ({
 }));
 
 import { onDockActivate, setDockActivateMainWindowGetter } from './dockActivate.js';
+import { finishHiddenStartup, holdWindows } from './utils/account/startupReveal.js';
 
 function fakeWindow(state: { minimized?: boolean; destroyed?: boolean } = {}): BrowserWindow {
   return asType<BrowserWindow>({
@@ -24,6 +26,7 @@ function fakeWindow(state: { minimized?: boolean; destroyed?: boolean } = {}): B
     isDestroyed: vi.fn(() => state.destroyed === true),
     restore: vi.fn(),
     show: vi.fn(),
+    showInactive: vi.fn(),
     focus: vi.fn(),
   });
 }
@@ -89,5 +92,50 @@ describe('onDockActivate', () => {
     expect(window.show).toHaveBeenCalledOnce();
     expect(window.focus).toHaveBeenCalledOnce();
     expect(window.restore).not.toHaveBeenCalled();
+  });
+
+  describe('hidden launch', () => {
+    const order: string[] = [];
+    const named = (name: string): BrowserWindow => {
+      const window = fakeWindow();
+      vi.mocked(window.show).mockImplementation(() => void order.push(`show:${name}`));
+      vi.mocked(window.showInactive).mockImplementation(() => {
+        order.push(`showInactive:${name}`);
+        // The registry counts every shown window as the most recent one.
+        mocks.getMostRecentWindow.mockReturnValue(window);
+      });
+      vi.mocked(window.focus).mockImplementation(() => void order.push(`focus:${name}`));
+      return window;
+    };
+
+    it('reveals every held window on the first click and brings the front one forward', () => {
+      order.length = 0;
+      const front = named('0');
+      const second = named('2');
+      mocks.getMostRecentWindow.mockReturnValue(front);
+      holdWindows(asType<IAccountWindowManager>({ getAllWindows: () => [front, second] }));
+      finishHiddenStartup();
+
+      onDockActivate();
+      expect(order).toEqual(['showInactive:2', 'show:0', 'focus:0']);
+
+      mocks.getMostRecentWindow.mockReturnValue(front);
+      onDockActivate();
+      expect(order).toEqual(['showInactive:2', 'show:0', 'focus:0', 'show:0', 'focus:0']);
+    });
+
+    it('ignores the activate event macOS sends for the launch itself', () => {
+      order.length = 0;
+      const front = named('0');
+      mocks.getMostRecentWindow.mockReturnValue(front);
+      holdWindows(asType<IAccountWindowManager>({ getAllWindows: () => [front, named('2')] }));
+
+      onDockActivate();
+      expect(order).toEqual([]);
+
+      finishHiddenStartup();
+      onDockActivate();
+      expect(order).toEqual(['showInactive:2', 'show:0', 'focus:0']);
+    });
   });
 });
