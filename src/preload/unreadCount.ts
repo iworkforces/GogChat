@@ -14,7 +14,15 @@
 import { ipcRenderer } from 'electron';
 import { IPC_CHANNELS, SELECTORS } from '../shared/constants.js';
 
+/**
+ * Chat draws the conversation list first and its numbers a moment later. The first count is the
+ * starting point main compares later counts with, so it waits until it has stopped changing.
+ */
+const FIRST_COUNT_SETTLE_MS = 2000;
+
 let previousCount = -1;
+let settlingCount = -1;
+let settleTimer: ReturnType<typeof setTimeout> | null = null;
 let bodyObserver: MutationObserver | null = null;
 let containerObservers: Map<Element, MutationObserver> = new Map();
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -68,16 +76,8 @@ const getMessageCount = (): UnreadSnapshot => {
   };
 };
 
-/**
- * Emit unread count to main process (only if changed)
- */
-const emitCount = () => {
-  const snapshot = getMessageCount();
+const reportCount = (snapshot: UnreadSnapshot) => {
   const { count } = snapshot;
-
-  if (previousCount === count) {
-    return;
-  }
 
   console.info(
     `[UnreadCount] count=${count} previous=${previousCount} containers=${snapshot.containers} matched=${snapshot.matchedBadges} hidden=${document.hidden} visibility=${document.visibilityState}`
@@ -89,6 +89,40 @@ const emitCount = () => {
     window.gogchat.sendUnreadCount(count);
   } else {
     ipcRenderer.send(IPC_CHANNELS.UNREAD_COUNT, count);
+  }
+};
+
+const settleFirstCount = (count: number) => {
+  if (count === settlingCount) {
+    return;
+  }
+  settlingCount = count;
+  if (settleTimer !== null) {
+    clearTimeout(settleTimer);
+  }
+  settleTimer = setTimeout(() => {
+    settleTimer = null;
+    settlingCount = -1;
+    const snapshot = getMessageCount();
+    if (snapshot.containers > 0) {
+      reportCount(snapshot);
+    }
+  }, FIRST_COUNT_SETTLE_MS);
+};
+
+/**
+ * Emit unread count to main process (only if changed). Without the conversation list there is
+ * nothing to count: a zero sent then would make the whole backlog look new once the list appears.
+ */
+const emitCount = () => {
+  const snapshot = getMessageCount();
+  if (snapshot.containers === 0 || snapshot.count === previousCount) {
+    return;
+  }
+  if (previousCount === -1) {
+    settleFirstCount(snapshot.count);
+  } else {
+    reportCount(snapshot);
   }
 };
 
@@ -211,6 +245,10 @@ const cleanup = () => {
   if (debounceTimer !== null) {
     clearTimeout(debounceTimer);
     debounceTimer = null;
+  }
+  if (settleTimer !== null) {
+    clearTimeout(settleTimer);
+    settleTimer = null;
   }
   if (bodyObserver) {
     bodyObserver.disconnect();

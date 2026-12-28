@@ -49,6 +49,7 @@ Account webPreferences attach only `lib/preload/index.js`. Rsbuild still emits e
 - DOM observation uses `MutationObserver`.
 - Clean up on `pagehide`, which fires only when the document goes away. `beforeunload` also fires when the page stays (an e-mail link, a download, a navigation the app cancels), so no preload file listens for it.
 - `disableWebAuthn.ts` must remain the first feature import in `src/preload/index.ts` so `navigator.credentials` is neutralized before Google scripts. Keep that authored order when adding modules.
+- `unreadCount.ts` sends nothing while the page has no `SELECTORS.UNREAD_BADGE_CONTAINER`, and holds the first count until it has stopped changing for two seconds. Main takes that count as the starting point for banners, so an early zero would announce the backlog as new.
 - Keep selectors and timing constants in shared constants where practical.
 
 ## Notification override

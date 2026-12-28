@@ -37,8 +37,15 @@ interface Presentation {
 
 type Operation =
   | {
-      readonly kind: 'create' | 'dehydrate' | 'hydrate' | 'remove' | 'native-close';
+      readonly kind:
+        'create' | 'dehydrate' | 'hydrate' | 'remove' | 'native-close' | 'focus' | 'reload';
       readonly index: AccountIndex;
+    }
+  | {
+      /** Draw Chat's conversation list with this many unread messages; the preload counts them. */
+      readonly kind: 'draw-list';
+      readonly index: AccountIndex;
+      readonly value: number;
     }
   | {
       readonly kind: 'unread' | 'retired-unread';
@@ -66,7 +73,11 @@ async function evaluateMain<Result>(
   );
 }
 
-async function seedUserData(directory: string, backend: AccountBackendKind): Promise<void> {
+async function seedUserData(
+  directory: string,
+  backend: AccountBackendKind,
+  unreadBanners: boolean
+): Promise<void> {
   for (const attempt of [1, 2]) {
     const cwd = `${directory}-a${attempt}`;
     const encryptionKey = createHash('sha256')
@@ -76,7 +87,7 @@ async function seedUserData(directory: string, backend: AccountBackendKind): Pro
     config.set('app.useWebContentsView', backend === 'web-contents-view');
     config.set('app.autoCheckForUpdates', false);
     config.set('app.autoLaunchAtLogin', false);
-    config.set('app.unreadDeltaNotifications', false);
+    config.set('app.unreadDeltaNotifications', unreadBanners);
     config.set('app.notificationPermissionRequested', true);
   }
 }
@@ -188,6 +199,42 @@ async function installProbe(app: LaunchedElectronApp, backend: AccountBackendKin
             manager.createAccountWindow(localUrl, operation.index);
             await waitForBridge(currentSender(operation.index));
             break;
+          case 'focus':
+            manager.focusAccount(operation.index);
+            break;
+          case 'reload': {
+            const sender = currentSender(operation.index);
+            const loaded = once(sender, 'did-finish-load', { signal: AbortSignal.timeout(5000) });
+            sender.reload();
+            await loaded;
+            await waitForBridge(sender);
+            break;
+          }
+          case 'draw-list': {
+            const sender = currentSender(operation.index);
+            const { promise: counted, resolve, reject } = Promise.withResolvers<void>();
+            const receive = (event: IpcMainEvent, count: unknown): void => {
+              if (event.sender === sender && count === operation.value) resolve();
+            };
+            electron.ipcMain.on(channels.UNREAD_COUNT, receive);
+            const signal = AbortSignal.timeout(8000);
+            signal.addEventListener('abort', () =>
+              reject(new Error(`The page did not report ${operation.value} unread messages`))
+            );
+            try {
+              await sender.executeJavaScript(`(() => {
+                document.querySelector('.RuSDjb')?.remove();
+                document.body.insertAdjacentHTML(
+                  'beforeend',
+                  '<div class="RuSDjb"><span class="OK1FOb" aria-label="${operation.value} unread">${operation.value}</span></div>'
+                );
+              })()`);
+              await counted;
+            } finally {
+              electron.ipcMain.removeListener(channels.UNREAD_COUNT, receive);
+            }
+            break;
+          }
           case 'unread':
             await send(currentSender(operation.index), channels.UNREAD_COUNT, operation.value);
             break;
@@ -302,15 +349,31 @@ async function operate(app: LaunchedElectronApp, operation: Operation): Promise<
   return presentation;
 }
 
+/** Bodies of the banners shown so far; nothing reaches Notification Center. */
+async function captureBanners(app: LaunchedElectronApp): Promise<() => Promise<string[]>> {
+  await evaluateMain(app, (api) => {
+    const { Notification }: typeof import('electron') = api.require('electron');
+    const bodies: string[] = [];
+    Reflect.set(globalThis, '__accountBadgeBanners', bodies);
+    Notification.isSupported = () => true;
+    Notification.prototype.show = function () {
+      bodies.push(this.body);
+    };
+  });
+  return () =>
+    evaluateMain(app, () => Reflect.get(globalThis, '__accountBadgeBanners') as string[]);
+}
+
 async function withBackend(
   backend: AccountBackendKind,
-  run: (app: LaunchedElectronApp) => Promise<void>
+  run: (app: LaunchedElectronApp) => Promise<void>,
+  options: { readonly unreadBanners?: boolean } = {}
 ): Promise<void> {
   // Match Electron's canonical userData path when deriving the fixture encryption key.
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'gogchat-account-badges-')));
   let app: LaunchedElectronApp | undefined;
   try {
-    await seedUserData(directory, backend);
+    await seedUserData(directory, backend, options.unreadBanners === true);
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       TESTING: 'true',
@@ -363,10 +426,7 @@ async function withBackend(
 
 for (const backend of ['browser-window', 'web-contents-view'] satisfies AccountBackendKind[]) {
   test.describe(`Native account badges: ${backend}`, () => {
-    test.skip(
-      process.platform !== 'darwin',
-      'Native Dock badge evidence is macOS-only'
-    );
+    test.skip(process.platform !== 'darwin', 'Native Dock badge evidence is macOS-only');
 
     test('keeps aggregate native badges when live renderers interleave counts and favicons', async () => {
       await withBackend(backend, async (app) => {
@@ -427,6 +487,31 @@ for (const backend of ['browser-window', 'web-contents-view'] satisfies AccountB
         expect(destroyed.indices).toEqual([]);
         expect(destroyed.count).toBe(0);
       });
+    });
+
+    test('announces new messages after a reload, but not the backlog', async () => {
+      await withBackend(
+        backend,
+        async (app) => {
+          const first = asAccountIndex(0);
+          const second = asAccountIndex(2);
+          await operate(app, { kind: 'create', index: second });
+          await operate(app, { kind: 'focus', index: first });
+          const banners = await captureBanners(app);
+
+          const launched = await operate(app, { kind: 'draw-list', index: second, value: 7 });
+          expect(launched.count).toBe(8);
+          const reloaded = await operate(app, { kind: 'reload', index: second });
+          expect(reloaded.count).toBe(1);
+          const drawnAgain = await operate(app, { kind: 'draw-list', index: second, value: 7 });
+          expect(drawnAgain.count).toBe(8);
+          expect(await banners()).toEqual([]);
+
+          await operate(app, { kind: 'draw-list', index: second, value: 8 });
+          expect(await banners()).toEqual(['You have 8 unread messages']);
+        },
+        { unreadBanners: true }
+      );
     });
 
     test('rejects an unmapped live renderer and clears native account close', async () => {

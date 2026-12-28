@@ -12,6 +12,7 @@
  *                             downstream call via the inline cache.
  */
 
+import { EventEmitter } from 'node:events';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import type { IpcMainEvent } from 'electron';
 import { asType } from '../../../shared/typeUtils.js';
@@ -135,6 +136,11 @@ function fakeWindow(overrides: { isFocused?: boolean } = {}) {
   } as unknown as Electron.BrowserWindow;
 }
 const liveWebContents = new Map<AccountIndex, Electron.WebContents>();
+function fakeWebContents(id: number): Electron.WebContents {
+  return asType<Electron.WebContents>(
+    Object.assign(new EventEmitter(), { id, isDestroyed: vi.fn(() => false) })
+  );
+}
 function eventForAccount(accountIndex = 0): IpcMainEvent {
   const sender = liveWebContents.get(asAccountIndex(accountIndex));
   if (!sender) throw new Error(`Missing test sender for account ${accountIndex}`);
@@ -146,13 +152,7 @@ async function backfillLiveAccounts(): Promise<void> {
   hooks.clearAccountWebContentsHooksForTests();
   liveWebContents.clear();
   for (const index of [0, 1, 2, 7]) {
-    liveWebContents.set(
-      asAccountIndex(index),
-      asType<Electron.WebContents>({
-        id: index + 1,
-        isDestroyed: vi.fn(() => false),
-      })
-    );
+    liveWebContents.set(asAccountIndex(index), fakeWebContents(index + 1));
   }
   hooks.setAccountWebContentsHooksManager(
     asType<IAccountWindowManager>({
@@ -643,10 +643,7 @@ describe('badgeHelpers (config wiring)', () => {
       const unread = capturedHandler<number>('unreadCount');
       const oldEvent = eventForAccount(2);
       unread(7, oldEvent);
-      const replacement = asType<Electron.WebContents>({
-        id: oldEvent.sender.id,
-        isDestroyed: () => false,
-      });
+      const replacement = fakeWebContents(oldEvent.sender.id);
       liveWebContents.set(asAccountIndex(2), replacement);
       mockResolveAccount.mockReturnValue(asAccountIndex(2));
       hooks.notifyAccountWebContentsCreated({
@@ -674,10 +671,7 @@ describe('badgeHelpers (config wiring)', () => {
       favicon(badge, eventForAccount(2));
       unread(0, eventForAccount(2));
       hooks.notifyAccountRemoved(asAccountIndex(2));
-      liveWebContents.set(
-        asAccountIndex(2),
-        asType<Electron.WebContents>({ id: 103, isDestroyed: () => false })
-      );
+      liveWebContents.set(asAccountIndex(2), fakeWebContents(103));
       hooks.notifyAccountWebContentsCreated({
         accountIndex: asAccountIndex(2),
         webContents: eventForAccount(2).sender,
@@ -699,6 +693,91 @@ describe('badgeHelpers (config wiring)', () => {
       hooks.notifyAccountRemoved(asAccountIndex(0));
 
       expect(mockSetBadgeCount).toHaveBeenLastCalledWith(0);
+    });
+
+    it('takes the first count after a new document as the starting point', async () => {
+      mockConfigGet.mockReturnValue(true);
+      const { setupBadgeHandlers } = await import('./badgeHelpers.js');
+      setupBadgeHandlers(fakeWindow());
+      const unread = capturedHandler<number>('unreadCount');
+      unread(7, eventForAccount());
+      unread(2, eventForAccount(2));
+
+      eventForAccount().sender.emit('did-navigate');
+      expect(mockSetBadgeCount).toHaveBeenLastCalledWith(2);
+      unread(9, eventForAccount());
+
+      expect(mockSetBadgeCount).toHaveBeenLastCalledWith(11);
+      expect(mockShowNativeNotification).not.toHaveBeenCalled();
+      unread(10, eventForAccount());
+      unread(3, eventForAccount(2));
+      expect(mockBuildPayload.mock.calls.map(([payload]) => payload)).toMatchObject([
+        { accountIndex: 0, body: 'You have 10 unread messages' },
+        { accountIndex: 2, body: 'You have 3 unread messages' },
+      ]);
+    });
+
+    it('announces the step from zero to one after a reload', async () => {
+      mockConfigGet.mockReturnValue(true);
+      const { setupBadgeHandlers } = await import('./badgeHelpers.js');
+      setupBadgeHandlers(fakeWindow());
+      const unread = capturedHandler<number>('unreadCount');
+      unread(4, eventForAccount());
+      eventForAccount().sender.emit('did-navigate');
+      unread(0, eventForAccount());
+      expect(mockShowNativeNotification).not.toHaveBeenCalled();
+
+      unread(1, eventForAccount());
+
+      expect(mockShowNativeNotification).toHaveBeenCalledTimes(1);
+    });
+
+    it('drops the count of an account that signs out, but not for a navigation in the page', async () => {
+      const { setupBadgeHandlers } = await import('./badgeHelpers.js');
+      setupBadgeHandlers(fakeWindow());
+      capturedHandler<number>('unreadCount')(6, eventForAccount(2));
+
+      eventForAccount(2).sender.emit('did-navigate-in-page');
+      eventForAccount(2).sender.emit('did-start-navigation');
+      expect(mockSetBadgeCount.mock.calls).toEqual([[6]]);
+
+      eventForAccount(2).sender.emit('did-navigate');
+      expect(mockSetBadgeCount.mock.calls).toEqual([[6], [0]]);
+    });
+
+    it('keeps the count of a parked account until its new page commits', async () => {
+      mockConfigGet.mockReturnValue(true);
+      const hooks = await import('../account/accountWebContentsHooks.js');
+      const { setupBadgeHandlers } = await import('./badgeHelpers.js');
+      setupBadgeHandlers(fakeWindow());
+      const unread = capturedHandler<number>('unreadCount');
+      const parked = eventForAccount(2).sender;
+      unread(5, eventForAccount(2));
+      hooks.notifyAccountWebContentsDestroyed(asAccountIndex(2));
+      parked.emit('did-navigate');
+
+      liveWebContents.set(asAccountIndex(2), fakeWebContents(103));
+      hooks.notifyAccountWebContentsCreated({
+        accountIndex: asAccountIndex(2),
+        webContents: eventForAccount(2).sender,
+        backend: 'browser-window',
+      });
+      expect(mockSetBadgeCount.mock.calls).toEqual([[5]]);
+
+      eventForAccount(2).sender.emit('did-navigate');
+      unread(8, eventForAccount(2));
+      expect(mockSetBadgeCount.mock.calls).toEqual([[5], [0], [8]]);
+      expect(mockShowNativeNotification).not.toHaveBeenCalled();
+    });
+
+    it('stops listening for new documents when the hook is cleaned up', async () => {
+      const { setupBadgeHandlers } = await import('./badgeHelpers.js');
+      const { webContentsCleanup } = setupBadgeHandlers(fakeWindow());
+      expect(eventForAccount().sender.listenerCount('did-navigate')).toBe(1);
+
+      webContentsCleanup();
+
+      expect(eventForAccount().sender.listenerCount('did-navigate')).toBe(0);
     });
 
     it('invalidates captured IPC and hook callbacks when the session is cleaned', async () => {
