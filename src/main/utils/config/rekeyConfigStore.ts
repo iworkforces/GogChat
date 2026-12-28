@@ -4,8 +4,7 @@
  * The new key and the new ciphertext are written beside the live files.
  * A journal names the commit step. Startup calls {@link recoverRekey}
  * before the store opens, so a kill mid-commit cannot leave the new key
- * beside legacy ciphertext. `clearInvalidConfig` would otherwise replace
- * that file with defaults and drop every setting.
+ * beside legacy ciphertext.
  *
  * @module rekeyConfigStore
  */
@@ -56,7 +55,6 @@ function openEncryptedStore(
     name,
     schema,
     encryptionKey,
-    clearInvalidConfig: true,
   });
 }
 

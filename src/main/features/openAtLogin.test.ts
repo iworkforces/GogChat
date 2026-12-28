@@ -32,6 +32,7 @@ vi.mock('../config', () => ({
   default: {
     get: vi.fn().mockReturnValue(false),
   },
+  isSessionOnlyStore: vi.fn(() => false),
 }));
 
 vi.mock('../../environment', () => ({
@@ -46,8 +47,8 @@ vi.mock('../utils/platform/platformDetection.js', () => ({
   },
 }));
 
-import openAtLogin from './openAtLogin';
-import store from '../config';
+import openAtLogin, { autoLaunch } from './openAtLogin';
+import store, { isSessionOnlyStore } from '../config';
 import { app } from 'electron';
 import AutoLaunch from 'auto-launch';
 
@@ -88,4 +89,24 @@ describe('openAtLogin', () => {
     openAtLogin({ mainWindow: fakeWindow as { hide: () => void } });
     expect(fakeWindow.hide).toHaveBeenCalled();
   });
+
+  it.each([true, false])(
+    'leaves the login item alone while the saved settings cannot be read (default %s)',
+    (autoLaunchAtLogin) => {
+      const loginItem = {
+        enable: vi.fn(() => Promise.resolve()),
+        disable: vi.fn(() => Promise.resolve()),
+        isEnabled: vi.fn(() => Promise.resolve(false)),
+      };
+      Object.assign(autoLaunch(), loginItem);
+      vi.mocked(isSessionOnlyStore).mockReturnValueOnce(true);
+      vi.mocked(store.get).mockReturnValue(autoLaunchAtLogin);
+
+      openAtLogin({ mainWindow: null });
+
+      expect(loginItem.isEnabled).not.toHaveBeenCalled();
+      expect(loginItem.enable).not.toHaveBeenCalled();
+      expect(loginItem.disable).not.toHaveBeenCalled();
+    }
+  );
 });

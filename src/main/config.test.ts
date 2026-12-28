@@ -1,574 +1,315 @@
 /**
- * Unit tests for encrypted configuration store
+ * Unit tests for the encrypted settings store.
+ *
+ * The store, its encryption and its files are real, because the point of
+ * most cases is what is left on disk. Only Electron is faked.
  */
 
+import { createHash } from 'node:crypto';
 import type * as NodeFs from 'node:fs';
-import { join } from 'node:path';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { safeStorage } from 'electron';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import Store from 'electron-store';
+import log from 'electron-log';
+import { fakeSafeStorage } from '../../tests/mocks/safeStorage.js';
+import type * as ConfigModule from './config.js';
 
-const fsOps = vi.hoisted(() => {
-  const files = new Map<string, Buffer>();
-  const fakeRoot = '/fake/path/userData';
-  const isFake = (target: unknown): target is string =>
-    typeof target === 'string' && target.startsWith(fakeRoot);
-  const enoent = (target: string): NodeJS.ErrnoException =>
-    Object.assign(new Error(`ENOENT: ${target}`), { code: 'ENOENT' });
+type FileHook = (target: string, destination?: string) => void;
+
+const h = vi.hoisted(() => ({
+  dir: '',
+  keychain: true,
+  beforeRename: null as FileHook | null,
+  beforeWrite: null as FileHook | null,
+}));
+
+vi.mock('electron', async () => {
+  const mocks = await import('../../tests/mocks/safeStorage.js');
   return {
-    files,
-    isFake,
-    failWrites: false,
-    renameSync: vi.fn<(from: unknown, to: unknown) => void>(),
-    rmSync: vi.fn<(target: unknown, options?: unknown) => void>(),
-    passRename: (..._args: unknown[]): void => undefined,
-    passRemove: (..._args: unknown[]): void => undefined,
-    reset(): void {
-      files.clear();
-      this.failWrites = false;
+    app: {
+      getName: () => 'gogchat',
+      getPath: () => h.dir,
+      getAppPath: () => '/fake/app/path',
     },
-    virtualRename(from: unknown, to: unknown): void {
-      if (!isFake(from) || typeof to !== 'string') return;
-      const data = files.get(from);
-      if (data === undefined) throw enoent(from);
-      files.delete(from);
-      files.set(to, data);
-    },
-    virtualRemove(target: unknown): void {
-      if (!isFake(target)) return;
-      files.delete(target);
-    },
+    safeStorage: mocks.fakeSafeStorage(h),
   };
 });
 
-function installDefaultFsOps(): void {
-  fsOps.renameSync.mockImplementation((from: unknown, to: unknown) => {
-    if (fsOps.isFake(from)) {
-      fsOps.virtualRename(from, to);
-      return;
-    }
-    fsOps.passRename(from, to);
-  });
-  fsOps.rmSync.mockImplementation((target: unknown) => {
-    if (fsOps.isFake(target)) {
-      fsOps.virtualRemove(target);
-      return;
-    }
-    fsOps.passRemove(target);
-  });
-}
-
-vi.mock('node:fs', async () => {
-  const actual = await vi.importActual<typeof NodeFs>('node:fs');
-  fsOps.passRename = (...args: unknown[]) => {
-    Reflect.apply(actual.renameSync, actual, args);
-  };
-  fsOps.passRemove = (...args: unknown[]) => {
-    Reflect.apply(actual.rmSync, actual, args);
-  };
-  installDefaultFsOps();
+// electron-store writes through its own copy of node:fs, so these hooks only
+// reach the renames and writes of the app itself.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFs>();
   return {
     ...actual,
-    existsSync: (target: unknown) => {
-      if (fsOps.isFake(target)) return fsOps.files.has(target);
-      return actual.existsSync(target as never);
+    renameSync: (from: string, to: string) => {
+      h.beforeRename?.(from, to);
+      actual.renameSync(from, to);
     },
-    readFileSync: (target: unknown, encoding?: unknown) => {
-      if (fsOps.isFake(target)) {
-        const data = fsOps.files.get(target);
-        if (data === undefined) {
-          throw Object.assign(new Error(`ENOENT: ${String(target)}`), { code: 'ENOENT' });
-        }
-        if (encoding === 'utf8' || encoding === 'utf-8') return data.toString('utf8');
-        return data;
-      }
-      return actual.readFileSync(target as never, encoding as never);
+    writeFileSync: (file: string, ...rest: [string | Buffer]) => {
+      h.beforeWrite?.(file);
+      actual.writeFileSync(file, ...rest);
     },
-    writeFileSync: (target: unknown, data: unknown) => {
-      if (fsOps.isFake(target)) {
-        if (fsOps.failWrites) throw new Error('SafeStorage unavailable');
-        const buffer = Buffer.isBuffer(data) ? data : Buffer.from(String(data));
-        fsOps.files.set(target, buffer);
-        return;
-      }
-      return actual.writeFileSync(target as never, data as never);
-    },
-    renameSync: fsOps.renameSync,
-    rmSync: fsOps.rmSync,
   };
 });
 
-// Mock electron
-vi.mock('electron', () => ({
-  app: {
-    getName: () => 'gogchat',
-    getPath: (name: string) => `/fake/path/${name}`,
-    getAppPath: () => '/fake/app/path',
-  },
-  safeStorage: {
-    isEncryptionAvailable: vi.fn(() => false),
-    encryptString: vi.fn((str: string) => Buffer.from(`encrypted:${str}`)),
-    decryptString: vi.fn((buffer: Buffer) => buffer.toString().replace('encrypted:', '')),
-  },
-}));
-
-// Mock electron-log
 vi.mock('electron-log', () => ({
-  default: {
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  },
+  default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-// Mock packageInfo to avoid file system access
 vi.mock('./utils/platform/packageInfo', () => ({
-  getPackageInfo: vi.fn(() => ({
-    name: 'gogchat',
-    productName: 'GogChat',
-    version: '0.0.0',
-    description: 'GogChat',
-    repository: '',
-    homepage: '',
-    author: '',
-  })),
-  clearPackageInfoCache: vi.fn(),
-  isPackageInfoLoaded: vi.fn(() => true),
+  getPackageInfo: vi.fn(() => ({ version: '0.0.0' })),
 }));
 
-// Mock configCache to return store as-is (no caching in tests)
 vi.mock('./utils/config/configCache', () => ({
-  addCacheLayer: vi.fn((store) => store),
+  addCacheLayer: vi.fn((store: unknown) => store),
   isCachedStore: vi.fn(() => false),
 }));
 
-// Mock encryptionKey module
-vi.mock('./utils/security/encryptionKey', () => ({
-  getOrCreateEncryptionKey: vi.fn(async () => ({
-    key: 'test-encryption-key-hex-string',
-    migrationPending: false,
-  })),
-}));
+const STORED_KEY = 'ab'.repeat(32);
+const SETTINGS = 'config.json';
+const KEY_FILE = 'encryption-key.enc';
 
-// Mock electron-store
-const mockStore = {
-  get: vi.fn(),
-  set: vi.fn(),
-  has: vi.fn(),
-  delete: vi.fn(),
-  clear: vi.fn(),
-  onDidChange: vi.fn(),
-  store: {} as Record<string, unknown>,
-  constructs: 0,
-  failAt: 0,
-  timeline: [] as string[],
-  opened: [] as unknown[],
-};
+const inProfile = (name: string): string => join(h.dir, name);
+const contents = (name: string): Buffer => readFileSync(inProfile(name));
+const encryptKey = (key: string): Buffer => fakeSafeStorage({ keychain: true }).encryptString(key);
+const derivedKey = (): string => createHash('sha256').update(`gogchat-${h.dir}`).digest('hex');
 
-// Mock electron-store constructor - must be a proper constructor function
-class MockStore {
-  get = mockStore.get;
-  set = mockStore.set;
-  has = mockStore.has;
-  delete = mockStore.delete;
-  clear = mockStore.clear;
-  onDidChange = mockStore.onDidChange;
-  store = mockStore.store;
-
-  constructor(options?: { name?: string }) {
-    mockStore.constructs += 1;
-    mockStore.opened.push(options);
-    mockStore.timeline.push(`new:${mockStore.constructs}`);
-    if (mockStore.failAt === mockStore.constructs) {
-      throw new Error('JSON Parse error: Unexpected identifier "O2"');
-    }
-    if (options?.name === 'config.rekey') {
-      fsOps.files.set('/fake/path/userData/config.rekey.json', Buffer.from('{}'));
-    }
-  }
+/** Write settings without the product schema, the way an older version left them. */
+function seedSettings(encryptionKey: string, settings: Record<string, unknown>): void {
+  new Store<Record<string, unknown>>({ cwd: h.dir, encryptionKey }).set(settings);
 }
 
-vi.mock('electron-store', () => ({
-  default: MockStore,
-}));
-
-function configPaths(): {
-  file: string;
-  backup: string;
-  keyFile: string;
-  keyStaged: string;
-  rekey: string;
-  journal: string;
-} {
-  const root = '/fake/path/userData';
-  const file = join(root, 'config.json');
-  return {
-    file,
-    backup: `${file}.bak`,
-    keyFile: join(root, 'encryption-key.enc'),
-    keyStaged: join(root, 'encryption-key.enc.new'),
-    rekey: join(root, 'config.rekey.json'),
-    journal: join(root, 'rekey.step'),
-  };
+function readSettings(encryptionKey: string): Record<string, unknown> {
+  return new Store<Record<string, unknown>>({ cwd: h.dir, encryptionKey }).store;
 }
 
-function seedUserFile(name: string, contents = 'legacy'): void {
-  fsOps.files.set(join('/fake/path/userData', name), Buffer.from(contents));
+function storedKey(): string {
+  return fakeSafeStorage({ keychain: true }).decryptString(contents(KEY_FILE));
 }
 
-function enableSafeStorage(): void {
-  vi.mocked(safeStorage.isEncryptionAvailable).mockReturnValue(true);
+function filesSetAside(): string[] {
+  return readdirSync(h.dir).filter((name) => name.includes('.damaged-'));
 }
 
-function spyConfigFiles(afterRename?: () => void): { restore: () => void } {
-  fsOps.renameSync.mockImplementation((from: unknown, to: unknown) => {
-    mockStore.timeline.push(`rename:${String(from)}>${String(to)}`);
-    afterRename?.();
-    fsOps.virtualRename(from, to);
-  });
-  fsOps.rmSync.mockImplementation((target: unknown) => {
-    if (typeof target === 'string' && fsOps.files.has(target)) {
-      mockStore.timeline.push(`rm:${String(target)}`);
-    }
-    fsOps.virtualRemove(target);
-  });
-  return {
-    restore(): void {
-      installDefaultFsOps();
-    },
-  };
+function logText(): string {
+  return JSON.stringify(
+    [log.info, log.warn, log.error, log.debug].flatMap((method) => vi.mocked(method).mock.calls)
+  );
 }
+
+/** Import config.ts afresh and open the store, like a new launch of the app. */
+async function launch(): Promise<typeof ConfigModule> {
+  vi.resetModules();
+  const config = await import('./config.js');
+  await config.initializeStore();
+  return config;
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.resetModules();
+  h.dir = mkdtempSync(join(tmpdir(), 'gogchat-config-'));
+  h.keychain = true;
+  h.beforeRename = null;
+  h.beforeWrite = null;
+});
+
+afterEach(() => {
+  rmSync(h.dir, { recursive: true, force: true });
+});
 
 describe('Config Store', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    fsOps.reset();
-    installDefaultFsOps();
-    vi.mocked(safeStorage.isEncryptionAvailable).mockReturnValue(false);
-    // Reset mockStore implementation
-    mockStore.get.mockReturnValue(undefined);
-    mockStore.set.mockReturnValue(undefined);
-    mockStore.has.mockReturnValue(false);
-    mockStore.store = {};
-    mockStore.constructs = 0;
-    mockStore.failAt = 0;
-    mockStore.timeline = [];
-    mockStore.opened = [];
-    // Reset the module to clear singleton state
-    vi.resetModules();
-  });
-
   it('should export a store instance', async () => {
-    const { initializeStore, default: config } = await import('./config');
-    await initializeStore();
+    const { default: config } = await launch();
     expect(config).toBeDefined();
   });
 
   it('should be callable with get/set methods', async () => {
-    const { initializeStore, default: config } = await import('./config');
-    await initializeStore();
+    const { default: config } = await launch();
 
-    expect(config.get).toBeDefined();
-    expect(config.set).toBeDefined();
+    config.set('app.startHidden', true);
+    expect(config.get('app.startHidden')).toBe(true);
   });
 
   it('should support window bounds configuration', async () => {
-    const { initializeStore, default: config } = await import('./config');
-    await initializeStore();
+    const { configGet, configSet } = await launch();
 
-    config.get('window.bounds');
-    expect(mockStore.get).toHaveBeenCalledWith('window.bounds');
+    expect(configGet('window.bounds')).toEqual({ x: null, y: null, width: 800, height: 600 });
+    configSet('window.bounds', { x: 1, y: 2, width: 900, height: 700 });
+    expect(configGet('window.bounds')).toEqual({ x: 1, y: 2, width: 900, height: 700 });
   });
 
   it('should support app configuration', async () => {
-    const { initializeStore, default: config } = await import('./config');
-    await initializeStore();
+    const { configGet } = await launch();
 
-    config.get('app.autoCheckForUpdates');
-    expect(mockStore.get).toHaveBeenCalled();
+    expect(configGet('app.autoCheckForUpdates')).toBe(true);
   });
 
   it('should throw error if accessed before initialization', async () => {
-    const { default: config } = await import('./config');
+    const { default: config } = await import('./config.js');
 
     expect(() => config.get('app.autoCheckForUpdates')).toThrow('Store not initialized');
   });
 });
 
 describe('initializeStore', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    fsOps.reset();
-    installDefaultFsOps();
-    vi.mocked(safeStorage.isEncryptionAvailable).mockReturnValue(false);
-    mockStore.get.mockReturnValue(undefined);
-    mockStore.set.mockReturnValue(undefined);
-    mockStore.has.mockReturnValue(false);
-    mockStore.store = {};
-    mockStore.constructs = 0;
-    mockStore.failAt = 0;
-    mockStore.timeline = [];
-    mockStore.opened = [];
-    vi.resetModules();
-  });
-
   it('should return the same store instance on subsequent calls (singleton)', async () => {
-    const { initializeStore } = await import('./config');
+    const { initializeStore } = await import('./config.js');
     const store1 = await initializeStore();
     const store2 = await initializeStore();
     expect(store1).toBe(store2);
   });
 
-  it('should call getOrCreateEncryptionKey', async () => {
-    const { initializeStore } = await import('./config');
-    const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-    await initializeStore();
-    expect(getOrCreateEncryptionKey).toHaveBeenCalledOnce();
+  it('creates an encrypted pair on a fresh install and reuses it later', async () => {
+    const first = await launch();
+    first.configSet('app.startHidden', true);
+    const key = storedKey();
+
+    const second = await launch();
+
+    expect(second.configGet('app.startHidden')).toBe(true);
+    expect(second.isSessionOnlyStore()).toBe(false);
+    expect(storedKey()).toBe(key);
+    expect(readdirSync(h.dir).sort()).toEqual([SETTINGS, KEY_FILE]);
+    expect(contents(SETTINGS).toString()).not.toContain('startHidden');
   });
 
-  it('should perform migration when getOrCreateEncryptionKey signals migrationPending', async () => {
-    const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-    vi.mocked(getOrCreateEncryptionKey).mockResolvedValue({
-      key: 'test-encryption-key-hex-string',
-      migrationPending: true,
-    });
-    enableSafeStorage();
-    mockStore.store = { app: { autoCheckForUpdates: true } };
-    seedUserFile('config.json');
+  it('should migrate settings under the derived key when there is no key file', async () => {
+    seedSettings(derivedKey(), { app: { autoCheckForUpdates: false } });
 
-    const { initializeStore } = await import('./config');
-    await initializeStore();
+    const { configGet } = await launch();
 
-    expect(mockStore.set).toHaveBeenCalledWith('app', { autoCheckForUpdates: true });
-    expect(fsOps.files.has(configPaths().keyFile)).toBe(true);
+    expect(configGet('app.autoCheckForUpdates')).toBe(false);
+    expect(storedKey()).not.toBe(derivedKey());
+    expect(readSettings(storedKey())['app']).toEqual(
+      expect.objectContaining({ autoCheckForUpdates: false })
+    );
+    expect(readdirSync(h.dir).sort()).toEqual([SETTINGS, KEY_FILE]);
+    expect(log.info).toHaveBeenCalledWith(
+      '[Config] Starting migration from legacy to SafeStorage encryption'
+    );
+    expect(log.info).toHaveBeenCalledWith('[Config] Migration to SafeStorage encryption complete');
   });
 
   it('continues with the legacy store when SafeStorage is unavailable', async () => {
-    const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-    vi.mocked(getOrCreateEncryptionKey).mockResolvedValue({
-      key: 'test-encryption-key-hex-string',
-      migrationPending: true,
-    });
-    seedUserFile('config.json', 'legacy');
+    h.keychain = false;
+    seedSettings(derivedKey(), { app: { startHidden: true } });
 
-    const { initializeStore } = await import('./config');
-    const store = await initializeStore();
+    const { configGet, isSessionOnlyStore } = await launch();
 
-    expect(store).toBeDefined();
-    expect(mockStore.constructs).toBe(1);
-    expect(fsOps.files.get(configPaths().file)?.toString()).toBe('legacy');
-    expect(fsOps.files.has(configPaths().keyFile)).toBe(false);
-    expect(mockStore.set).not.toHaveBeenCalledWith('app', expect.anything());
+    expect(configGet('app.startHidden')).toBe(true);
+    expect(isSessionOnlyStore()).toBe(false);
+    expect(readSettings(derivedKey())['app']).toEqual(
+      expect.objectContaining({ startHidden: true })
+    );
+    expect(existsSync(inProfile(KEY_FILE))).toBe(false);
+  });
+
+  it('saves settings under the derived key on a fresh install without a Keychain', async () => {
+    h.keychain = false;
+    const first = await launch();
+    first.configSet('app.startHidden', true);
+
+    const second = await launch();
+
+    expect(second.configGet('app.startHidden')).toBe(true);
+    expect(second.isSessionOnlyStore()).toBe(false);
+    expect(existsSync(inProfile(KEY_FILE))).toBe(false);
   });
 
   it('should handle migration error gracefully and continue with legacy key', async () => {
-    const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-    const log = (await import('electron-log')).default;
-    vi.mocked(getOrCreateEncryptionKey).mockResolvedValue({
-      key: 'test-encryption-key-hex-string',
-      migrationPending: true,
-    });
-    enableSafeStorage();
-    fsOps.failWrites = true;
-    seedUserFile('config.json', 'legacy');
+    seedSettings(derivedKey(), { app: { startHidden: true } });
+    h.beforeWrite = () => {
+      throw new Error('disk full');
+    };
 
-    const { initializeStore } = await import('./config');
-    const store = await initializeStore();
+    const { configGet, configSet } = await launch();
+    configSet('app.hideMenuBar', true);
 
-    expect(store).toBeDefined();
-    expect(mockStore.constructs).toBe(1);
-    expect(fsOps.files.get(configPaths().file)?.toString()).toBe('legacy');
+    expect(configGet('app.startHidden')).toBe(true);
+    expect(readSettings(derivedKey())['app']).toEqual(
+      expect.objectContaining({ startHidden: true, hideMenuBar: true })
+    );
+    expect(existsSync(inProfile(KEY_FILE))).toBe(false);
     expect(log.error).toHaveBeenCalledWith(
       '[Config] Migration failed, continuing with legacy key:',
-      expect.objectContaining({ message: 'SafeStorage unavailable' })
+      expect.objectContaining({ message: 'disk full' })
     );
-  });
-
-  it('should skip migration when migrationPending is false', async () => {
-    const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-    vi.mocked(getOrCreateEncryptionKey).mockResolvedValue({
-      key: 'test-encryption-key-hex-string',
-      migrationPending: false,
-    });
-
-    const { initializeStore } = await import('./config');
-    await initializeStore();
-
-    expect(mockStore.constructs).toBe(1);
-    expect(fsOps.files.has(configPaths().keyFile)).toBe(false);
   });
 
   it('should migrate all data entries from old store to new store', async () => {
-    const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-    vi.mocked(getOrCreateEncryptionKey).mockResolvedValue({
-      key: 'test-encryption-key-hex-string',
-      migrationPending: true,
-    });
-    enableSafeStorage();
-    seedUserFile('config.json');
-    mockStore.store = {
+    seedSettings(derivedKey(), {
       window: { bounds: { x: 10, y: 20, width: 1024, height: 768 }, isMaximized: true },
       app: { autoCheckForUpdates: false },
-      _meta: { cacheVersion: '1.0.0', lastAppVersion: '0.0.1', lastUpdated: 100 },
-    };
+      _meta: { cacheVersion: '1.0.0', lastAppVersion: '0.0.0', lastUpdated: 100 },
+      accountWindows: { 1: { isMaximized: true } },
+    });
 
-    const { initializeStore } = await import('./config');
-    await initializeStore();
+    await launch();
 
-    // All keys from old store should be set on new store
-    expect(mockStore.set).toHaveBeenCalledWith(
-      'window',
-      expect.objectContaining({ isMaximized: true })
-    );
-    expect(mockStore.set).toHaveBeenCalledWith(
-      'app',
-      expect.objectContaining({ autoCheckForUpdates: false })
-    );
-    expect(mockStore.set).toHaveBeenCalledWith(
-      '_meta',
-      expect.objectContaining({ cacheVersion: '1.0.0' })
-    );
+    expect(readSettings(storedKey())).toMatchObject({
+      window: { bounds: { x: 10, y: 20, width: 1024, height: 768 }, isMaximized: true },
+      app: { autoCheckForUpdates: false },
+      _meta: { cacheVersion: '1.0.0', lastAppVersion: '0.0.0', lastUpdated: 100 },
+      accountWindows: { 1: { isMaximized: true } },
+    });
   });
 
   it('writes the new ciphertext before it replaces the legacy file', async () => {
-    const fsSpies = spyConfigFiles();
-    try {
-      const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-      const log = (await import('electron-log')).default;
-      vi.mocked(getOrCreateEncryptionKey).mockResolvedValue({
-        key: 'test-encryption-key-hex-string',
-        migrationPending: true,
-      });
-      enableSafeStorage();
-      seedUserFile('config.json', 'legacy');
-      mockStore.store = {
-        app: { autoCheckForUpdates: true },
-        __internal__: { migrations: { version: '0.0.0' } },
-      };
+    seedSettings(derivedKey(), { app: { startHidden: true } });
+    const renames: string[] = [];
+    h.beforeRename = (from, to) => {
+      expect(existsSync(inProfile('config.rekey.json')) || renames.length > 1).toBe(true);
+      renames.push(`${basename(from)} > ${basename(to ?? '')}`);
+    };
 
-      const { initializeStore } = await import('./config');
-      await initializeStore();
+    await launch();
 
-      const { file, backup, keyFile, keyStaged, rekey, journal } = configPaths();
-      expect(mockStore.timeline).toEqual([
-        'new:1',
-        'new:2',
-        `rename:${file}>${backup}`,
-        `rename:${rekey}>${file}`,
-        `rename:${keyStaged}>${keyFile}`,
-        `rm:${backup}`,
-        `rm:${journal}`,
-        'new:3',
-      ]);
-      const opened = mockStore.opened[1] as { encryptionKey?: string; name?: string };
-      expect(opened.name).toBe('config.rekey');
-      expect(opened.encryptionKey).toMatch(/^[0-9a-f]{64}$/);
-      expect(mockStore.opened[1]).toMatchObject({ clearInvalidConfig: true });
-      expect(mockStore.opened[2]).toMatchObject({
-        cwd: '/fake/path/userData',
-        name: 'config',
-        encryptionKey: opened.encryptionKey,
-        clearInvalidConfig: true,
-      });
-      expect(safeStorage.encryptString).toHaveBeenCalledWith(opened.encryptionKey);
-      expect(fsOps.files.has(file)).toBe(true);
-      expect(fsOps.files.has(keyFile)).toBe(true);
-      expect(fsOps.files.has(backup)).toBe(false);
-      expect(fsOps.files.has(journal)).toBe(false);
-      expect(fsOps.files.has(keyStaged)).toBe(false);
-      expect(mockStore.set).toHaveBeenCalledWith('app', { autoCheckForUpdates: true });
-      expect(mockStore.set).not.toHaveBeenCalledWith('__internal__', expect.anything());
-      expect(log.info).toHaveBeenCalledWith(
-        '[Config] Starting migration from legacy to SafeStorage encryption'
-      );
-      expect(log.info).toHaveBeenCalledWith(
-        '[Config] Migration to SafeStorage encryption complete'
-      );
-    } finally {
-      fsSpies.restore();
-    }
-  });
-
-  it('leaves the legacy file in place when a key file already exists', async () => {
-    const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-    vi.mocked(getOrCreateEncryptionKey).mockResolvedValue({
-      key: 'test-encryption-key-hex-string',
-      migrationPending: true,
-    });
-    enableSafeStorage();
-    seedUserFile('config.json', 'legacy');
-    seedUserFile('encryption-key.enc', 'existing-key');
-
-    const { initializeStore } = await import('./config');
-    const store = await initializeStore();
-
-    const { file, backup, keyFile } = configPaths();
-    expect(store).toBeDefined();
-    expect(mockStore.constructs).toBe(1);
-    expect(fsOps.files.get(file)?.toString()).toBe('legacy');
-    expect(fsOps.files.has(backup)).toBe(false);
-    expect(fsOps.files.get(keyFile)?.toString()).toBe('existing-key');
-    expect(mockStore.set).not.toHaveBeenCalledWith('app', expect.anything());
+    expect(renames).toEqual([
+      'config.json > config.json.bak',
+      'config.rekey.json > config.json',
+      'encryption-key.enc.new > encryption-key.enc',
+    ]);
   });
 
   it('drops the staged key when the rekeyed store cannot open', async () => {
-    const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-    const log = (await import('electron-log')).default;
-    vi.mocked(getOrCreateEncryptionKey).mockResolvedValue({
-      key: 'test-encryption-key-hex-string',
-      migrationPending: true,
-    });
-    enableSafeStorage();
-    seedUserFile('config.json', 'legacy');
-    mockStore.failAt = 2;
+    seedSettings(derivedKey(), { app: { startHidden: true } });
+    h.beforeWrite = (file) => {
+      // The staged settings then hold something the new key does not open.
+      if (basename(file) === 'encryption-key.enc.new') {
+        writeFileSync(inProfile('config.rekey.json'), 'not settings');
+      }
+    };
 
-    const { initializeStore } = await import('./config');
-    const store = await initializeStore();
+    const { configGet } = await launch();
 
-    const { file, backup, keyFile, keyStaged } = configPaths();
-    expect(store).toBeDefined();
-    expect(mockStore.constructs).toBe(2);
-    expect(fsOps.files.get(file)?.toString()).toBe('legacy');
-    expect(fsOps.files.has(backup)).toBe(false);
-    expect(fsOps.files.has(keyFile)).toBe(false);
-    expect(fsOps.files.has(keyStaged)).toBe(false);
+    expect(configGet('app.startHidden')).toBe(true);
+    expect(readdirSync(h.dir)).toEqual([SETTINGS]);
     expect(log.error).toHaveBeenCalledWith(
       '[Config] Migration failed, continuing with legacy key:',
-      expect.objectContaining({ message: 'JSON Parse error: Unexpected identifier "O2"' })
+      expect.any(SyntaxError)
     );
   });
 
-  it('still imports data when the legacy config file is already absent', async () => {
-    const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-    vi.mocked(getOrCreateEncryptionKey).mockResolvedValue({
-      key: 'test-encryption-key-hex-string',
-      migrationPending: true,
-    });
-    enableSafeStorage();
-    mockStore.store = { app: { autoCheckForUpdates: true } };
-
-    const { initializeStore } = await import('./config');
-    await initializeStore();
-
-    const { file, keyFile } = configPaths();
-    expect(mockStore.constructs).toBe(3);
-    expect(mockStore.set).toHaveBeenCalledWith('app', { autoCheckForUpdates: true });
-    expect(fsOps.files.has(file)).toBe(true);
-    expect(fsOps.files.has(keyFile)).toBe(true);
-  });
-
   it('restores a crashed rekey before the store opens', async () => {
-    const { file, backup, keyFile } = configPaths();
-    fsOps.files.set(backup, Buffer.from('legacy'));
-    fsOps.files.set(keyFile, Buffer.from('new-key'));
+    seedSettings(derivedKey(), { app: { startHidden: true } });
+    writeFileSync(inProfile('config.json.bak'), contents(SETTINGS));
+    rmSync(inProfile(SETTINGS));
 
-    const { initializeStore } = await import('./config');
-    await initializeStore();
+    const { configGet } = await launch();
 
-    expect(fsOps.files.get(file)?.toString()).toBe('legacy');
-    expect(fsOps.files.has(backup)).toBe(false);
-    expect(fsOps.files.has(keyFile)).toBe(false);
-    expect(mockStore.constructs).toBe(1);
+    expect(configGet('app.startHidden')).toBe(true);
+    expect(readdirSync(h.dir).sort()).toEqual([SETTINGS, KEY_FILE]);
   });
 
   it.each([
@@ -577,208 +318,305 @@ describe('initializeStore', () => {
     ['a string', 'boom'],
     ['null', null],
   ])('aborts migration when moving the legacy config fails with %s', async (_label, thrown) => {
-    const fsSpies = spyConfigFiles(() => {
+    seedSettings(derivedKey(), { app: { startHidden: true } });
+    h.beforeRename = () => {
       throw thrown;
-    });
-    try {
-      const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-      const log = (await import('electron-log')).default;
-      vi.mocked(getOrCreateEncryptionKey).mockResolvedValue({
-        key: 'test-encryption-key-hex-string',
-        migrationPending: true,
-      });
-      enableSafeStorage();
-      seedUserFile('config.json', 'legacy');
+    };
 
-      const { initializeStore } = await import('./config');
-      const store = await initializeStore();
+    const { configGet } = await launch();
 
-      const { file, keyFile, keyStaged } = configPaths();
-      expect(store).toBeDefined();
-      expect(mockStore.constructs).toBe(2);
-      expect(fsOps.files.get(file)?.toString()).toBe('legacy');
-      expect(fsOps.files.has(keyFile)).toBe(false);
-      expect(fsOps.files.has(keyStaged)).toBe(false);
-      expect(log.error).toHaveBeenCalledWith(
-        '[Config] Migration failed, continuing with legacy key:',
-        thrown
-      );
-    } finally {
-      fsSpies.restore();
-    }
+    expect(configGet('app.startHidden')).toBe(true);
+    expect(readdirSync(h.dir)).toEqual([SETTINGS]);
+    expect(log.error).toHaveBeenCalledWith(
+      '[Config] Migration failed, continuing with legacy key:',
+      thrown
+    );
   });
 
   it('logs a failed restore and drops the staged key', async () => {
-    let renames = 0;
+    seedSettings(derivedKey(), { app: { startHidden: true } });
     const moveError = Object.assign(new Error('move failed'), { code: 'EIO' });
     const restoreError = Object.assign(new Error('restore failed'), { code: 'EIO' });
-    const fsSpies = spyConfigFiles(() => {
-      renames += 1;
-      if (renames === 2) throw moveError;
-      if (renames === 3) throw restoreError;
-    });
-    try {
-      const { getOrCreateEncryptionKey } = await import('./utils/security/encryptionKey');
-      const log = (await import('electron-log')).default;
-      vi.mocked(getOrCreateEncryptionKey).mockResolvedValue({
-        key: 'test-encryption-key-hex-string',
-        migrationPending: true,
-      });
-      enableSafeStorage();
-      seedUserFile('config.json', 'legacy');
+    h.beforeRename = (from) => {
+      if (basename(from) === 'config.rekey.json') throw moveError;
+      if (basename(from) === 'config.json.bak') throw restoreError;
+    };
 
-      const { initializeStore } = await import('./config');
-      const store = await initializeStore();
+    await launch();
 
-      const { backup, keyFile, keyStaged } = configPaths();
-      expect(store).toBeDefined();
-      expect(fsOps.files.has(backup)).toBe(true);
-      expect(fsOps.files.has(keyFile)).toBe(false);
-      expect(fsOps.files.has(keyStaged)).toBe(false);
-      expect(log.error).toHaveBeenCalledWith(
-        '[Config] Failed to restore legacy config:',
-        expect.objectContaining({ message: 'restore failed' })
-      );
-      expect(log.error).toHaveBeenCalledWith(
-        '[Config] Migration failed, continuing with legacy key:',
-        moveError
-      );
-    } finally {
-      fsSpies.restore();
+    expect(existsSync(inProfile('config.json.bak'))).toBe(true);
+    expect(existsSync(inProfile(KEY_FILE))).toBe(false);
+    expect(existsSync(inProfile('encryption-key.enc.new'))).toBe(false);
+    expect(log.error).toHaveBeenCalledWith(
+      '[Config] Failed to restore legacy config:',
+      expect.objectContaining({ message: 'restore failed' })
+    );
+    expect(log.error).toHaveBeenCalledWith(
+      '[Config] Migration failed, continuing with legacy key:',
+      moveError
+    );
+  });
+});
+
+describe('settings that cannot be read right now', () => {
+  function seedPair(): { settings: Buffer; key: Buffer } {
+    seedSettings(STORED_KEY, { app: { startHidden: true, accountLabels: { 0: 'Payroll' } } });
+    writeFileSync(inProfile(KEY_FILE), encryptKey(STORED_KEY));
+    return { settings: contents(SETTINGS), key: contents(KEY_FILE) };
+  }
+
+  it.each([
+    [
+      'the Keychain is denied',
+      (): void => void (h.keychain = false),
+      (): void => void (h.keychain = true),
+      'Keychain is unavailable',
+    ],
+    [
+      'the key file cannot be read',
+      (): void => chmodSync(inProfile(KEY_FILE), 0o000),
+      (): void => chmodSync(inProfile(KEY_FILE), 0o600),
+      'EACCES',
+    ],
+    [
+      'the settings file cannot be read',
+      (): void => chmodSync(inProfile(SETTINGS), 0o000),
+      (): void => chmodSync(inProfile(SETTINGS), 0o600),
+      'EACCES',
+    ],
+  ])(
+    'uses defaults for one session when %s, and the saved settings on the next launch',
+    async (_label, block, unblock, reason) => {
+      const saved = seedPair();
+      block();
+
+      const denied = await launch();
+
+      expect(denied.isSessionOnlyStore()).toBe(true);
+      expect(denied.configGet('app.startHidden')).toBe(false);
+      denied.configSet('app.hideMenuBar', true);
+      expect(denied.configGet('app.hideMenuBar')).toBe(true);
+      expect(() => denied.configSet('app.hideMenuBar', 'yes' as never)).toThrow('schema');
+      const sessionFile = denied.getStore().path;
+      expect(dirname(sessionFile)).not.toBe(h.dir);
+      expect(readdirSync(h.dir).sort()).toEqual([SETTINGS, KEY_FILE]);
+      expect(logText()).toContain(reason);
+
+      unblock();
+      expect(contents(SETTINGS)).toEqual(saved.settings);
+      expect(contents(KEY_FILE)).toEqual(saved.key);
+
+      const allowed = await launch();
+
+      expect(allowed.isSessionOnlyStore()).toBe(false);
+      expect(allowed.configGet('app.startHidden')).toBe(true);
+      expect(allowed.configGet('app.hideMenuBar')).toBe(false);
+      rmSync(dirname(sessionFile), { recursive: true });
     }
+  );
+
+  it('creates no settings beside a key file it cannot decrypt', async () => {
+    h.keychain = false;
+    writeFileSync(inProfile(KEY_FILE), encryptKey(STORED_KEY));
+
+    const { getStore, isSessionOnlyStore } = await launch();
+
+    expect(isSessionOnlyStore()).toBe(true);
+    expect(readdirSync(h.dir)).toEqual([KEY_FILE]);
+    rmSync(dirname(getStore().path), { recursive: true });
+  });
+
+  it('keeps settings that no key opens while the Keychain is denied', async () => {
+    h.keychain = false;
+    seedSettings(STORED_KEY, { app: { startHidden: true } });
+    const saved = contents(SETTINGS);
+
+    const { getStore, isSessionOnlyStore } = await launch();
+
+    expect(isSessionOnlyStore()).toBe(true);
+    expect(contents(SETTINGS)).toEqual(saved);
+    expect(readdirSync(h.dir)).toEqual([SETTINGS]);
+    rmSync(dirname(getStore().path), { recursive: true });
+  });
+
+  it('logs neither keys nor setting values', async () => {
+    seedPair();
+    h.keychain = false;
+    rmSync(dirname((await launch()).getStore().path), { recursive: true });
+    h.keychain = true;
+    await launch();
+    writeFileSync(inProfile(KEY_FILE), encryptKey('0123'));
+    await launch();
+
+    expect(logText()).not.toContain(STORED_KEY);
+    expect(logText()).not.toContain(derivedKey());
+    expect(logText()).not.toContain('0123');
+    expect(logText()).not.toContain('Payroll');
+  });
+});
+
+describe('damaged settings or key', () => {
+  it.each([
+    ['is empty', (): Buffer => Buffer.alloc(0)],
+    ['cannot be decrypted', (): Buffer => Buffer.from('damaged')],
+    ['does not hold 64 hexadecimal characters', (): Buffer => encryptKey('not a key')],
+  ])('starts over with a new pair when the key file %s', async (_label, damage) => {
+    seedSettings(STORED_KEY, { app: { startHidden: true } });
+    writeFileSync(inProfile(KEY_FILE), damage());
+    const settings = contents(SETTINGS);
+
+    const first = await launch();
+
+    expect(first.isSessionOnlyStore()).toBe(false);
+    expect(first.configGet('app.startHidden')).toBe(false);
+    const aside = filesSetAside();
+    expect(aside).toHaveLength(2);
+    for (const name of aside) expect(logText()).toContain(name);
+    const [asideSettings, asideKey] = [...aside].sort();
+    expect(contents(asideSettings ?? '')).toEqual(settings);
+    expect(contents(asideKey ?? '')).toEqual(damage());
+
+    first.configSet('app.hideMenuBar', true);
+    const second = await launch();
+
+    expect(second.configGet('app.hideMenuBar')).toBe(true);
+    expect(filesSetAside()).toEqual(aside);
+  });
+
+  it('sets a damaged key aside when there are no settings', async () => {
+    writeFileSync(inProfile(KEY_FILE), 'damaged');
+
+    const { configSet } = await launch();
+    configSet('app.startHidden', true);
+
+    expect(filesSetAside()).toHaveLength(1);
+    expect((await launch()).configGet('app.startHidden')).toBe(true);
+  });
+
+  it('opens settings under the derived key beside a damaged key file', async () => {
+    seedSettings(derivedKey(), { app: { startHidden: true } });
+    writeFileSync(inProfile(KEY_FILE), 'damaged');
+
+    expect((await launch()).configGet('app.startHidden')).toBe(true);
+    expect(filesSetAside()).toEqual([expect.stringMatching(/^encryption-key\.enc\.damaged-\d+$/)]);
+
+    expect((await launch()).configGet('app.startHidden')).toBe(true);
+    expect(readSettings(storedKey())['app']).toEqual(
+      expect.objectContaining({ startHidden: true })
+    );
+  });
+
+  it('still opens those settings when the damaged key cannot be moved', async () => {
+    seedSettings(derivedKey(), { app: { startHidden: true } });
+    writeFileSync(inProfile(KEY_FILE), 'damaged');
+    h.beforeRename = () => {
+      throw Object.assign(new Error('read-only'), { code: 'EROFS' });
+    };
+
+    const { configGet, isSessionOnlyStore } = await launch();
+
+    expect(configGet('app.startHidden')).toBe(true);
+    expect(isSessionOnlyStore()).toBe(false);
+    expect(logText()).toContain('EROFS');
+  });
+
+  it.each([
+    ['is not a settings file', (): void => writeFileSync(inProfile(SETTINGS), 'damaged')],
+    ['is empty', (): void => writeFileSync(inProfile(SETTINGS), '')],
+    [
+      'was cut short',
+      (): void => writeFileSync(inProfile(SETTINGS), contents(SETTINGS).subarray(0, 40)),
+    ],
+    ['does not match the schema', (): void => seedSettings(STORED_KEY, { window: 'wide' })],
+  ])('replaces only the settings file when it %s', async (_label, damage) => {
+    seedSettings(STORED_KEY, { app: { startHidden: true } });
+    writeFileSync(inProfile(KEY_FILE), encryptKey(STORED_KEY));
+    damage();
+    const settings = contents(SETTINGS);
+    const key = contents(KEY_FILE);
+
+    const { configGet, configSet, isSessionOnlyStore } = await launch();
+    configSet('app.hideMenuBar', true);
+
+    expect(isSessionOnlyStore()).toBe(false);
+    expect(configGet('app.startHidden')).toBe(false);
+    expect(contents(KEY_FILE)).toEqual(key);
+    expect(readSettings(STORED_KEY)['app']).toEqual(expect.objectContaining({ hideMenuBar: true }));
+    const [aside, ...rest] = filesSetAside();
+    expect(rest).toEqual([]);
+    expect(aside).toMatch(/^config\.json\.damaged-\d+$/);
+    expect(contents(aside ?? '')).toEqual(settings);
+    expect(logText()).toContain(aside);
+  });
+
+  it('replaces settings that no key opens when there is no key file', async () => {
+    seedSettings(STORED_KEY, { app: { startHidden: true } });
+
+    const { configGet } = await launch();
+
+    expect(configGet('app.startHidden')).toBe(false);
+    expect(filesSetAside()).toEqual([expect.stringMatching(/^config\.json\.damaged-\d+$/)]);
+    expect(readSettings(storedKey())['app']).toBeDefined();
+  });
+
+  it('leaves the legacy file in place when a key file already exists', async () => {
+    seedSettings(derivedKey(), { app: { startHidden: true } });
+    writeFileSync(inProfile(KEY_FILE), encryptKey(STORED_KEY));
+    const key = contents(KEY_FILE);
+
+    const { configGet, isSessionOnlyStore } = await launch();
+
+    expect(configGet('app.startHidden')).toBe(true);
+    expect(isSessionOnlyStore()).toBe(false);
+    expect(contents(KEY_FILE)).toEqual(key);
+    expect(readSettings(derivedKey())['app']).toEqual(
+      expect.objectContaining({ startHidden: true })
+    );
+    expect(filesSetAside()).toEqual([]);
   });
 });
 
 describe('validateAndUpdateCacheVersion', () => {
-  beforeEach(async () => {
-    vi.clearAllMocks();
-    mockStore.get.mockReturnValue(undefined);
-    mockStore.set.mockReturnValue(undefined);
-    mockStore.has.mockReturnValue(false);
-    mockStore.store = {};
-    mockStore.constructs = 0;
-    mockStore.failAt = 0;
-    mockStore.timeline = [];
-    mockStore.opened = [];
-    fsOps.reset();
-    installDefaultFsOps();
-    vi.mocked(safeStorage.isEncryptionAvailable).mockReturnValue(false);
-    // Reset isCachedStore mock to default (false) in case a prior test changed it
-    const { isCachedStore } = await import('./utils/config/configCache');
-    vi.mocked(isCachedStore).mockReturnValue(false);
-    vi.resetModules();
-  });
+  const seedMeta = (meta: Record<string, unknown>): void => {
+    writeFileSync(inProfile(KEY_FILE), encryptKey(STORED_KEY));
+    seedSettings(STORED_KEY, { _meta: meta });
+  };
 
   it('should update metadata when cache version is different', async () => {
-    const log = (await import('electron-log')).default;
-    // Simulate stored meta with old cache version
-    mockStore.get.mockImplementation((key: string) => {
-      if (key === '_meta') {
-        return { cacheVersion: '0.9.0', lastAppVersion: '0.0.0', lastUpdated: 0 };
-      }
-      return undefined;
-    });
+    seedMeta({ cacheVersion: '0.9.0', lastAppVersion: '0.0.0', lastUpdated: 0 });
 
-    const { initializeStore } = await import('./config');
-    await initializeStore();
+    const { configGet } = await launch();
 
-    // Should update _meta with new cache version
-    expect(mockStore.set).toHaveBeenCalledWith(
-      '_meta',
-      expect.objectContaining({
-        cacheVersion: '1.0.0',
-      })
-    );
+    expect(configGet('_meta')).toEqual(expect.objectContaining({ cacheVersion: '1.0.0' }));
     expect(log.info).toHaveBeenCalledWith(expect.stringContaining('Cache invalidation triggered'));
   });
 
   it('should update metadata when app version is different', async () => {
-    const _log = (await import('electron-log')).default;
-    // Same cache version but different app version
-    mockStore.get.mockImplementation((key: string) => {
-      if (key === '_meta') {
-        return { cacheVersion: '1.0.0', lastAppVersion: '0.0.1-old', lastUpdated: 0 };
-      }
-      return undefined;
-    });
+    seedMeta({ cacheVersion: '1.0.0', lastAppVersion: '0.0.1-old', lastUpdated: 0 });
 
-    const { initializeStore } = await import('./config');
-    await initializeStore();
+    const { configGet } = await launch();
 
-    expect(mockStore.set).toHaveBeenCalledWith(
-      '_meta',
-      expect.objectContaining({
-        lastAppVersion: '0.0.0',
-      })
-    );
+    expect(configGet('_meta')).toEqual(expect.objectContaining({ lastAppVersion: '0.0.0' }));
   });
 
   it('should not update metadata when versions match', async () => {
-    const log = (await import('electron-log')).default;
-    // Matching cache version and app version
-    mockStore.get.mockImplementation((key: string) => {
-      if (key === '_meta') {
-        return { cacheVersion: '1.0.0', lastAppVersion: '0.0.0', lastUpdated: 500 };
-      }
-      return undefined;
-    });
+    seedMeta({ cacheVersion: '1.0.0', lastAppVersion: '0.0.0', lastUpdated: 500 });
 
-    const { initializeStore } = await import('./config');
-    await initializeStore();
+    const { configGet } = await launch();
 
-    // set should NOT be called with _meta (only the initial validateAndUpdateCacheVersion skips)
-    expect(mockStore.set).not.toHaveBeenCalledWith('_meta', expect.anything());
+    expect(configGet('_meta')).toEqual(expect.objectContaining({ lastUpdated: 500 }));
     expect(log.debug).toHaveBeenCalledWith(expect.stringContaining('Cache version valid'));
   });
 
-  it('should call clearCache on CachedStore when version changes', async () => {
-    const { isCachedStore } = await import('./utils/config/configCache');
-    vi.mocked(isCachedStore).mockReturnValue(true);
-
-    const clearCacheMock = vi.fn();
-    // Override MockStore to include clearCache for this test
-    mockStore.get.mockImplementation((key: string) => {
-      if (key === '_meta') {
-        return { cacheVersion: '0.1.0', lastAppVersion: '0.0.0', lastUpdated: 0 };
-      }
-      return undefined;
-    });
-
-    // We need to add clearCache to the mock store instance
-    const _originalMockStoreClass = MockStore;
-    const _OriginalClear = MockStore.prototype;
-
-    const { initializeStore } = await import('./config');
-    // Patch the clearCache onto mockStore before calling initializeStore
-    Object.defineProperty(MockStore.prototype, 'clearCache', {
-      value: clearCacheMock,
-      writable: true,
-      configurable: true,
-    });
-
-    await initializeStore();
-
-    expect(isCachedStore).toHaveBeenCalled();
-    expect(clearCacheMock).toHaveBeenCalled();
-
-    // Clean up
-    delete (MockStore.prototype as unknown as Record<string, unknown>)['clearCache'];
-  });
-
   it('should handle error in validateAndUpdateCacheVersion gracefully', async () => {
-    const log = (await import('electron-log')).default;
-    // Make get throw an error for _meta
-    mockStore.get.mockImplementation((key: string) => {
-      if (key === '_meta') {
-        throw new Error('Store corrupted');
-      }
-      return undefined;
+    const { getPackageInfo } = await import('./utils/platform/packageInfo.js');
+    vi.mocked(getPackageInfo).mockImplementationOnce(() => {
+      throw new Error('package.json is gone');
     });
 
-    const { initializeStore } = await import('./config');
-    // Should not throw — error is caught internally
-    const store = await initializeStore();
-    expect(store).toBeDefined();
+    const { getStore } = await launch();
+
+    expect(getStore()).toBeDefined();
     expect(log.error).toHaveBeenCalledWith(
       '[Config] Failed to validate cache version:',
       expect.any(Error)
@@ -786,210 +624,105 @@ describe('validateAndUpdateCacheVersion', () => {
   });
 
   it('should handle missing _meta fields gracefully', async () => {
-    // _meta exists but with undefined fields — both version checks should fail
-    mockStore.get.mockImplementation((key: string) => {
-      if (key === '_meta') {
-        return {};
-      }
-      return undefined;
-    });
+    seedMeta({});
 
-    const { initializeStore } = await import('./config');
-    const store = await initializeStore();
-    expect(store).toBeDefined();
+    const { configGet } = await launch();
 
-    // cacheVersion is undefined (from {}), lastAppVersion is undefined
-    // Both differ from actual values, so _meta should be updated
-    expect(mockStore.set).toHaveBeenCalledWith(
-      '_meta',
-      expect.objectContaining({
-        cacheVersion: '1.0.0',
-        lastAppVersion: '0.0.0',
-      })
+    expect(configGet('_meta')).toEqual(
+      expect.objectContaining({ cacheVersion: '1.0.0', lastAppVersion: '0.0.0' })
     );
   });
 });
 
 describe('getStore', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mockStore.get.mockReturnValue(undefined);
-    mockStore.set.mockReturnValue(undefined);
-    mockStore.has.mockReturnValue(false);
-    mockStore.store = {};
-    mockStore.constructs = 0;
-    mockStore.failAt = 0;
-    mockStore.timeline = [];
-    mockStore.opened = [];
-    vi.resetModules();
-  });
-
   it('should throw before initializeStore is called', async () => {
-    const { getStore } = await import('./config');
+    const { getStore } = await import('./config.js');
     expect(() => getStore()).toThrow(
       'Store not initialized. Call initializeStore() before using the store.'
     );
   });
 
   it('should return the store instance after initialization', async () => {
-    const { initializeStore, getStore } = await import('./config');
-    await initializeStore();
-    const store = getStore();
-    expect(store).toBeDefined();
-    expect(store.get).toBeDefined();
-    expect(store.set).toBeDefined();
+    const { getStore } = await launch();
+    expect(getStore()).toBeInstanceOf(Store);
   });
 });
 
 describe('Store Proxy', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mockStore.get.mockReturnValue(undefined);
-    mockStore.set.mockReturnValue(undefined);
-    mockStore.has.mockReturnValue(false);
-    mockStore.store = {};
-    mockStore.constructs = 0;
-    mockStore.failAt = 0;
-    mockStore.timeline = [];
-    mockStore.opened = [];
-    vi.resetModules();
-  });
-
   it('should proxy get trap to the underlying store', async () => {
-    const { initializeStore, default: config } = await import('./config');
-    await initializeStore();
+    const { default: config, getStore } = await launch();
 
-    mockStore.get.mockReturnValue('test-value');
-    const result = config.get('app');
-    expect(result).toBe('test-value');
-    expect(mockStore.get).toHaveBeenCalledWith('app');
+    expect(config.get('app')).toEqual(getStore().get('app'));
+    expect(config.path).toBe(inProfile(SETTINGS));
   });
 
   it('should proxy set trap to the underlying store', async () => {
-    const { initializeStore, default: config } = await import('./config');
-    await initializeStore();
+    const { default: config, getStore } = await launch();
 
-    // Use Reflect.set-style property assignment on the proxy
-    const proxy = config as unknown as Record<string, unknown>;
-    proxy.testProperty = 'test-value';
+    Reflect.set(config, 'testProperty', 'test-value');
 
-    // The set trap calls Reflect.set on the store
-    // This sets a direct property on the store instance
+    expect(Reflect.get(getStore(), 'testProperty')).toBe('test-value');
   });
 
   it('should proxy has trap to check if property exists in store', async () => {
-    const { initializeStore, default: config } = await import('./config');
-    await initializeStore();
+    const { default: config } = await launch();
 
-    mockStore.has.mockReturnValue(true);
-    // 'has' trap is triggered by the 'in' operator
-    const result = 'get' in config;
-    expect(result).toBe(true);
+    expect('get' in config).toBe(true);
+    expect('noSuchMember' in config).toBe(false);
   });
 
   it('should proxy ownKeys trap to return keys from store', async () => {
-    const { initializeStore, default: config } = await import('./config');
-    await initializeStore();
+    const { default: config, getStore } = await launch();
 
-    // ownKeys trap returns Reflect.ownKeys of the underlying store
-    const keys = Object.keys(config);
-    expect(Array.isArray(keys)).toBe(true);
+    expect(Reflect.ownKeys(config)).toEqual(Reflect.ownKeys(getStore()));
   });
 
   it('should proxy getOwnPropertyDescriptor trap', async () => {
-    const { initializeStore, default: config } = await import('./config');
-    await initializeStore();
+    const { default: config } = await launch();
+    Reflect.set(config, 'testProperty', 'test-value');
 
-    // This triggers getOwnPropertyDescriptor trap
-    const descriptor = Object.getOwnPropertyDescriptor(config, 'get');
-    // MockStore has get as own property, so descriptor should be defined
-    expect(descriptor).toBeDefined();
+    expect(Object.getOwnPropertyDescriptor(config, 'testProperty')).toEqual(
+      expect.objectContaining({ value: 'test-value' })
+    );
   });
 
   it('should bind function properties to the store instance', async () => {
-    const { initializeStore, default: config } = await import('./config');
-    await initializeStore();
+    const { default: config } = await launch();
+    const { get } = config;
 
-    // The get trap binds functions to maintain 'this' context
-    const getFn = config.get;
-    expect(typeof getFn).toBe('function');
-
-    // Calling the bound function should still work
-    mockStore.get.mockReturnValue('bound-test');
-    const result = getFn('app');
-    expect(result).toBe('bound-test');
-  });
-
-  it('should return non-function properties directly from store', async () => {
-    const { initializeStore, default: config } = await import('./config');
-    await initializeStore();
-
-    // Access a non-function property (store is exposed by electron-store)
-    const proxy = config as unknown as Record<string, unknown>;
-    const storeData = proxy.store;
-    // Should return the raw property value (mockStore.store = {})
-    expect(storeData).toBeDefined();
+    expect(get('app.autoCheckForUpdates')).toBe(true);
   });
 
   it('should throw from all proxy traps when store is not initialized', async () => {
-    const { default: config } = await import('./config');
+    const { default: config } = await import('./config.js');
 
-    // get trap throws
-    expect(() => config.get).toThrow('Store not initialized');
-
-    // set trap throws
-    expect(() => {
-      (config as unknown as Record<string, unknown>).test = 'val';
-    }).toThrow('Store not initialized');
-
-    // has trap throws
+    expect(() => config.path).toThrow('Store not initialized');
+    expect(() => Reflect.set(config, 'test', 'val')).toThrow('Store not initialized');
     expect(() => 'get' in config).toThrow('Store not initialized');
-
-    // ownKeys trap throws
     expect(() => Object.keys(config)).toThrow('Store not initialized');
-
-    // getOwnPropertyDescriptor trap throws
     expect(() => Object.getOwnPropertyDescriptor(config, 'get')).toThrow('Store not initialized');
   });
 });
 
 describe('Cache layer behavior in config', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mockStore.get.mockReturnValue(undefined);
-    mockStore.set.mockReturnValue(undefined);
-    mockStore.has.mockReturnValue(false);
-    mockStore.store = {};
-    mockStore.constructs = 0;
-    mockStore.failAt = 0;
-    mockStore.timeline = [];
-    mockStore.opened = [];
-    vi.resetModules();
-  });
-
   it('should skip cache layer in test environment (NODE_ENV=test)', async () => {
-    const { addCacheLayer } = await import('./utils/config/configCache');
-    const { initializeStore } = await import('./config');
-    await initializeStore();
+    const { addCacheLayer } = await import('./utils/config/configCache.js');
+    await launch();
 
-    // In test env, addCacheLayer should NOT be called on the store
-    // (the mock returns store as-is, but we verify it's not called because NODE_ENV=test)
-    // Actually, the source checks NODE_ENV !== 'test' || VITEST !== 'true'
-    // Since we're in Vitest, VITEST='true', so addCacheLayer is NOT called
     expect(addCacheLayer).not.toHaveBeenCalled();
   });
-});
 
-import crypto from 'crypto';
+  it('should call clearCache on CachedStore when version changes', async () => {
+    const { isCachedStore } = await import('./utils/config/configCache.js');
+    vi.mocked(isCachedStore).mockReturnValueOnce(true);
+    const clearCache = vi.fn();
+    Object.defineProperty(Store.prototype, 'clearCache', { value: clearCache, configurable: true });
 
-describe('Encryption Key Generation', () => {
-  it('should use app-specific data for encryption key', () => {
-    const hash = crypto.createHash('sha256');
-    hash.update('gogchat-/fake/path/userData');
-    const expectedKey = hash.digest('hex');
-
-    // The key should be deterministic based on app name and user data path
-    expect(expectedKey).toBeDefined();
-    expect(expectedKey).toHaveLength(64); // SHA256 hex is 64 chars
+    try {
+      await launch();
+      expect(clearCache).toHaveBeenCalledOnce();
+    } finally {
+      Reflect.deleteProperty(Store.prototype, 'clearCache');
+    }
   });
 });

@@ -3,27 +3,23 @@ import Store from 'electron-store';
 import type { CachedStore } from './utils/config/configCache.js';
 import log from 'electron-log';
 import { getPackageInfo } from './utils/platform/packageInfo.js';
-import { getOrCreateEncryptionKey } from './utils/security/encryptionKey.js';
-
 import { ConfigError } from './utils/lifecycle/errors.js';
 import { asType, asUnsafe } from '../shared/typeUtils.js';
 
 /**
  * Initialize encrypted store
- * All configuration data is encrypted at rest using AES-256-GCM
+ * All configuration data is encrypted at rest using AES-256-CBC
  */
 let storeInstance: Store<StoreType> | CachedStore<StoreType> | null = null;
+let sessionOnly = false;
 
 /**
- * Initialize the electron-store instance
- * Now uses static import with ESM
+ * Initialize the electron-store instance.
  *
- * Migration strategy:
- * - recoverRekey repairs a crashed rekey before the first store opens.
- * - If SafeStorage is available but the key file is missing while config exists,
- *   migrate from the legacy deterministic key to SafeStorage.
- * - rekeyConfigStore writes the new ciphertext beside the live file, then
- *   swaps it in. The module is loaded on demand.
+ * openSettings picks the key, repairs or starts the migration to SafeStorage,
+ * and falls back to a temporary store. The store is opened without
+ * `clearInvalidConfig`: that option writes defaults over settings whose key
+ * is only unavailable.
  */
 export async function initializeStore(): Promise<Store<StoreType> | CachedStore<StoreType>> {
   if (storeInstance) {
@@ -31,38 +27,11 @@ export async function initializeStore(): Promise<Store<StoreType> | CachedStore<
   }
 
   const { schema, CACHE_VERSION } = await import('./utils/config/configSchema.js');
-  const { recoverRekey, rekeyConfigStore } = await import('./utils/config/rekeyConfigStore.js');
-  try {
-    recoverRekey();
-  } catch (error: unknown) {
-    log.error('[Config] Failed to restore legacy config:', error);
-  }
-
-  // Get or create encryption key (SafeStorage-backed or legacy)
-  const { key: encryptionKey, migrationPending } = await getOrCreateEncryptionKey();
-
-  // Create store with encryption
-  let store: Store<StoreType> | CachedStore<StoreType> = new Store<StoreType>({
-    schema,
-    encryptionKey,
-    clearInvalidConfig: true,
-  });
-
-  // Migration: only when getOrCreateEncryptionKey() explicitly signaled it.
-  // Do NOT re-check independently — SafeStorage failures during key retrieval
-  // must NOT trigger migration (the store was opened with the legacy key in that
-  // case and a new random key would corrupt the data).
-  if (migrationPending) {
-    try {
-      const rekeyed = rekeyConfigStore(store);
-      if (rekeyed) {
-        store = rekeyed;
-      }
-    } catch (error: unknown) {
-      log.error('[Config] Migration failed, continuing with legacy key:', error);
-      // Continue with the legacy-key store - data is still accessible
-    }
-  }
+  const { openSettings } = await import('./utils/config/openSettings.js');
+  const opened = openSettings(
+    (cwd, encryptionKey) => new Store<StoreType>({ cwd, schema, encryptionKey })
+  );
+  let store: Store<StoreType> | CachedStore<StoreType> = opened.store;
 
   /**
    * Enable caching layer for improved performance
@@ -80,6 +49,7 @@ export async function initializeStore(): Promise<Store<StoreType> | CachedStore<
   // ⚡ OPTIMIZATION: Check and update cache version
   await validateAndUpdateCacheVersion(store, CACHE_VERSION);
 
+  sessionOnly = opened.sessionOnly;
   storeInstance = store;
   return store;
 }
@@ -145,6 +115,11 @@ export function getStore(): Store<StoreType> | CachedStore<StoreType> {
     );
   }
   return storeInstance;
+}
+
+/** True when the saved settings could not be read. Changes to the store then end with this session. */
+export function isSessionOnlyStore(): boolean {
+  return sessionOnly;
 }
 
 // Create a proxy object that lazy-loads the store

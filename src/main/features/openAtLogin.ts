@@ -1,7 +1,7 @@
 import AutoLaunch from 'auto-launch';
 import type { BrowserWindow } from 'electron';
 import { app } from 'electron';
-import store from '../config.js';
+import store, { isSessionOnlyStore } from '../config.js';
 import environment from '../../environment.js';
 import { registerMenuAction } from './menuActionRegistry.js';
 import { supports } from '../utils/platform/platformDetection.js';
@@ -28,6 +28,9 @@ export default ({ mainWindow }: { mainWindow?: BrowserWindow | null }): void => 
   if (!supports.autoLaunch()) return;
 
   autoLaunchInstance = autoLaunch();
+
+  // A temporary store holds defaults, not what the user chose for the login item.
+  if (isSessionOnlyStore()) return;
 
   if (!store.get('app.autoLaunchAtLogin')) {
     void autoLaunchInstance.disable();
