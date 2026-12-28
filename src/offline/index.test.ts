@@ -5,6 +5,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { MockInstance } from 'vitest';
 
 describe('offline page recovery UI', () => {
   let btn: HTMLButtonElement & { disabled: boolean; innerText: string; click: () => void };
@@ -14,8 +15,22 @@ describe('offline page recovery UI', () => {
     window.dispatchEvent(new window.CustomEvent('app:onlineCheckFailed', { detail }));
   };
 
+  const goOnline = () => {
+    window.dispatchEvent(new Event('online'));
+  };
+
+  /** Records every check the page asks for from now on. */
+  const countChecks = () => {
+    const onCheck = vi.fn();
+    window.addEventListener('app:checkIfOnline', onCheck);
+    return onCheck;
+  };
+
+  let addListener: MockInstance<typeof window.addEventListener>;
+
   beforeEach(async () => {
     vi.useFakeTimers();
+    addListener = vi.spyOn(window, 'addEventListener');
     document.body.innerHTML = '<div id="retry-status"></div><button id="retry-btn">Retry</button>';
     btn = document.getElementById('retry-btn') as typeof btn;
     status = document.getElementById('retry-status') as HTMLElement;
@@ -24,9 +39,88 @@ describe('offline page recovery UI', () => {
   });
 
   afterEach(() => {
+    // All cases share one window; the page of an earlier case must not keep checking.
+    for (const [type, listener] of addListener.mock.calls) {
+      window.removeEventListener(type, listener);
+    }
     vi.restoreAllMocks();
     vi.clearAllTimers();
     vi.useRealTimers();
+  });
+
+  it('checks after 5, 10, 20 and 40 seconds, then every minute, counted from the end of a check', () => {
+    const onCheck = countChecks();
+    for (const [index, seconds] of [5, 10, 20, 40, 60, 60].entries()) {
+      vi.advanceTimersByTime(seconds * 1000 - 1);
+      expect(onCheck).toHaveBeenCalledTimes(index);
+      vi.advanceTimersByTime(1);
+      expect(onCheck).toHaveBeenCalledTimes(index + 1);
+      // However long the check takes, the next one waits for its end.
+      vi.advanceTimersByTime(5 * 60_000);
+      expect(onCheck).toHaveBeenCalledTimes(index + 1);
+      fail({ outcome: 'timeout' });
+    }
+  });
+
+  it('starts the same wait again after a manual check', () => {
+    const onCheck = countChecks();
+    vi.advanceTimersByTime(4_000);
+    btn.click();
+    vi.advanceTimersByTime(3_000);
+    fail({ outcome: 'network-error' });
+    vi.advanceTimersByTime(4_999);
+    expect(onCheck).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    expect(onCheck).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the schedule after a cancelled check', () => {
+    const onCheck = countChecks();
+    btn.click();
+    goOnline();
+    btn.click();
+    expect(btn.innerText).toBe('Retry');
+    vi.advanceTimersByTime(4_999);
+    expect(onCheck).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    expect(onCheck).toHaveBeenCalledTimes(2);
+  });
+
+  it('checks at once when the browser goes online', () => {
+    const onCheck = countChecks();
+    goOnline();
+    expect(onCheck).toHaveBeenCalledTimes(1);
+    expect(btn.innerText).toBe('Cancel');
+  });
+
+  it('keeps online events out of the automatic budget and answers them after the cap', () => {
+    const onCheck = countChecks();
+    for (let i = 0; i < 100; i++) {
+      goOnline();
+      fail();
+      vi.advanceTimersByTime(60_000);
+      fail();
+    }
+    expect(onCheck).toHaveBeenCalledTimes(200);
+    vi.advanceTimersByTime(10 * 60_000);
+    expect(onCheck).toHaveBeenCalledTimes(200);
+    goOnline();
+    expect(onCheck).toHaveBeenCalledTimes(201);
+  });
+
+  it('repeats a failed check once, however many online events arrived during it', () => {
+    const onCheck = countChecks();
+    btn.click();
+    goOnline();
+    goOnline();
+    goOnline();
+    expect(onCheck).toHaveBeenCalledTimes(1);
+    fail({ outcome: 'network-error' });
+    expect(onCheck).toHaveBeenCalledTimes(2);
+    expect(btn.innerText).toBe('Cancel');
+    fail({ outcome: 'network-error' });
+    expect(onCheck).toHaveBeenCalledTimes(2);
+    expect(btn.innerText).toBe('Retry');
   });
 
   it('stops automatic checks at exactly 100 dispatches', () => {

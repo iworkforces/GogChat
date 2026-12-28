@@ -43,6 +43,13 @@ interface PageState {
 const OFFLINE_CSP = "default-src 'unsafe-inline' 'self'; style-src 'unsafe-inline' 'self'";
 const RAW_ERROR_TEXT = ['fetch failed', 'ECONNRESET', 'secret-token'];
 
+/** Ends the page's own schedule, so that only a click or an event starts a check. */
+const STOP_SCHEDULE = `
+  for (let id = window.setTimeout(() => {}); id > 0; id--) window.clearTimeout(id);
+  window.setTimeout = () => 0;
+  void 0;
+`;
+
 type MainApp = Parameters<typeof main>[0];
 
 function inPage<Result>(app: MainApp, script: string): Promise<Result> {
@@ -149,6 +156,9 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
       await app.evaluate((_electron, channels: typeof IPC_CHANNELS) => {
         Reflect.set(globalThis, '__offlineRetryChannels', channels);
       }, IPC_CHANNELS);
+      await app.evaluate((_electron, script: string) => {
+        Reflect.set(globalThis, '__offlineRetryStopSchedule', script);
+      }, STOP_SCHEDULE);
       await expect
         .poll(() => main(app, () => '__gogchatInitialConnectivity' in globalThis), {
           timeout: 15_000,
@@ -199,6 +209,7 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
         const expected = url.pathToFileURL(path.join(process.cwd(), 'lib/offline/index.html')).href;
         if (contents.getURL() !== expected)
           throw new Error(`Not the built offline page: ${contents.getURL()}`);
+        await contents.executeJavaScript(Reflect.get(globalThis, '__offlineRetryStopSchedule'));
         const probe: RetryProbe = {
           contents,
           calls: 0,
@@ -377,6 +388,58 @@ for (const backend of ['browser-window', 'web-contents-view'] as const) {
         navigations: ['https://chat.google.com/'],
         history: before.history,
       });
+
+      // The same page again, this time without a click: only the browser's own online event
+      // may bring the account back.
+      const offlineUrl = await main(app, async (api) => {
+        const electron: typeof import('electron') = api.require('electron');
+        const probe: RetryProbe = Reflect.get(globalThis, '__offlineRetryProbe');
+        const getManager: () => IAccountWindowManager = Reflect.get(
+          globalThis,
+          '__gogchatGetAccountWindowManager'
+        );
+        const connectivity: {
+          checkForInternet: (manager: IAccountWindowManager) => Promise<void>;
+        } = Reflect.get(globalThis, '__gogchatInitialConnectivity');
+        electron.net.fetch = async () => new Response(null, { status: 503 });
+        await connectivity.checkForInternet(getManager());
+        await probe.contents.executeJavaScript(
+          Reflect.get(globalThis, '__offlineRetryStopSchedule')
+        );
+        const url = probe.contents.getURL();
+        probe.calls = 0;
+        probe.navigations = [];
+        electron.net.fetch = async () => {
+          probe.calls++;
+          return new Response(null, { status: 204 });
+        };
+        const devtools = probe.contents.debugger;
+        // The app's own telemetry may hold the session already.
+        if (!devtools.isAttached()) devtools.attach();
+        await devtools.sendCommand('Network.enable');
+        for (const offline of [true, false]) {
+          await devtools.sendCommand('Network.emulateNetworkConditions', {
+            offline,
+            latency: 1,
+            downloadThroughput: -1,
+            uploadThroughput: -1,
+          });
+        }
+        return url;
+      });
+      expect(offlineUrl).toMatch(/\/lib\/offline\/index\.html$/);
+      await expect
+        .poll(
+          () => main(app, () => Reflect.get(globalThis, '__offlineRetryProbe').contents.getURL()),
+          { timeout: 10_000 }
+        )
+        .toBe('https://chat.google.com/');
+      expect(
+        await main(app, () => {
+          const probe: RetryProbe = Reflect.get(globalThis, '__offlineRetryProbe');
+          return { calls: probe.calls, navigations: probe.navigations };
+        })
+      ).toEqual({ calls: 1, navigations: ['https://chat.google.com/'] });
 
       test.info().annotations.push({
         type: 'evidence-class',
